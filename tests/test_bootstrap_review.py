@@ -111,7 +111,7 @@ class ReportContract(unittest.TestCase):
 
 class FreshSource(unittest.TestCase):
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory(prefix='dev-bootstrap-test-');self.addCleanup(self.temp.cleanup);self.root=Path(self.temp.name)
+        self.temp=tempfile.TemporaryDirectory(prefix='dev-bootstrap-test-');self.addCleanup(self.temp.cleanup);self.root=Path(self.temp.name).resolve()
         self.git('init','-q','-b','main');self.git('config','user.name','Synthetic Reviewer');self.git('config','user.email','fixture@example.invalid');self.git('remote','add','origin','https://github.com/KleinPerkins/dev-temp.git');self.git('commit','--allow-empty','-qm','empty genesis');genesis=self.git('rev-parse','HEAD').decode().strip()
         self.policy=b'{"source_only":true}';self.enrollments=b'{"enabled":false}'
         for name in b.CRITICAL:
@@ -276,7 +276,7 @@ class SourceChecks(unittest.TestCase):
         self.assertEqual(measured,expected)
         # Keep an independent floor when the membership and measurements
         # are generated from the same contract.
-        self.assertEqual(sum(len(tests) for tests in measured.values()),108)
+        self.assertEqual(sum(len(tests) for tests in measured.values()),109)
         self.assertNotIn('\"identity\":',b.canonical(checks))
     def test_nominal_marker_missing_extra_stale_or_duplicate_shards_refuse(self):
         frozen,original=self.inputs()

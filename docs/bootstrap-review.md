@@ -181,3 +181,13 @@ proof of independent execution. Unit-test synthetic manifests exercise refusal
 and schema compatibility, while the collector's disposable Python fixture proves
 measured command execution and log binding. Neither proves the full production
 source union, hosted CI, both real accounts, App readiness or publication clearance.
+
+## Portable seed review
+
+For an authorized seed using portable policy v2, pass `--routes` and
+`--progress` in place of the legacy enrollment. Use the private route file
+described in the local review guide. The seed request omits `origin_account`.
+Coverage packets, relationship packets, and synthesis retain the same
+independent checks and required complete result. Retain provider response
+evidence only in the private bootstrap receipt. The receipt requires separate
+release authority before publication.

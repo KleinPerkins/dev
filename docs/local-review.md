@@ -35,3 +35,53 @@ review. These ordinary captures do not establish full-tree bootstrap review,
 actual PR creation, hosted checks or App readiness. Enabled source entries alone
 do not activate a writer: publication and the privileged App remain separately
 gated by the exact administrative release and live qualification.
+
+## Portable review
+
+The portable framework uses one protected runner and a versioned rubric. The
+reviewer returns evidence about coverage and findings. Dev accepts complete
+coverage with zero P0–P2 findings. The runner records each attempt in a private
+progress file. The App uses the published result to verify the current PR, head,
+base, diff and policy before it approves and merges.
+
+After activation, open drafts with ordinary GitHub access. Keep the reviewing
+checkout clean and fetch the current base. Put the selected route and fallbacks
+in order in a private JSON file with mode 0600. The top-level fields are
+`scope: personal` and `routes`. Each route has a `name`, `kind`, the authorized
+`repository_id`, and a `timeout` in seconds. Add the fields for the chosen adapter.
+
+| Adapter | Additional fields |
+| --- | --- |
+| `local` | `port` and `model` for an OpenAI-compatible service on this machine |
+| `codex` | Absolute `cli` and `profile` paths and `credential_store` |
+| `agent` | `argv` beginning with the absolute path to a trusted adapter program |
+
+The agent adapter receives one JSON packet on standard input with the review
+instructions and input. It must open a fresh, no-tool review session and return
+the direct JSON result on standard output. Treat the adapter as trusted local
+tooling. Credentials and model configuration belong to the environment running
+the reviewer. Set routes only for repositories whose code that reviewer is
+authorized to see.
+
+```sh
+python3 -I -B scripts/review_runner.py request --pr 123 --config /private/review-routes.json --state /private/review-123
+python3 -I -B scripts/review_runner.py status --state /private/review-123
+python3 -I -B scripts/review_runner.py ready --pr 123
+```
+
+Use `--context path` to include another tracked text file from the frozen
+revisions when coverage requires it. Address blockers and request a fresh
+review. A reviewer reporting a resolved blocker must supply the same finding ID
+and supporting evidence. If the base or policy moves, capture against the new
+base. If a ready PR becomes stale, refresh the review and CI before merge.
+
+P3 issues use the evidence in the App-approved report for the merged revision.
+The follow-up job runs after merge and reconciles missed writes independently.
+Each issue includes the expected behavior, affected code, triggering scenario
+and acceptance check.
+
+Run the review tooling from the protected base checkout or its verified
+installation and point `--repo` at the clean candidate checkout. Keep the
+reviewer's configuration and GitHub publication credentials under the control
+of the trusted runner. The current operational trust model assumes the
+authoring environment and runner follow this boundary.
