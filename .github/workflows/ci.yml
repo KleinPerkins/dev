@@ -41,7 +41,7 @@
           }
         },
         {
-          "uses": "actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c",
+          "uses": "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
           "with": {
             "python-version": "3.12.12"
           }
@@ -79,7 +79,7 @@
           }
         },
         {
-          "uses": "actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c",
+          "uses": "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
           "with": {
             "python-version": "3.12.12"
           }
@@ -121,7 +121,7 @@
           }
         },
         {
-          "uses": "actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c",
+          "uses": "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
           "with": {
             "python-version": "3.12.12"
           }
@@ -159,7 +159,7 @@
           }
         },
         {
-          "uses": "actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c",
+          "uses": "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
           "with": {
             "python-version": "3.12.12"
           }
@@ -237,7 +237,7 @@
           }
         },
         {
-          "uses": "actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c",
+          "uses": "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
           "with": {
             "python-version": "3.12.12"
           }
@@ -275,7 +275,7 @@
           }
         },
         {
-          "uses": "actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c",
+          "uses": "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
           "with": {
             "python-version": "3.12.12"
           }
@@ -313,7 +313,7 @@
           }
         },
         {
-          "uses": "actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c",
+          "uses": "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
           "with": {
             "python-version": "3.12.12"
           }
@@ -359,7 +359,7 @@
           }
         },
         {
-          "uses": "actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c",
+          "uses": "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
           "with": {
             "python-version": "3.12.12"
           }
