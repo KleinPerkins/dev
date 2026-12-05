@@ -143,6 +143,14 @@ name reuse admits no replacement source, release or installed runtime.
 | MCP | 1271164179 | `KleinPerkins/kp-mcp-private-original` |
 | Embedded Operator Voice | 1317232260 | `KleinPerkins/operator-voice-private-original` |
 
+On December 5, 2026, GitHub's repository API returned the following immutable
+IDs with `private: false`. Use these IDs for the public delivery cohort.
+
+| Public repository | GitHub ID | Provider record |
+|---|---:|---|
+| `KleinPerkins/kp-mcp` | 1460922143 | [Repository metadata](https://api.github.com/repositories/1460922143) |
+| `KleinPerkins/operator-voice` | 1460922064 | [Repository metadata](https://api.github.com/repositories/1460922064) |
+
 Dev bootstrap resolves a missing Skills/MCP source and Snow release access through
 GitHub's original numeric ID. Read-only `gh api --hostname github.com /repositories/{id}` must report
 that exact ID, private visibility and its exact current or retained endpoint.
