@@ -303,9 +303,8 @@ analyze_repo() {
 
   # BASELINE (advisory only; read-only; never DRIFT/VIOLATION). Reuses repo-baseline's own
   # classification + compliance checks via baseline-lib.sh so the logic is defined once.
-  # See _ops/baseline/README.md. Excluded-by-hard-rule repos (vendor, cpp, chaos-scheduler,
-  # external origin, umbrella) are intentionally silent here — dirty/branch exclusions are already
-  # surfaced by the SYNC notes below, so this stays non-redundant.
+  # See _ops/baseline/README.md. The delivery observation below reports products
+  # with repository-owned controls. Dirty and branch state are reported under SYNC.
   local bl_status bl_rel bl_ownerrepo bl_reason
   IFS=$'\t' read -r bl_status bl_rel bl_ownerrepo bl_reason <<<"$(bl_classify_repo "$repo" "$ROOT")"
   if [ "$bl_status" = "ELIGIBLE" ]; then
@@ -607,6 +606,7 @@ fix_hooks() {
     case "$class" in pers|cap) : ;; *) continue ;; esac
     local owner_lc; owner_lc="$(lc "$(printf '%s' "$ownerrepo" | awk -F/ '{print $1}')")"
     [ "$owner_lc" = "kleinperkins" ] || continue
+    [ "$(bl_repo_delivery_class "$ROOT/$rel")" != repository-owned ] || continue
     printf -- '--- %s (%s)\n' "$rel" "$ownerrepo"
     bash "$installer" "$ROOT/$rel" || printf '   (installer returned non-zero for %s)\n' "$rel"
     count=$((count+1))

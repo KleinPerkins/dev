@@ -358,8 +358,8 @@ class NewRepositoryEndToEndTests(unittest.TestCase):
             arguments = ("--personal-codex", "--capability", "--dry-run")
             occupied = self.run_scaffold(root, "sample-tool", *arguments, check=False)
             self.assertIn("target already occupied", occupied.stderr)
-            excluded = self.run_scaffold(root, "chaos-scheduler", *arguments, check=False)
-            self.assertIn("retired/excluded repository", excluded.stderr)
+            existing_product = self.run_scaffold(root, "chaos-scheduler", *arguments, check=False)
+            self.assertIn("existing repository-owned product", existing_product.stderr)
             other = root / "other"
             owner.rename(other)
             owner.symlink_to(other, target_is_directory=True)

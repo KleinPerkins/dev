@@ -139,6 +139,7 @@ fi
 DELIVERY_CLASS="$(bl_delivery_class "$OM_GH_USER/$NAME")"
 case "$DELIVERY_CLASS" in
   retired|excluded) printf 'dev-new-repo: REFUSED retired/excluded repository\n' >&2; exit 2 ;;
+  repository-owned) printf 'dev-new-repo: REFUSED existing repository-owned product\n' >&2; exit 2 ;;
 esac
 [ "$DELIVERY_CLASS" != identity-unverified ] ||
   { printf 'dev-new-repo: noncanonical native product identity\n' >&2; exit 2; }

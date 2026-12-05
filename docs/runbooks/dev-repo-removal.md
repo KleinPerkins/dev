@@ -27,7 +27,8 @@ The tool removes only whole checkouts at `affirm/src/<name>`, `affirm/vendor/<na
 `personal/<name>` and `capabilities/<name>`. It never writes inside a checkout, never
 follows a symlink, never uses the network, and never infers authority from a repository
 name. `affirm/src/card-platform-product`, `capabilities/skills`, `capabilities/mcp` and
-`personal/chaos-scheduler` are refused outright, whatever the letter case or Unicode form
+both `personal/chaos-scheduler` and `personal/src/KleinPerkins/chaos-scheduler`
+are refused outright, whatever the letter case or Unicode form
 of the folder name (macOS volumes ignore both). Under `affirm/` it acts only while the
 narrow policy exception in `_ops/POLICY.md` (§7) is in force and it can prove that
 nothing is writing to the checkout; otherwise those targets stay operator gates.

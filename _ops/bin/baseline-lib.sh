@@ -308,7 +308,11 @@ bl_classify_repo() {
     return
   fi
   if [ "$ownerrepo_lc" = "kleinperkins/chaos-scheduler" ]; then
-    printf 'EXCLUDED\t%s\t%s\t%s\n' "$rel" "$ownerrepo" "chaos-scheduler — hard-excluded by the baseline plan"
+    if [ "$(bl_repo_delivery_class "$repo")" = repository-owned ]; then
+      printf 'REPOSITORY-OWNED\t%s\t%s\t%s\n' "$rel" "$ownerrepo" "follow the product's maintenance and delivery controls"
+    else
+      printf 'EXCLUDED\t%s\t%s\t%s\n' "$rel" "$ownerrepo" "could not route Chaos Scheduler from an unambiguous canonical origin"
+    fi
     return
   fi
   if [ -z "$origin" ]; then

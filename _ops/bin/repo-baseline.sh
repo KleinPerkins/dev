@@ -97,13 +97,17 @@ cmd_list() {
   printf 'repo-baseline: scanning repos under %s\n\n' "$BL_REPO_ROOT"
   printf '%-9s  %-42s  %-32s  %s\n' STATUS PATH OWNER/REPO REASON
   printf '%-9s  %-42s  %-32s  %s\n' --------- ---- ---------- ------
-  local n_elig=0 n_excl=0
+  local n_elig=0 n_owned=0 n_excl=0
   while IFS=$'\t' read -r status rel ownerrepo reason; do
     [ -n "$status" ] || continue
-    if [ "$status" = ELIGIBLE ]; then n_elig=$((n_elig+1)); else n_excl=$((n_excl+1)); fi
+    case "$status" in
+      ELIGIBLE) n_elig=$((n_elig+1)) ;;
+      REPOSITORY-OWNED) n_owned=$((n_owned+1)) ;;
+      EXCLUDED) n_excl=$((n_excl+1)) ;;
+    esac
     printf '%-9s  %-42s  %-32s  %s\n' "$status" "$rel" "${ownerrepo:-<none>}" "$reason"
   done < <(bl_discover_and_classify)
-  printf '\nSummary: %d eligible, %d excluded.\n' "$n_elig" "$n_excl"
+  printf '\nSummary: %d eligible, %d repository-owned, %d excluded.\n' "$n_elig" "$n_owned" "$n_excl"
   printf 'Eligible ≠ approved — review this list before running `apply` on any existing repo.\n'
 }
 
@@ -135,6 +139,10 @@ cmd_verify() {
   printf 'repo-baseline verify — %s\n' "$rel"
   printf '  origin:      %s\n' "${ownerrepo:-<none>}"
   printf '  eligibility: %s (%s)\n' "$status" "$reason"
+  if [ "$delivery_class" = repository-owned ]; then
+    bl_check_delivery_review_policy "$repo"
+    return
+  fi
   echo
   echo "== Baseline files =="
   local sec_st co_st gi_st rd_st db_st
@@ -203,6 +211,7 @@ cmd_apply() {
   fi
   case "$delivery_class" in
     retired|excluded) printf 'repo-baseline: REFUSED retired/excluded target\n' >&2; return 1 ;;
+    repository-owned) printf 'repo-baseline: REFUSED generic baseline writes; follow the product owner’s policy\n' >&2; return 1 ;;
   esac
   local status rel ownerrepo reason
   IFS=$'\t' read -r status rel ownerrepo reason <<<"$(bl_classify_repo "$repo" "$BL_REPO_ROOT")"

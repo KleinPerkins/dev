@@ -61,12 +61,59 @@ class SuccessorDeliveryTests(unittest.TestCase):
 
     def test_cohort_counts_ids_and_new_dev_identity(self):
         p = policy.load_policy()
-        self.assertEqual(len(p['repositories']), 20)
+        self.assertEqual(len(p['repositories']), 21)
         self.assertEqual(policy.classify('KleinPerkins/dev-temp', p), 'actions-app')
         self.assertEqual(policy.classify('KleinPerkins/dev', p), 'actions-app')
         self.assertEqual(policy.classify('KleinPerkins/unknown', p), 'unenrolled')
         self.assertEqual(policy.classify('kleinperkins/dev', p), 'identity-unverified')
-        self.assertEqual(policy.classify('KleinPerkins/chaos-scheduler', p), 'excluded')
+        self.assertEqual(policy.classify('KleinPerkins/chaos-scheduler', p), 'repository-owned')
+        self.assertEqual(policy.classify('kleinperkins/chaos-scheduler', p), 'identity-unverified')
+
+    def test_scheduler_routes_to_its_owner_without_local_or_remote_writes(self):
+        canonical = self.base / 'personal/src/KleinPerkins/chaos-scheduler'
+        canonical.parent.mkdir(parents=True)
+        self.repo.rename(canonical)
+        self.repo = canonical
+        subprocess.run(['git', '-C', self.repo, 'remote', 'set-url', 'origin',
+                        'git@github.com:KleinPerkins/chaos-scheduler.git'], check=True)
+        subprocess.run(['git', '-C', self.repo, 'config', 'user.email',
+                        '49759187+KleinPerkins@users.noreply.github.com'], check=True)
+        # The maintenance route is discoverable even with held work in the checkout.
+        (self.repo / 'unrelated-work.txt').write_text('preserve me')
+        before = self.snapshot()
+        script = ROOT / '_ops/bin/repo-baseline.sh'
+        verify = self.call(['bash', script, 'verify', self.repo])
+        self.assertEqual(verify.returncode, 0, verify.stderr)
+        self.assertIn('REPOSITORY-OWNED', verify.stdout)
+        self.assertIn('REPOSITORY_OWNED_UNVERIFIED', verify.stdout)
+        self.assertNotIn('SUCCESSOR_NOT_READY', verify.stdout)
+        doctor = self.call(['bash', ROOT / '_ops/checks/dev-doctor.sh', '--root', self.base])
+        self.assertIn('REPOSITORY_OWNED_UNVERIFIED', doctor.stdout)
+        self.assertIn('Follow the product’s own CI, review, merge and release policy', doctor.stdout)
+
+        for options in [[], ['--dry-run']]:
+            with self.subTest(options=options):
+                apply = self.call(['bash', script, 'apply', self.repo, *options])
+                self.assertNotEqual(apply.returncode, 0)
+                self.assertIn('REFUSED generic baseline writes', apply.stderr)
+        scaffold = self.call(['bash', ROOT / '_ops/bin/dev-new-repo.sh',
+                              'chaos-scheduler', '--dry-run'])
+        self.assertNotEqual(scaffold.returncode, 0)
+        self.assertIn('existing repository-owned product', scaffold.stderr)
+        self.assertEqual(before, self.snapshot())
+        self.assertFalse(self.log.exists())
+
+        subprocess.run(['git', '-C', self.repo, 'remote', 'set-url', 'origin',
+                        'https://other.invalid/KleinPerkins/chaos-scheduler.git'], check=True)
+        self.assertEqual(policy.observe(self.repo, policy.load_policy())[0], 'DELIVERY_UNKNOWN')
+
+    def test_guidance_scopes_shared_app_and_scheduler_delivery(self):
+        for relative in ['agent-context.md', 'dev-operating-model.mdc']:
+            guidance = (ROOT / '_ops/rules' / relative).read_text()
+            with self.subTest(source=relative):
+                self.assertIn('For the shared Actions/App cohort, the qualified Reviewer App alone approves', guidance)
+                self.assertIn('Follow its repository-owned maintenance, CI, review, merge and release policy', guidance)
+                self.assertNotIn('The qualified Chaos Scheduler App alone approves', guidance)
 
     def test_all_phase_a_mutating_commands_refuse(self):
         for verb in ['apply', 'enforce', 'pause', 'repair', 'rollback']:
@@ -197,10 +244,17 @@ class SuccessorDeliveryTests(unittest.TestCase):
     def test_policy_rejects_old_id_and_mutation_switch(self):
         from unittest.mock import patch
         original = json.loads(policy.POLICY.read_text())
-        for mutate in ['old-id', 'enabled', 'extra']:
+        for mutate in ['old-id', 'scheduler-wrong-id', 'scheduler-shared', 'enabled', 'extra']:
             value = json.loads(json.dumps(original))
             if mutate == 'old-id':
                 next(x for x in value['repositories'] if x['repository'] == 'KleinPerkins/dev')['repository_id'] = 1278387789
+            elif mutate in {'scheduler-wrong-id', 'scheduler-shared'}:
+                scheduler = next(x for x in value['repositories'] if x['repository'] == policy.SCHEDULER)
+                if mutate == 'scheduler-wrong-id':
+                    scheduler['repository_id'] += 1
+                else:
+                    dev = next(x for x in value['repositories'] if x['repository'] == 'KleinPerkins/awa')
+                    scheduler['disposition'], dev['disposition'] = dev['disposition'], scheduler['disposition']
             elif mutate == 'enabled': value['live_mutation_authorized'] = True
             else: value['bypass'] = True
             with self.subTest(mutate=mutate), patch.object(Path, 'read_text', return_value=json.dumps(value)):

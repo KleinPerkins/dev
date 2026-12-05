@@ -271,10 +271,35 @@ enrollment is retired through the accepted preservation/retirement procedure.
 Unknown repositories remain unenrolled; creating a private repository must never
 silently enroll it with the retired controller. A pending scaffold is not CI-ready.
 
-`chaos-scheduler` converges on the shared framework while preserving its public
-release process. Its source changes and held WIP are outside this bounded Dev
-replacement preparation. Using its installed GitHub App is a separate existing
-capability and grants no scheduler-source or runtime modification authority.
+### Chaos Scheduler
+
+On December 4, 2026, the Dev owner authorized replacing the blanket exclusion
+for `KleinPerkins/chaos-scheduler` with the repository-owned maintenance route
+below. The authorization covers Dev policy, routing, generated source guidance,
+tests and protected delivery of those changes. Product settings, dependency
+updates, release actions and host installation have separate authority.
+
+`KleinPerkins/chaos-scheduler` (GitHub ID `1276794021`) is an existing public
+Personal product at `~/dev/personal/src/KleinPerkins/chaos-scheduler`. Its
+`repository-owned` disposition routes authorized maintenance, including
+dependency PRs, to its own instructions, GitHub Actions CI, required review and
+App-managed squash path. Confirm the live repository ID, default branch and
+current PR checks when acting on a maintenance PR. Preserve the product’s manual
+Release PR merge, release environment approvals and signing workflow. See
+[Scheduler's release and merge runbook](https://github.com/KleinPerkins/chaos-scheduler/blob/main/docs/RELEASING.md).
+
+Dev can inventory and inspect the checkout. Generic baseline and bulk hook writes,
+retired controller operations, checkout retirement and host service changes remain
+outside the maintenance route. Keep running services and held work under product custody.
+Host reconstruction and AWA lifecycle operations retain their own scope and gates.
+The historical documentation-only carve-out describes Doc-Warden’s predecessor
+fleet reach. It no longer defines eligibility for ordinary product maintenance.
+
+Dev’s portable review policy governs PRs in Dev. Any Scheduler adoption of that
+framework requires its own reviewed change, verification of both reviewer routes
+and explicit activation under Scheduler’s controls. Dev source acceptance does
+not release a host installation or alter Scheduler’s GitHub settings or release
+authority.
 
 Names route discovery; mutations must bind the observed immutable GitHub ID.
 The Dev successor is ID `1459458379`, first named `dev-temp`, then `dev` under the

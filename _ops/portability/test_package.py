@@ -685,6 +685,25 @@ refused(digests, reuse=True)
                 read(private["repository_id"], deadline=float("inf"))
         public_read.assert_not_called()
 
+    def test_repo_platform_hands_scheduler_to_its_repository_owner(self):
+        from types import ModuleType, SimpleNamespace
+        import personal_repo_platform_launch as platform
+        from personal_checkout_inventory import Refused
+
+        adoption = ModuleType("repo_platform.adoption")
+        adoption.DeliveryClassification = lambda *fields: fields
+        source = Path(__file__).resolve().with_name("personal_repo_platform_launch.py")
+        with (patch.object(platform, "__file__", str(source)),
+              patch.dict(sys.modules, {"repo_platform.adoption": adoption})):
+            _, read = platform._owner_readers()
+            name = "KleinPerkins/chaos-scheduler"
+            hosted = SimpleNamespace(full_name=name, repository_id=1276794021)
+            self.assertEqual(read(hosted, deadline=float("inf"))[:3],
+                             (1276794021, name, "native-github"))
+            hosted.repository_id = 1276794022
+            with self.assertRaisesRegex(Refused, "identity differs"):
+                read(hosted, deadline=float("inf"))
+
     def select_new_doctor(self):
         import personal_dev_skills as dev
         previous = dev.RELEASES["dev-doctor"]

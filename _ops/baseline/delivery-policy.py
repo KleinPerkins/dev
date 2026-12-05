@@ -6,6 +6,7 @@ import subprocess
 import sys
 
 POLICY = Path(__file__).with_name('delivery-policy.json')
+SCHEDULER = 'KleinPerkins/chaos-scheduler'
 
 
 def unique(pairs):
@@ -30,10 +31,10 @@ def load_policy():
             or policy['live_mutation_authorized'] is not False
             or policy['dev_names'] != ['KleinPerkins/dev-temp', 'KleinPerkins/dev']
             or policy['rejected_repository_ids'] != [1278387789]
-            or policy['excluded'] != ['KleinPerkins/chaos-scheduler']):
+            or policy['excluded'] != []):
         raise ValueError('policy authority mismatch')
     rows = policy['repositories']
-    if not isinstance(rows, list) or len(rows) != 20:
+    if not isinstance(rows, list) or len(rows) != 21:
         raise ValueError('cohort size mismatch')
     seen, ids, counts = set(), set(), {}
     for row in rows:
@@ -43,16 +44,20 @@ def load_policy():
         if (not isinstance(name, str) or not name.startswith('KleinPerkins/')
                 or name in seen or type(identity) is not int or identity <= 0
                 or identity in ids or identity in policy['rejected_repository_ids']
-                or disposition not in {'actions-app', 'private-no-ci', 'retired'}):
+                or disposition not in {'actions-app', 'private-no-ci', 'repository-owned', 'retired'}):
             raise ValueError('invalid cohort identity')
         seen.add(name); ids.add(identity)
         counts[disposition] = counts.get(disposition, 0) + 1
-    if counts != {'actions-app': 13, 'private-no-ci': 6, 'retired': 1}:
+    if counts != {'actions-app': 13, 'private-no-ci': 6, 'repository-owned': 1, 'retired': 1}:
         raise ValueError('cohort disposition mismatch')
     dev = next(row for row in rows if row['repository'] == 'KleinPerkins/dev')
     if dev != {'repository': 'KleinPerkins/dev', 'repository_id': 1459458379,
                'disposition': 'actions-app'}:
         raise ValueError('successor identity mismatch')
+    scheduler = next((row for row in rows if row['repository'] == SCHEDULER), None)
+    if scheduler != {'repository': SCHEDULER, 'repository_id': 1276794021,
+                     'disposition': 'repository-owned'}:
+        raise ValueError('Chaos Scheduler identity mismatch')
     return policy
 
 
@@ -99,6 +104,10 @@ def observe(root, policy):
         return 'PRIVATE_NO_CI_UNVERIFIED', 'Source has no workflows; live immutable identity and Actions-OFF observation remain required.'
     if disposition == 'retired':
         return 'RETIRED', 'Retired product; no enrollment or restoration.'
+    if disposition == 'repository-owned':
+        return ('REPOSITORY_OWNED_UNVERIFIED',
+                'Follow the product’s own CI, review, merge and release policy. '
+                'Confirm the live GitHub identity and PR controls with the product repository.')
     required = ['.github/ci-contract.json', '.github/workflows/ci.yml',
                 '.github/workflows/reviewer-app.yml', '.github/review-enrollments.json']
     missing = [name for name in required if not (root / name).is_file() or (root / name).is_symlink()]

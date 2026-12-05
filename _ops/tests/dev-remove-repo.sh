@@ -1335,6 +1335,7 @@ class DevRemoveRepoTests(unittest.TestCase):
             "capabilities/skills": "protected-target",
             "capabilities/mcp": "protected-target",
             "personal/chaos-scheduler": "protected-target",
+            "personal/src/KleinPerkins/chaos-scheduler": "protected-target",
             "alpha": "path-invalid",
             "personal": "path-invalid",
             "affirm": "path-invalid",

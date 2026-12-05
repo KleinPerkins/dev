@@ -795,11 +795,17 @@ Its repository remains private with no CI. Retire legacy delivery scaffolding be
 migration, preserving source, held WIP and historical evidence. New CI, publication
 and release design belong to PAC Mini Actions development after migration.
 
-The 13 public targets, six private/no-CI exceptions and retirement disposition are
-owned by `_ops/baseline/delivery-policy.json` and `_ops/POLICY.md` §6. Inclusion is
+The 13 shared public targets, six private/no-CI repositories, retired repository
+and repository-owned Chaos Scheduler route are recorded in
+`_ops/baseline/delivery-policy.json` and `_ops/POLICY.md` §6. Inclusion is
 not publication or activation. Sensitive policy/workflow changes use the same
 qualified agent-review/check path. Initial seed admission and external settings
 retain their exact administrative gates. See `docs/github-delivery.md`.
+
+Chaos Scheduler is maintained in its canonical Personal checkout. Its repository
+owns CI, review, merge and signed release delivery. Route dependency PRs to that
+repository's maintenance workflow. See the
+[Chaos Scheduler policy](_ops/POLICY.md#chaos-scheduler).
 
 ### 9e. Relationship to cpp
 `KleinPerkins/dev` does **not** govern cpp (`affirm/src/card-platform-product`), which runs its own heavier `_ops/` model (deterministic integrity engine, bot, branch protection). This home layer only *references* cpp and points agents at it. As always, **never write under `affirm/`** from the home layer — the sanctioned exceptions are the ecosystem orchestrator's governed PR into cpp (§10) and, narrowly, whole-checkout removal of a retired clone by `/dev-remove-repo` after a preflight proves nothing is writing there (`_ops/POLICY.md` §7). cpp itself is never removed from here, and detaching it from a removed checkout stays a governed PR in cpp.

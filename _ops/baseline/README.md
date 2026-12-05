@@ -25,7 +25,7 @@ installers only against explicit disposable fixture roots.
 ## Dispositions and delivery
 
 The exact public CI/App cohort contains 13 KleinPerkins repositories. Six remain
-private with no CI; Sterling's retired video project remains excluded. Names route
+private with no CI. Sterling's video project remains retired. Names route
 classification; live mutation must verify the immutable repository ID and approved
 name. Unknown repositories remain unenrolled and never default to controller use.
 A classification record is not a readiness or publication receipt.
@@ -40,8 +40,13 @@ Self-hosted runners remain forbidden. See [Dev delivery](../../docs/github-deliv
 
 Private/no-CI repositories must not be published or enrolled by scaffold defaults.
 Existing held work and host services remain unchanged until their accepted gates.
-Scheduler's future common-framework convergence preserves its public release process;
-this bounded transition does not modify its source or runtime.
+
+Chaos Scheduler is a public Personal product with the `repository-owned`
+disposition. `list` identifies the product route and `verify` reports it as a
+local observation. Follow the product's own CI, review, merge and release gates
+for maintenance. The generic baseline `apply`, new-repository scaffold and
+retired controller refuse this route. See [Dev policy](../POLICY.md#chaos-scheduler)
+for the identity and activation boundaries.
 
 ## Scaffolding and verification
 
