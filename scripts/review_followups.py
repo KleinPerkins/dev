@@ -43,7 +43,9 @@ def approved_record(api, prefix, pull):
         require(all(current[k] == value for k, value in {'pr': number, 'pr_node_id': pull['node_id'],
                 'head_sha': head, 'base_sha': base, 'repository': app.REPOSITORY,
                 'repository_id': app.REPOSITORY_ID}.items()), 'P3 review differs from merge')
-        contract.validate_record(record, current, contract.timestamp(approval['submitted_at']), passing=True)
+        # The exact App approval digest binds the historical rubric.
+        contract.validate_record(record, current, contract.timestamp(approval['submitted_at']),
+                                 passing=True, historical=True)
         return record
     raise contract.Invalid('approved P3 review record is unavailable')
 

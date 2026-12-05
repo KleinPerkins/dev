@@ -591,7 +591,7 @@ def portable_capture(repo, request, policy, enrollments, publication, classifica
     frozen, contents = freeze(repo, request, policy, enrollments, publication)
     validate_classification(frozen['manifest']['files'], classification, request['classification_sha256'])
     validate_checks(repo, checks, frozen)
-    operation = uuid.uuid4().hex
+    operation = str(uuid.uuid4())
     started = review.utc()
     packets, _ = prepare(frozen, contents, operation)
 

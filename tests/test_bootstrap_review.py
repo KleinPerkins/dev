@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -212,6 +213,32 @@ class CaptureOperation(unittest.TestCase):
             return b.capture(ROOT,request,b'policy',b.canonical(registry).encode(),{},classification,enrollment,checks,'mock-cli')
     def test_complete_direct_operation_returns_disjoint_private_evidence(self):
         receipt=self.perform();self.assertEqual(receipt['schema'],'dev-bootstrap-review/v1');self.assertFalse(receipt['authorizes_upload']);self.assertEqual(receipt['coverage']['result'],'complete');self.assertNotIn('synthetic@example.invalid',json.dumps(receipt))
+    def test_portable_capture_dispatches_and_closes_full_tree(self):
+        _, _, registry, contents, classification, request, frozen, checks = self.inputs()
+        repository_id = registry['repository_id']
+        registry['portable_review'] = 'v2'
+        request = dict(request, repository_id=repository_id)
+        frozen = dict(frozen, request=request)
+        responder = (
+            "import json, sys\n"
+            "request = json.load(sys.stdin)\n"
+            "json.dump(dict(verdict='pass', coverage='complete', summary='Reviewed fixture',\n"
+            "               findings=[], unresolved_findings=[],\n"
+            "               binding=request['packet']['binding']), sys.stdout)\n"
+        )
+        routes = [{'kind': 'agent', 'name': 'fixture', 'repository_id': repository_id,
+                   'timeout': 10, 'argv': [sys.executable, '-I', '-B', '-c', responder]}]
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.object(b.ci, 'policy', return_value=check_policy()), \
+                patch.object(b, 'freeze', return_value=(frozen, contents)):
+            receipt = b.portable_capture(ROOT, request, b'policy', b.canonical(registry).encode(), {},
+                                         classification, checks, routes, Path(temp))
+        self.assertEqual(receipt['schema'], 'dev-bootstrap-review/v2')
+        self.assertEqual(receipt['coverage']['files'], len(contents))
+        self.assertEqual(receipt['coverage']['result'], 'complete')
+        self.assertEqual(receipt['synthesis']['binding']['operation_id'], receipt['capture_operation_id'])
+        self.assertFalse(receipt['authorizes_upload'])
+
     def test_account_change_and_incomplete_latest_report_refuse(self):
         account=self.inputs()[0];reads=[account,dict(account,email='changed@example.invalid')]
         with self.assertRaises(b.review.CaptureError):self.perform(account_override=lambda *a:reads.pop(0))

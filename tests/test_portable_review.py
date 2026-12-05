@@ -177,6 +177,24 @@ class P3IssuesTests(unittest.TestCase):
                 followups.pushed_merge_numbers(api, invalid, revision)
         api.pages.assert_not_called()
 
+    def test_app_approved_followup_uses_the_rubric_at_approval(self):
+        app = followups.app
+        approved = record(report('P3'), dict(target(), repository=app.REPOSITORY))
+        approved['rubric_sha256'] = contract.digest(b'previous rubric')
+        entry = comment(approved, 1)
+        approved_at = contract.utc()
+        merge_sha = 'f' * 40
+        pull = {'number': 2, 'node_id': 'PR_2', 'head': {'sha': 'a' * 40},
+                'merged': True, 'merged_at': approved_at, 'merged_by': {'id': app.BOT_ID},
+                'merge_commit_sha': merge_sha}
+        approval = {'id': 2, 'state': 'APPROVED', 'user': {'id': app.BOT_ID},
+                    'commit_id': 'a' * 40, 'submitted_at': approved_at,
+                    'body': contract.APPROVAL + contract.digest(contract.canonical(approved))}
+        api = Mock()
+        api.request.return_value = {'sha': merge_sha, 'parents': [{'sha': 'b' * 40}]}
+        api.pages.side_effect = [[approval], [entry]]
+        self.assertEqual(followups.approved_record(api, '/repos/' + app.REPOSITORY, pull), approved)
+
     def test_issue_is_actionable_and_retries_deduplicate_closed_issues(self):
         api = Mock()
         api.request.side_effect = [{'number': 2}, {'number': 42}, {'number': 2}]
