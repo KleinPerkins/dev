@@ -170,7 +170,7 @@ def prepare_owner(args, home):
         physical = OwnerPhysicalBindings(tuple(proofs))
         for binding in bindings:
             physical.find(binding)
-        read_hosting, _ = _owner_readers()
+        read_hosting, _ = _owner_readers(home)
         issue_path_evidence(inventory, version, args.operation, args.checkout, physical=physical,
                             read_hosting=read_hosting, deadline=time.monotonic() + 30)
         plan = preview_owner_session(home, None, args.operation, settings=settings, physical=physical)

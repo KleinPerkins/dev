@@ -1,15 +1,24 @@
 """Read GitHub checkout authority by immutable repository ID."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 from math import ceil
+import os
+from pathlib import Path
 import re
+import selectors
+import signal
+import stat
 import subprocess
+from tempfile import TemporaryDirectory
 import time
 from urllib.parse import quote, unquote
 
 from personal_checkout_inventory import Refused
+from personal_package_files import verified_executable_copy
+from personal_scope import operator_home
 
 
 MAX_RESPONSE_BYTES = 256 * 1024
@@ -220,3 +229,143 @@ def _read_repository_once(repository_id, deadline, get):
         raise Refused("the GitHub repository changed during the default branch read")
     return GitHubRepositoryObservation(repository_id, full_name, default, head, private, protected,
                                        int(time.time()), ref_time)
+
+
+PERSONAL_ACCOUNT_CONFIG = b"github.com:\n    user: KleinPerkins\n    users:\n        KleinPerkins: {}\n"
+
+
+@contextmanager
+def _sealed_config():
+    root = Path("/tmp").resolve(strict=True)
+    info = root.stat()
+    if info.st_uid != 0 or not (info.st_mode & stat.S_ISVTX):
+        raise Refused("the Personal GitHub reader requires the protected system temporary directory")
+    with TemporaryDirectory(prefix="dev-personal-gh-", dir=root) as temporary:
+        location = Path(temporary)
+        fd = os.open(location / "hosts.yml", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400)
+        with os.fdopen(fd, "wb") as snapshot:
+            snapshot.write(PERSONAL_ACCOUNT_CONFIG)
+        location.chmod(0o500)
+        try:
+            yield location
+        finally:
+            location.chmod(0o700)
+
+
+def _admitted_path(path, repository):
+    if path in ("/user", repository):
+        return True
+    prefix = repository + "/branches/"
+    if not path.startswith(prefix):
+        return False
+    encoded = path.removeprefix(prefix)
+    return quote(validate_branch_name(unquote(encoded)), safe="") == encoded
+
+
+def _bounded_command(argv, *, env, cwd, deadline, maximum):
+    """Drain both pipes together and stop retaining bytes at the combined limit."""
+    with (subprocess.Popen(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as child,
+          selectors.DefaultSelector() as ready):
+        stdout = bytearray()
+        stderr = bytearray()
+        try:
+            ready.register(child.stdout, selectors.EVENT_READ, stdout)
+            ready.register(child.stderr, selectors.EVENT_READ, stderr)
+            while ready.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv, 0)
+                for key, _ in ready.select(remaining):
+                    space = maximum - len(stdout) - len(stderr)
+                    chunk = os.read(key.fd, min(65536, space + 1))
+                    if len(chunk) > space:
+                        raise Refused("the Personal GitHub response exceeded its read limit")
+                    if chunk:
+                        key.data.extend(chunk)
+                    else:
+                        ready.unregister(key.fileobj)
+            code = child.wait(timeout=max(0, deadline - time.monotonic()))
+            if code:
+                raise subprocess.CalledProcessError(code, argv, stderr=bytes(stderr))
+            return bytes(stdout)
+        finally:
+            if ready.get_map() or child.poll() is None:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+
+@dataclass(frozen=True)
+class PersonalGitHubClient:
+    binary: Path
+    length: int
+    digest: str
+
+    def read(self, home, repository_id, expected_name, *, deadline):
+        if type(repository_id) is not int or not 0 < repository_id < 2**63:
+            raise Refused("an immutable GitHub repository ID is required")
+        if time.monotonic() >= deadline:
+            raise Refused("the private GitHub read exceeded its deadline")
+        try:
+            if home != operator_home():
+                raise Refused("the Personal GitHub profile must belong to the current operator")
+            with (verified_executable_copy(self.binary, self.length, self.digest) as executable,
+                  _sealed_config() as config):
+                return self._read(executable, home, config, repository_id, expected_name, deadline=deadline)
+        except Refused:
+            raise
+        except (OSError, ValueError):
+            raise Refused("the pinned Personal GitHub client or account configuration is unavailable") from None
+
+    def _read(self, executable, home, config, repository_id, expected_name, *, deadline):
+        environment = {"HOME": str(home), "GH_CONFIG_DIR": str(config), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                       "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "GH_NO_EXTENSION_UPDATE_NOTIFIER": "1",
+                       "GH_TELEMETRY": "false"}
+
+        def command(args, env, limit, maximum=MAX_RESPONSE_BYTES):
+            remaining = limit - time.monotonic()
+            if remaining <= 0:
+                raise Refused("the private GitHub read exceeded its deadline")
+            try:
+                return _bounded_command([str(executable), *args], env=env, cwd=config,
+                                        deadline=min(limit, time.monotonic() + PUBLIC_REQUEST_TIMEOUT_SECONDS),
+                                        maximum=maximum)
+            except subprocess.TimeoutExpired:
+                raise TransientProviderRead("the Personal GitHub read timed out") from None
+            except subprocess.CalledProcessError as error:
+                if re.search(rb"\(HTTP (?:429|502|503|504)\)", error.stderr or b""):
+                    raise TransientProviderRead("the Personal GitHub transport is temporarily unavailable") from None
+                raise Refused("the enrolled Personal GitHub account could not complete the read") from None
+
+        credential = command(["auth", "token", "--hostname", "github.com", "--user", "KleinPerkins", "--no-refresh"],
+                             environment, deadline, maximum=8192).strip()
+        if not re.fullmatch(rb"[!-~]{1,4096}", credential):
+            raise Refused("the enrolled Personal GitHub credential is unavailable")
+        authenticated = {**environment, "GH_TOKEN": credential.decode("ascii")}
+
+        def request(path, *, deadline):
+            if not _admitted_path(path, f"/repositories/{repository_id}"):
+                raise Refused("the private GitHub read is outside the selected repository")
+            raw = command(["api", "--hostname", "github.com", "--method", "GET",
+                           "--header", "Accept: application/vnd.github+json",
+                           "--header", "Cache-Control: no-cache",
+                           "--header", "X-GitHub-Api-Version: 2022-11-28", path], authenticated, deadline)
+            try:
+                return json.loads(raw, object_pairs_hook=_unique_object)
+            except (ValueError, RecursionError):
+                raise Refused("the Personal GitHub metadata response is unavailable") from None
+
+        def confirm_account():
+            account = request("/user", deadline=deadline)
+            if (not isinstance(account, dict) or type(account.get("id")) is not int
+                    or (account["id"], account.get("login")) != (49759187, "KleinPerkins")):
+                raise Refused("the enrolled KleinPerkins Personal GitHub account is required")
+
+        confirm_account()
+        result = read_github_repository(repository_id, deadline=deadline, get=request)
+        confirm_account()
+        if not result.private or result.full_name != expected_name:
+            raise Refused("the observed private GitHub repository differs from Dev's delivery policy")
+        return result

@@ -78,7 +78,7 @@ def main(argv=None):
             return create(home, argv[1:])
         if argv[0] not in {"preview", "adopt"}:
             raise ValueError("choose preview, adopt or create")
-        read_hosting, read_delivery = _owner_readers()
+        read_hosting, read_delivery = _owner_readers(home)
         if any(arg.partition("=")[0] in {"--project-id", "--thread-id", "--expected-title"} for arg in argv):
             codex_home = Path(os.environ.get("CODEX_HOME") or home / ".codex")
             _, client = profile_release()

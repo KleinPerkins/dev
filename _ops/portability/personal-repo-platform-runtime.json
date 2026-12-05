@@ -65,6 +65,11 @@
       "70ea893ff656dd39f8a7b88096cba0ebafad26750ee77d4a9062e6c7523c297c"
     ]
   },
+  "personal_github": {
+    "binary": "/opt/homebrew/Cellar/gh/2.103.3/bin/gh",
+    "length": 39041474,
+    "sha256": "258d12a00ca7939294c4b9a977eae72dc74882f8c4293012126f8d2da27e9d2e"
+  },
   "previous": {
     "files": {
       "repo_platform/adoption.py": [

@@ -1,5 +1,9 @@
+from hashlib import sha256
 import json
+from pathlib import Path
 import subprocess
+import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import time
 import unittest
@@ -7,6 +11,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import quote
 
 from github_checkout_provider import (
+    PersonalGitHubClient, _bounded_command,
     GitHubRateLimited, Refused, TransientProviderRead, public_github_get, read_github_repository,
 )
 
@@ -308,3 +313,88 @@ class GitHubProviderTests(unittest.TestCase):
             self.observation(backend)
         sleep.assert_not_called()
         self.assertEqual(backend.call_count, 3)
+
+
+class PersonalGitHubProviderTests(unittest.TestCase):
+    def setUp(self):
+        home = self.enterContext(TemporaryDirectory())
+        self.home = Path(home).resolve()
+        self.binary = self.home / "gh"
+        self.binary.write_bytes(b"fixture-executable")
+        self.binary.chmod(0o500)
+        self.client = PersonalGitHubClient(self.binary, 18, sha256(b"fixture-executable").hexdigest())
+        self.enterContext(patch("github_checkout_provider.operator_home", return_value=self.home))
+        self.account = {"id": 49759187, "login": "KleinPerkins"}
+        self.name = "KleinPerkins/private-fixture"
+        self.routes = []
+        self.temporary_paths = set()
+
+    def respond(self, argv, *, env, cwd, **options):
+        self.assertEqual(cwd.stat().st_mode & 0o777, 0o500)
+        self.assertEqual(Path(env["GH_CONFIG_DIR"]), cwd)
+        config = cwd / "hosts.yml"
+        self.assertEqual(config.stat().st_mode & 0o777, 0o400)
+        self.assertEqual(config.read_text(), "github.com:\n    user: KleinPerkins\n    users:\n        KleinPerkins: {}\n")
+        self.assertNotIn("GITHUB_TOKEN", env)
+        executable = Path(argv[0])
+        self.assertNotEqual(executable, self.binary)
+        self.assertEqual(executable.read_bytes(), b"fixture-executable")
+        self.temporary_paths.update((executable.parent, cwd))
+        if argv[1:3] == ["auth", "token"]:
+            self.assertNotIn("GH_TOKEN", env)
+            self.assertEqual(argv[3:], ["--hostname", "github.com", "--user", "KleinPerkins", "--no-refresh"])
+            self.routes.append("credential")
+            return b"synthetic-credential\n"
+        self.assertEqual(argv[1:6], ["api", "--hostname", "github.com", "--method", "GET"])
+        self.assertEqual(env["GH_TOKEN"], "synthetic-credential")
+        route = argv[-1]
+        self.routes.append(route)
+        payload = {
+            "/user": self.account,
+            "/repositories/902": REPO | {"full_name": self.name, "default_branch": "release/next"},
+            "/repositories/902/branches/release%2Fnext": BRANCH | {"name": "release/next"},
+        }[route]
+        return json.dumps(payload).encode()
+
+    def test_private_reads_use_sealed_inputs_and_selected_immutable_identity(self):
+        with patch("github_checkout_provider._bounded_command", side_effect=self.respond):
+            received = self.client.read(self.home, 902, self.name, deadline=deadline())
+        self.assertTrue(received.private)
+        self.assertEqual(received.default_head, "b" * 40)
+        self.assertEqual(self.routes, ["credential", "/user", "/repositories/902",
+                                       "/repositories/902/branches/release%2Fnext", "/repositories/902", "/user"])
+        self.assertFalse(any(path.exists() for path in self.temporary_paths))
+
+    def test_other_account_is_refused_before_repository_access(self):
+        self.account = {"id": 1234, "login": "KleinPerkins"}
+        with (patch("github_checkout_provider._bounded_command", side_effect=self.respond),
+              self.assertRaisesRegex(Refused, "Personal GitHub account")):
+            self.client.read(self.home, 902, self.name, deadline=deadline())
+        self.assertEqual(self.routes, ["credential", "/user"])
+
+    def test_private_result_requires_matching_repository_name_and_visibility(self):
+        for expected, private in ((self.name + "-changed", True), (self.name, False)):
+            with (self.subTest(expected=expected, private=private),
+                  patch.dict(REPO, private=private),
+                  patch("github_checkout_provider._bounded_command", side_effect=self.respond),
+                  self.assertRaisesRegex(Refused, "private GitHub repository differs")):
+                self.client.read(self.home, 902, expected, deadline=deadline())
+
+    def test_changed_binary_cannot_request_the_credential(self):
+        self.binary.chmod(0o700)
+        self.binary.write_bytes(b"altered-executable")
+        with (patch("github_checkout_provider._bounded_command") as runner,
+              self.assertRaises(Refused)):
+            self.client.read(self.home, 902, self.name, deadline=deadline())
+        runner.assert_not_called()
+
+    def test_subprocess_enforces_combined_limit_while_reading_either_pipe(self):
+        for fd in (1, 2):
+            with self.subTest(fd=fd), self.assertRaisesRegex(Refused, "response exceeded its read limit"):
+                _bounded_command([sys.executable, "-c", f"import os; os.write({fd}, b'x' * 65536)"],
+                                 env={}, cwd=self.home, deadline=deadline(), maximum=1024)
+
+    def test_subprocess_times_out_after_output_pipes_close(self):
+        with self.assertRaises(subprocess.TimeoutExpired):
+            _bounded_command([sys.executable, "-c", "import os,time; os.close(1); os.close(2); time.sleep(4)"],
+                             env={}, cwd=self.home, deadline=time.monotonic()+0.3, maximum=1024)

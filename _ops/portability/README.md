@@ -95,6 +95,12 @@ and Terminal select a folder. To also verify a registered Codex project,
 supply its existing `--project-id` and the linked worktree's `--thread-id`
 when applicable.
 
+For an admitted private checkout, Dev selects the private/no-CI policy row by
+immutable repository ID. Its pinned GitHub CLI uses the existing Personal
+login to check the account, repository identity and default branch. A missing
+client or credential, an unexpected account, or a change of repository identity
+stops adoption. Public metadata reads use the unauthenticated transport.
+
 To roll back, run the previous supported Dev release's standalone install
 and check from its checkout. To withdraw the command, use
 `bash bootstrap.sh --repo-platform withdraw`. Both operations check Dev's
