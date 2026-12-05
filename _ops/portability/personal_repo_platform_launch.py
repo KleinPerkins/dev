@@ -373,6 +373,9 @@ def _owner_readers():
                         or matches[0]["repository_id"] != hosted.repository_id):
             raise Refused("the observed repository identity differs from Dev's delivery policy")
         disposition = owner["classify"](name, policy)
+        if disposition == "repository-owned":
+            # Repo-platform already uses this handoff for native product CI and App delivery.
+            disposition = "native-github"
         return DeliveryClassification(hosted.repository_id, name, disposition, revision)
 
     return read_hosting, read_delivery

@@ -20,6 +20,11 @@
       "disposition": "private-no-ci"
     },
     {
+      "repository": "KleinPerkins/chaos-scheduler",
+      "repository_id": 1276794021,
+      "disposition": "repository-owned"
+    },
+    {
       "repository": "KleinPerkins/cpp",
       "repository_id": 1283982665,
       "disposition": "private-no-ci"
@@ -112,8 +117,6 @@
   "rejected_repository_ids": [
     1278387789
   ],
-  "excluded": [
-    "KleinPerkins/chaos-scheduler"
-  ],
+  "excluded": [],
   "live_mutation_authorized": false
 }

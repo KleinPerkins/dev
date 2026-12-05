@@ -117,7 +117,8 @@ DENY_REL = {
     "affirm/src/card-platform-product": "cpp is separately governed; its checkout is never removed from the home layer",
     "capabilities/skills": "the global skills hub is shared infrastructure",
     "capabilities/mcp": "the MCP monorepo is shared infrastructure",
-    "personal/chaos-scheduler": "chaos-scheduler is a permanent hard no-touch exclusion",
+    "personal/chaos-scheduler": "the product owner governs Chaos Scheduler checkout retirement",
+    "personal/src/KleinPerkins/chaos-scheduler": "the product owner governs Chaos Scheduler checkout retirement",
 }
 
 
@@ -1054,6 +1055,9 @@ def classify_path(ctx, raw):
     if not candidate.startswith(prefix):
         raise PathProblem("outside-root", "the path is outside the dev root (%s); give a path inside it in canonical form" % ctx.root)
     rel = candidate[len(prefix):]
+    protected = DENY_FOLDED.get(fold_name(rel))
+    if protected:
+        raise PathProblem("protected", protected)
     comps = rel.split("/")
     root_class = None
     for parent, klass in ALLOWED_PARENTS.items():
@@ -1066,9 +1070,6 @@ def classify_path(ctx, raw):
             "only whole checkouts are removable: affirm/src/<name>, affirm/vendor/<name>, personal/<name> or capabilities/<name> "
             "(a repository name alone is never enough)",
         )
-    protected = DENY_FOLDED.get(fold_name(rel))
-    if protected:
-        raise PathProblem("protected", protected)
     return rel, comps, root_class
 
 

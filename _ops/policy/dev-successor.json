@@ -238,12 +238,12 @@
     {
       "git_mode": "100644",
       "path": "OPERATING-MANUAL.md",
-      "sha256": "d39d8654c3a3775fa73ca3e080643be8d441448ad7df7a27ed49c3a19b6d6dac"
+      "sha256": "6da70acf18c3739db4576c033ef9c40cbb2daef4379b05ac1d4cabedcff4f518"
     },
     {
       "git_mode": "100644",
       "path": "_ops/POLICY.md",
-      "sha256": "73cd6424ab07021d1c1df523c75a4d37b4fb5d9bdd5f44d4358b887e08abd063"
+      "sha256": "09d0245ba14248c64004f8aa35295e38eafcd7da1a5a4df3b1c2932214fcf3a9"
     },
     {
       "git_mode": "100644",
@@ -253,7 +253,7 @@
     {
       "git_mode": "100644",
       "path": "_ops/rules/agent-context.md",
-      "sha256": "19696f038ea99f7595fbbee0d1f35f93ac0b850e1f995d3b1e1036fe6616d61e"
+      "sha256": "b475aa53aff0c73f8e113cb7e7e5acf0ad2df6fe434373fe9d5dfb01b92450da"
     }
   ],
   "runtime_authority": false,

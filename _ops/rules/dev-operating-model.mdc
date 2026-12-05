@@ -47,12 +47,12 @@ See `OPERATING-MANUAL.md` §10 for the complete ecosystem model. Preserve these 
 ## Repo Control And PR Automation
 
 - The installed PR controller is retired. PAC mini actions is planned work; it supplies no current review or delivery service. Legacy controller mutation commands must refuse instead of restoring dead checks.
-- The explicit cohort in `_ops/baseline/delivery-policy.json` selects Actions/App, private/no-CI and retired dispositions. A name is a routing hint; settings changes require the observed immutable repository identity. Unknown repositories remain unenrolled.
+- The explicit cohort in `_ops/baseline/delivery-policy.json` selects Actions/App, repository-owned, private/no-CI and retired dispositions. A name is a routing hint; settings changes require the observed immutable repository identity. Unknown repositories remain unenrolled.
 - Public cohort delivery requires complete meaningful sharded GitHub Actions CI on bounded standard hosted runners. Self-hosted runners remain forbidden. Private/no-CI exceptions remain private and receive no CI enrollment.
 - The authoring agent initiates fresh independent review. Under the portable review release, the environment selects a hosted or local reviewer and ordered fallbacks. Mark ready only after complete coverage with zero P0–P2 findings for the current head, base and policy. Track P3 findings after merge. While staged, the existing same-origin review rules govern.
 - The qualified Chaos Scheduler App alone approves and performs native squash immediately when merge-ready, and may enable native auto-merge under the legacy review rules. Agents maintain eligible PRs through verified merge, but never bypass protections or call merge/auto-merge APIs themselves. Sensitive CI/governance changes follow the same review/check gates.
 - Initial source admission, external settings and host installation require their concrete accepted administrative gates. Source tests, seed presence and copied receipts are not runtime qualification.
-- `chaos-scheduler` is a permanent hard no-touch exclusion for general Dev operations. Its product owner handles separately approved work. Preserve its running services and held WIP.
+- `KleinPerkins/chaos-scheduler` is a Personal product at `~/dev/personal/src/KleinPerkins/chaos-scheduler`. Follow its repository-owned maintenance, CI, review, merge and release policy. Preserve running services and held work. Generic baseline writes are fenced, and portable review activation belongs to the product owner.
 
 ## This Repo
 

@@ -20,8 +20,8 @@ g,w,s=m.g,m.w,m.s
 LIB=Path(__file__).parents[1]/'bin/baseline-lib.sh'
 # Successor delivery-policy changes leave the eight qualified pure baseline bodies
 # unchanged. Bind this reviewed library container separately from historical provenance.
-LIB_SHA256='72dc35fc69a318c92c77a9fd64c24dd2d550cad678fbe46aba559ad572273ea2'
-CURRENT_OWNER_LIBRARY_BLOB='ea14195da47b61e55734e8ebdca8cf16bc957700'
+LIB_SHA256='1f06b6a3eb93da7fa004fe0ec47c8b8776de26dd571e8595c00770229324955a'
+CURRENT_OWNER_LIBRARY_BLOB='ee366ee76f9bd26337560f36a49fffd87aa0e0a2'
 
 
 def observe(scope,tool):
