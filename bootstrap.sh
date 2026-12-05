@@ -20,6 +20,10 @@ cd "$ROOT"
 # Personal setup must dispatch before *any* legacy installer or host mutation.
 # Source reconstruction and Personal Codex configuration have separate entry points.
 # Neither falls through to the work-machine bootstrap on an error.
+if [ "${1:-}" = "--repo-platform" ]; then
+  shift
+  exec python3 -I -B "$ROOT/_ops/portability/install_repo_platform.py" "$@"
+fi
 if [ "${1:-}" = "--profile" ]; then
   case "${2:-}" in
     personal|personal-codex)

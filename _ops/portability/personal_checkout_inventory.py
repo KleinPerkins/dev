@@ -502,6 +502,47 @@ class Inventory:
                     raise Refused("the durable owner evidence record differs from its committed digest")
             return CurrentOwnerEvidence(version, digest, bindings, record)
 
+    def selection_history(self, bindings, *, deadline):
+        """Read prior committed selection records for the exact admitted Git identities."""
+        by_path = {b.checkout: b for b in bindings}
+        history = {path: [] for path in by_path}
+        other_keys = {path: set() for path in by_path}
+        with self._gate(deadline), self._open() as db:
+            db.execute("BEGIN")
+            rows = db.execute("SELECT request, result FROM lifecycle WHERE phase = 'finished'")
+            for request, result in rows:
+                if time.monotonic() >= deadline:
+                    raise Refused("the historical checkout selection read exceeded its budget")
+                changes = json.loads(request)["changes"]
+                matching = [path for path in by_path.keys() & changes.keys() if changes[path]]
+                if not matching:
+                    continue
+                committed = json.loads(result)
+                saved = committed.get("owner_record")
+                if committed["outcome"] != "committed" or saved is None:
+                    continue
+                if "sha256:" + sha256(saved.encode()).hexdigest() != committed["owner_evidence"]:
+                    raise Refused("the historical checkout record differs from its committed digest")
+                record = json.loads(saved)
+                for path in matching:
+                    observations = [row for row in record["observations"] if row["checkout"] == path]
+                    if len(observations) != 1:
+                        raise Refused("the historical checkout selection is ambiguous")
+                    observation, = observations
+                    # A changed grant is still the same Git checkout. A
+                    # replacement checkout at a reused path is a separate one.
+                    if all(changes[path].get(name) == value for name, value in asdict(by_path[path]).items()
+                           if name != "operations"):
+                        history[path].append((record["schema"], observation))
+                    else:
+                        other_keys[path].add(observation.get("recovery_key") or
+                                             observation.get("native_selection_digest"))
+        for path, records in history.items():
+            if any((row.get("recovery_key") or row.get("native_selection_digest")) in other_keys[path]
+                   for _, row in records):
+                raise Refused("a prior checkout at this path shares its recovery identity")
+        return history
+
     def _request(self, expected, operation, changes, policy=None, *, prepared_evidence=None):
         if not isinstance(operation, str) or not operation or (not changes and policy is None):
             raise Refused("a lifecycle request needs an operation ID and a requested change")
@@ -766,7 +807,8 @@ class Inventory:
             raise Refused("a canonical UTF-8 owner evidence record is required") from error
         if text != canonical_text:
             raise Refused("a canonical UTF-8 owner evidence record is required")
-        if (not isinstance(record, dict) or record.get("schema") != "dev-checkout-owner-evidence/v1"
+        schemas = {"dev-checkout-owner-evidence/v1", "dev-checkout-owner-evidence/v2"}
+        if (not isinstance(record, dict) or record.get("schema") not in schemas
                 or record.get("operation") != operation):
             raise Refused("the owner evidence does not bind the reserved operation")
         if not isinstance(record.get("physical_binding_digest"), str) or not re.fullmatch(

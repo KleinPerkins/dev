@@ -70,6 +70,37 @@ complete owner workflow; raw descriptor hashes are not installed hashes.
 
 ## Usage
 
+### Run repo-platform from Factory or Terminal
+
+Run these commands from the released Dev checkout, then put `~/.local/bin` on
+the command search path of your shell or Factory session.
+
+```sh
+bash bootstrap.sh --repo-platform install
+bash bootstrap.sh --repo-platform check
+repo-platform create sample.product --dry-run
+repo-platform preview /absolute/path/to/checkout
+repo-platform adopt /absolute/path/to/checkout
+```
+
+Dev installs the pinned repo-platform, Skills index and product creator.
+Creation defaults to a private repository. For a real create, Factory or the
+terminal operator sets a unique `DEV_SESSION_ID` for the writer. Retain that
+value for `create NAME --resume`, which checks the creator journal before
+continuing. `--no-push` still creates the GitHub repository. Preview and
+adoption require a prior Dev grant for the exact
+checkout and the configured Skills projection. The Dev owner can renew that
+evidence with `bootstrap.sh --repo-platform prepare-owner --help`. Factory
+and Terminal select a folder. To also verify a registered Codex project,
+supply its existing `--project-id` and the linked worktree's `--thread-id`
+when applicable.
+
+To roll back, run the previous supported Dev release's standalone install
+and check from its checkout. To withdraw the command, use
+`bash bootstrap.sh --repo-platform withdraw`. Both operations check Dev's
+ownership of the installed entry. Private checkout evidence, adoption results
+and creation journals stay in their owner-managed locations.
+
 ### Configure the standard Personal Codex skills
 
 On a new machine with a Dev checkout and Personal Codex, run this from the

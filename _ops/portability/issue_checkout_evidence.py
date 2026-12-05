@@ -6,6 +6,7 @@ import re
 import time
 
 from lib.contracts import INPUT_MAX, encode, json_load
+from checkout_selection import V1, V2, checkout_selection_digest, recovery_identity
 from checkout_git_config import CONFIG_PROOF_FIELDS, config_proof, observe_git_config
 from github_checkout_provider import GitHubRepositoryObservation, validate_branch_name
 from native_checkout_project import NativeProjectBinding, selection_digest
@@ -46,6 +47,54 @@ class OwnerCheckoutObservation:
                    hosting.identity_observed_at, hosting.ref_observed_at, native.selection_digest, native.thread_id)
 
 
+PATH_READ_TIMES = {
+    "checkout_observed_at": "Dev checkout",
+    "github_identity_observed_at": "GitHub repository identity",
+    "github_ref_observed_at": "GitHub default ref",
+}
+
+
+@dataclass(frozen=True)
+class PathObservation:
+    checkout: str
+    repository_id: int
+    github_name: str
+    default_branch: str
+    default_head: str
+    github_identity_observed_at: int
+    github_ref_observed_at: int
+    checkout_selection_digest: str
+    recovery_key: str
+    legacy_project_id: str | None
+    legacy_thread_id: str | None
+
+
+def issue_path_evidence(inventory, expected, operation, checkouts, *, physical, read_hosting, deadline):
+    """Reissue prior Dev admission using physical checkout and independent provider evidence."""
+    paths = tuple(lexical(path) for path in checkouts)
+    if not paths or len(set(paths)) != len(paths):
+        raise Refused("select each admitted checkout exactly once")
+    bindings = inventory.owner_observation_scope(expected, operation, paths, deadline=deadline)
+    if any(b.provider != "github" or "adopt" not in b.operations for b in bindings):
+        raise Refused("Dev has not admitted the selected checkout for adoption")
+    history = inventory.selection_history(bindings, deadline=deadline)
+    observations = {}
+    hosting = {}
+    for binding in bindings:
+        key, project, thread = recovery_identity(binding, history[binding.checkout])
+        if binding.repository_id not in hosting:
+            hosting[binding.repository_id] = read_hosting(binding.repository_id, deadline=deadline)
+        remote = hosting[binding.repository_id]
+        if not isinstance(remote, GitHubRepositoryObservation) or remote.repository_id != binding.repository_id:
+            raise Refused("the hosting response differs from the Dev-admitted repository")
+        observations[binding.checkout] = PathObservation(
+            binding.checkout, binding.repository_id, remote.full_name, remote.default_branch,
+            remote.default_head, remote.identity_observed_at, remote.ref_observed_at,
+            checkout_selection_digest(binding), key, project, thread)
+    return _issue(inventory, expected, operation, paths, observations, physical=physical,
+                  deadline=deadline, schema=V2)
+
+
 def observe_checkout_authorities(selections, *, repository_ids, read_native, read_hosting, deadline):
     """Read explicit native selections and Dev's current repository IDs using the owner transports."""
     if not selections or selections.keys() != repository_ids.keys():
@@ -74,6 +123,12 @@ def issue_checkout_evidence_reissue(inventory, expected, operation, selections, 
     revalidates the admitted scope and physical Git roles
     before storing their exact relationship. This helper does not grant access.
     """
+    return _issue(inventory, expected, operation, selections, observations, physical=physical,
+                  deadline=deadline, schema=V1)
+
+
+def _issue(inventory, expected, operation, selections, observations, *, physical, deadline, schema):
+    times = SOURCE_READ_TIMES if schema == V1 else PATH_READ_TIMES
     if not selections or not isinstance(physical, OwnerPhysicalBindings):
         raise Refused("the owner reissue requires explicit checkout selections and physical evidence")
     paths = sorted(lexical(path) for path in selections)
@@ -86,7 +141,11 @@ def issue_checkout_evidence_reissue(inventory, expected, operation, selections, 
         now = int(time.time())
         for binding in bindings:
             observation = observations[binding.checkout]
-            if (not isinstance(observation, OwnerCheckoutObservation)
+            if schema == V2:
+                if (not isinstance(observation, PathObservation) or observation.checkout != binding.checkout
+                        or observation.checkout_selection_digest != checkout_selection_digest(binding)):
+                    raise Refused("the current Dev checkout identity differs from the selection")
+            elif (not isinstance(observation, OwnerCheckoutObservation)
                     or observation.checkout != binding.checkout or not observation.project_id
                     or observation.project_id != selections[binding.checkout]
                     or observation.native_selection_digest != selection_digest(
@@ -100,7 +159,9 @@ def issue_checkout_evidence_reissue(inventory, expected, operation, selections, 
                     or not re.fullmatch(r"[0-9a-f]{40}", observation.default_head)):
                 raise Refused("the current GitHub identity differs from the admitted checkout")
             validate_branch_name(observation.default_branch)
-            for field, source in SOURCE_READ_TIMES.items():
+            for field, source in times.items():
+                if field == "checkout_observed_at":
+                    continue  # Measured inside the guarded physical read below.
                 observed_at = getattr(observation, field)
                 if type(observed_at) is not int or not 0 <= now - observed_at <= 86400:
                     raise Refused(f"a fresh {source} observation is required for the selected checkout")
@@ -116,7 +177,10 @@ def issue_checkout_evidence_reissue(inventory, expected, operation, selections, 
                 linked_relationship(binding, reader)
                 source = observations[binding.checkout]
                 git = observe_git_config(binding, reader, source.github_name, deadline)
-                verified.append(asdict(source) | git.fields())
+                row = asdict(source) | git.fields()
+                if schema == V2:
+                    row["checkout_observed_at"] = int(time.time())
+                verified.append(row)
         return {binding.checkout: binding for binding in bindings}, selected.digest(), verified
 
     def inspect_current(version):
@@ -140,17 +204,18 @@ def issue_checkout_evidence_reissue(inventory, expected, operation, selections, 
         selected = verify_sources(prepared.bindings)
         prior = json_load(prepared.record, INPUT_MAX)
         rows = prior.get("observations") if isinstance(prior, dict) else None
-        required_fields = {*SOURCE_READ_TIMES, "git_config_sha256"}
-        if (not isinstance(rows, list) or len(rows) != len(paths)
+        required_fields = {*times, "git_config_sha256"}
+        if (prior.get("schema") != schema or not isinstance(rows, list) or len(rows) != len(paths)
                 or any(not isinstance(row, dict) or not required_fields.issubset(row) for row in rows)):
             raise Refused("the operation has no matching prepared issuer observations")
         prepared_rows = rows
-        rechecked_fields = {*SOURCE_READ_TIMES, *CONFIG_PROOF_FIELDS}
+        rechecked_fields = {*times, *CONFIG_PROOF_FIELDS}
         previous = [{key: value for key, value in row.items() if key not in rechecked_fields}
                     for row in prepared_rows]
-        for row in previous:
-            row.setdefault("native_thread_id", None)
-        current = [{key: value for key, value in asdict(observations[path]).items() if key not in SOURCE_READ_TIMES}
+        if schema == V1:
+            for row in previous:
+                row.setdefault("native_thread_id", None)
+        current = [{key: value for key, value in asdict(observations[path]).items() if key not in times}
                    for path in paths]
         if previous != current or prior.get("physical_binding_digest") != selected.digest():
             raise Refused("the current owner observations differ from the prepared evidence")
@@ -165,7 +230,14 @@ def issue_checkout_evidence_reissue(inventory, expected, operation, selections, 
         return completed
 
     bindings, physical_digest, verified = inspect_current(expected)
-    record = encode({"schema": "dev-checkout-owner-evidence/v1", "operation": operation,
+    if schema == V1:
+        history = inventory.selection_history(bindings.values(), deadline=deadline)
+        for path, binding in bindings.items():
+            if any(previous_schema == V2 for previous_schema, _ in history[path]):
+                key, _, _ = recovery_identity(binding, history[path])
+                if observations[path].native_selection_digest != key:
+                    raise Refused("renew Dev path evidence to retain this checkout's established recovery key")
+    record = encode({"schema": schema, "operation": operation,
                      "dev_policy_revision": expected[0], "physical_binding_digest": physical_digest,
                      "observations": verified})
     inventory.reserve_evidence_reissue(expected, operation, bindings, owner_record=record,

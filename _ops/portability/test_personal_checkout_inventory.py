@@ -50,6 +50,23 @@ class CheckoutInventoryTests(unittest.TestCase):
             location or getattr(binding, role), lambda path, _: self.calls.append(path), deadline=deadline(),
         )
 
+    def test_cross_client_selection_preserves_verified_legacy_recovery_only(self):
+        from checkout_selection import V1, V2, checkout_selection_digest, recovery_identity
+        from native_checkout_project import selection_digest
+
+        binding = self.first
+        neutral = checkout_selection_digest(binding)
+        original = selection_digest("original", binding.checkout)
+        v1 = {"project_id": "original", "native_selection_digest": original, "repository_id": 901}
+        v2 = {"checkout_selection_digest": neutral, "recovery_key": original,
+              "legacy_project_id": "original", "repository_id": 901}
+        self.assertEqual(recovery_identity(binding, []), (neutral, None, None))
+        self.assertEqual(recovery_identity(binding, [(V1, v1), (V2, v2)]), (original, "original", None))
+        with self.assertRaisesRegex(Refused, "multiple historical"):
+            recovery_identity(binding, [(V1, v1), (V2, v2 | {"recovery_key": neutral, "legacy_project_id": None})])
+        with self.assertRaisesRegex(Refused, "inconsistent"):
+            recovery_identity(binding, [(V2, v2 | {"recovery_key": neutral})])
+
     def test_checkout_evidence_requires_origin_as_the_selected_remote(self):
         origin = b'[remote "origin"]\n url = git@github.com:KleinPerkins/sample.product.git\n'
         worktree_enabled = b'[extensions]\n worktreeConfig = true\n'
