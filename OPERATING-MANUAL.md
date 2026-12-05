@@ -785,8 +785,10 @@ git clone git@github.com:KleinPerkins/dev.git ~/dev && cd ~/dev && bash bootstra
 
 Local guards and `make verify-ci` verify source; `make verify` additionally observes
 installed host context. The lasting public-cohort delivery path is substantive
-sharded GitHub Actions CI, one automatic independent review from the originating
-Codex account, and approval/native squash by the qualified Chaos Scheduler App.
+sharded GitHub Actions CI, one complete independent review with zero blocking findings, and approval and
+native squash by the qualified Chaos Scheduler App. The approved portable review
+release lets the authoring environment choose among eligible hosted and local
+reviewers. While the release is staged, originating-account review still governs.
 There is no human technical-review requirement. The old controller is abandoned;
 PAC Mini Actions is planned work with no current delivery role or assumed launch date.
 Its repository remains private with no CI. Retire legacy delivery scaffolding before

@@ -9,6 +9,7 @@ import argparse
 import base64
 import datetime as dt
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -35,6 +36,10 @@ MERGE_SETTINGS_QUERY = ('query CanaryMergeSettings { repository(owner:"KleinPerk
     'name:"dev-temp") { databaseId nameWithOwner mergeCommitAllowed '
     'rebaseMergeAllowed squashMergeAllowed autoMergeAllowed } }')
 ROOT = Path(__file__).resolve().parents[1]
+_spec = importlib.util.spec_from_file_location('review_contract', Path(__file__).with_name('review_contract.py'))
+contract = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(contract)
+
 
 class Rejected(RuntimeError):
     pass
@@ -441,8 +446,13 @@ def snapshot(api, number, policy, policy_hash, now, *, require_successor_only=Fa
     current = {'repository': REPOSITORY, 'repository_id': REPOSITORY_ID, 'head_sha': pr['head']['sha'],
                'base_sha': base, 'merge_base_sha': merge_base, 'diff_sha256': diff_hash, 'policy_sha256': policy_hash}
     comments = api.pages(prefix + f'/issues/{number}/comments')
-    origin = choose_origin(comments, policy, pr, now)
-    receipt = choose_receipt(comments, policy, current, policy_hash, now, origin)
+    if policy.get('portable_review') == 'v2':
+        current.update(pr=pr['number'], pr_node_id=pr['node_id'])
+        origin = {'github_user_id': pr['user']['id'], 'pr_node_id': pr['node_id']}
+        receipt, _ = contract.choose_record(comments, current, now, OWNER_ID)
+    else:
+        origin = choose_origin(comments, policy, pr, now)
+        receipt = choose_receipt(comments, policy, current, policy_hash, now, origin)
     ci = validate_ci(api, prefix, pr, merge_sha)
     return {'tuple': current, 'origin': origin, 'receipt': receipt, 'ci': ci, 'merge_sha': merge_sha,
             'node_id': pr['node_id'], 'bypass_visibility': {str(r['id']): ('visible' if 'bypass_actors' in r else 'redacted-or-unavailable') for r in rulesets}, 'controls_sha256': digest(canonical([{k: repo[k] for k in ('id', 'default_branch', 'private', 'allow_squash_merge', 'allow_merge_commit', 'allow_rebase_merge', 'allow_auto_merge')}, rules, rulesets]))}
@@ -541,12 +551,12 @@ def confirm_native_merge(read_api, number, proof, response):
             'merge_sha': merged_sha, 'base_sha': proof['tuple']['base_sha']}
 
 
-def existing_approval(api, number, head):
+def existing_approval(api, number, head, body=None):
     # GitHub's current review records reconcile a prior successful approval whose
     # response was lost. Fresh admission below still binds today's complete tuple.
     rows = api.pages('/repos/' + REPOSITORY + f'/pulls/{number}/reviews')
     matches = [row for row in rows if row.get('user', {}).get('id') == BOT_ID
-               and row.get('commit_id') == head]
+               and row.get('commit_id') == head and (body is None or row.get('body') == body)]
     if not matches:
         return None
     require(len(matches) == 1, 'multiple existing App reviews for this head; read-only reconciliation required')
@@ -569,16 +579,21 @@ def deliver(read_api, write_api, number, policy, policy_hash, now, app_slug, ins
     require(snapshot(read_api, number, policy, policy_hash, now, require_successor_only=True) == first, 'admission drift before approval')
     head = first['tuple']['head_sha']
     require_unarmed(read_api.request('/repos/' + REPOSITORY + f'/pulls/{number}'))
-    prior = existing_approval(read_api, number, head)
+    portable = policy.get('portable_review') == 'v2'
+    review_body = (contract.APPROVAL + contract.digest(contract.canonical(first['receipt'])) if portable
+                   else 'G1: completed enrolled local review and current CI/control gates verified. Q16 operational trust applies.')
+    prior = existing_approval(read_api, number, head, review_body) if portable else existing_approval(read_api, number, head)
     if prior is None:
         approval = write_api.request('/repos/' + REPOSITORY + f'/pulls/{number}/reviews', 'POST',
-            {'event': 'APPROVE', 'commit_id': head, 'body': 'G1: completed enrolled local review and current CI/control gates verified. Q16 operational trust applies.'})
+            {'event': 'APPROVE', 'commit_id': head, 'body': review_body})
         require(approval['state'] == 'APPROVED' and approval['commit_id'] == head
                 and approval['user']['login'] == app_slug + '[bot]' and approval['user']['id'] == BOT_ID
                 and approval['user']['type'] == 'Bot', 'approval identity/result mismatch')
     require(snapshot(read_api, number, policy, policy_hash, now, require_successor_only=True) == first, 'admission drift after approval; auto-merge not armed')
     if prior is not None:
-        require(existing_approval(read_api, number, head) == prior,
+        current_approval = (existing_approval(read_api, number, head, review_body) if portable
+                            else existing_approval(read_api, number, head))
+        require(current_approval == prior,
                 'existing App approval changed; read-only reconciliation required')
     # Select the native operation from a fresh observed state, never from a failed
     # mutation. Like gh --auto, a ready PR uses native merge; a blocked PR is armed.
@@ -604,6 +619,7 @@ def deliver(read_api, write_api, number, policy, policy_hash, now, app_slug, ins
             'variables': {'input': inputs}})
         response = mutation_result(result, 'mergePullRequest', 'native squash merge not confirmed')
         return confirm_native_merge(read_api, number, first, response)
+    require(not portable, 'PR is blocked. Rerun App admission after the remaining GitHub gate clears.')
     result = write_api.request('/graphql', 'POST', {
         'query': 'mutation($input:EnablePullRequestAutoMergeInput!){enablePullRequestAutoMerge(input:$input){pullRequest{autoMergeRequest{mergeMethod enabledBy{login}}}}}',
         'variables': {'input': inputs}})
@@ -696,12 +712,14 @@ def main():
     else:
         proof = snapshot(read, args.pr, policy, digest(policy_bytes), now)
         result = {'status': 'qualified-read-only', 'tuple': proof['tuple'], 'ci': proof['ci'], 'bypass_visibility': proof['bypass_visibility'], 'mutated': False}
+        if policy.get('portable_review') == 'v2':
+            result['review_sha256'] = contract.digest(contract.canonical(proof['receipt']))
     print(json.dumps(result, sort_keys=True))
 
 if __name__ == '__main__':
     try:
         main()
-    except (Rejected, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as error:
+    except (Rejected, contract.Invalid, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as error:
         # Errors contain control reasons, never HTTP payloads/headers or tokens.
         print(json.dumps({'status': 'rejected', 'reason': str(error)[:300]}))
         raise SystemExit(1)

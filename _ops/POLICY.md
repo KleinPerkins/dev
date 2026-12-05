@@ -230,16 +230,18 @@ schemas and tests may remain inert; legacy mutation paths must refuse restoratio
   contents-read only, pinned actions and no secrets. The aggregate admits only the
   exact current run/attempt/commit and complete successful shard set. No self-hosted
   runner or synthetic success check substitutes for source verification.
-- **Automatic review:** the authoring agent initiates a fresh independent agent
-  review using the account context captured when the PR is created. One qualifying
-  review suffices. Cloud is strongly preferred; the qualified same-account local
-  adapter is permitted. Personal review cannot cover work-origin changes or vice
-  versa. Missing, stale, conflicting or self-authored evidence blocks admission.
-  The accepted local adapter is trusted tooling, not protection against a malicious
-  agent with the same machine/GitHub access. No human technical reviewer is required.
+- **Automatic review:** the PR-preparing agent initiates a fresh independent
+  review through the Dev runner and the review route selected by its environment.
+  GitHub credentials and repository permissions authorize commits, pushes and
+  draft PR creation. Readiness requires complete coverage and zero P0–P2 findings
+  for the current head, base and review rules. P3 findings become follow-up issues
+  after merge. Keep Personal and Work data separated. The runner is trusted local
+  tooling under the existing operational trust model. The portable rules take
+  effect when the repository's approved release sets `portable_review` to `v2`.
+  While staged, the existing originating-account review policy governs delivery.
 - **Delivery:** the qualified Chaos Scheduler App owns approval and native squash
-  delivery. It may squash an already merge-ready PR or enable auto-merge for an
-  eligible blocked PR. GitHub protections and current head/base/policy/review/CI
+  delivery. It performs native squash after all current gates pass. While the legacy
+  review policy governs, the App can also arm native auto-merge. GitHub protections and current head/base/policy/review/CI
   checks remain mandatory. Sensitive workflow/governance changes may use the same
   automated review-and-check path. Agents never bypass rules, manufacture approval,
   or manipulate auto-merge themselves.

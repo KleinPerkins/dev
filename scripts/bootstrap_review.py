@@ -13,6 +13,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
+import subprocess
 import tempfile
 import sys
 import time
@@ -92,10 +93,12 @@ def path_ok(name):
     require(unicodedata.normalize('NFC',name)==name,'noncanonical Unicode path');return name
 
 def freeze(repo,request,policy,enrollments,publication):
-    closed(request,'repository repository_id seed_commit seed_tree genesis_commit origin_account classification_sha256')
+    portable = ci.parse(enrollments).get('portable_review') == 'v2'
+    required = 'repository repository_id seed_commit seed_tree genesis_commit classification_sha256'
+    closed(request, required if portable else required + ' origin_account')
     require(request['repository'] in NAMES and type(request['repository_id']) is int and request['repository_id']==1459458379,'wrong successor identity')
     for k in ('seed_commit','seed_tree','genesis_commit'):require(re.fullmatch('[0-9a-f]{40}',request[k]),'invalid seed hash')
-    require(request['origin_account'] and re.fullmatch('[0-9a-f]{64}',request['classification_sha256']),'missing origin/classification')
+    require((portable or request['origin_account']) and re.fullmatch('[0-9a-f]{64}',request['classification_sha256']),'missing origin/classification')
     git=lambda *a:review.git(repo,*a)
     require(not git('status','--porcelain','--untracked-files=all'),'dirty seed source')
     require(git('rev-parse','HEAD').decode().strip()==request['seed_commit'],'seed commit changed')
@@ -358,6 +361,28 @@ def direct_capture(payload,enrollment,cli,timeout):
         return {'binding':payload['binding'],'payload_sha256':digest(canonical(payload)),'thread_id':thread,'report':report,'report_sha256':digest(canonical(report)),
                 'event_stream_sha256':digest(raw),'event_stream':raw.decode(),'startup_notice_sha256':[digest(e['item']['message']) for e in map(json.loads,raw.decode().splitlines()) if e.get('type')=='item.completed' and e.get('item',{}).get('type')=='error'],'started_at':started,'completed_at':review.utc()}
 
+def captured_bootstrap_record(record, binding):
+    if 'portable_capture' in record:
+        from base64 import b64decode
+        from hashlib import sha256
+        raw = b64decode(record['portable_capture'], validate=True)
+        require(sha256(raw).hexdigest() == record['event_stream_sha256'], 'direct capture digest differs')
+        kind = record['adapter']
+        if kind == 'codex':
+            return review.captured_report(raw, canonical(record['report']), report_validator(binding))
+        parsed = json.loads(raw)
+        if kind == 'local':
+            choice, = parsed['choices']
+            require(choice['finish_reason'] == 'stop' and not choice['message'].get('tool_calls'),
+                    'local bootstrap review is incomplete')
+            parsed = json.loads(choice['message']['content'])
+        else:
+            require(kind == 'agent', 'unknown bootstrap adapter')
+        return record['thread_id'], report_validator(binding)(parsed)
+    return review.captured_report(record['event_stream'].encode(), canonical(record['report']),
+                                  report_validator(binding))
+
+
 def closure(frozen,contents,packets,reports,synthesis):
     require(len(packets)==len(reports) and packets,'missing/extra reports')
     expected,_=prepare(frozen,contents,packets[0]['binding']['operation_id'])
@@ -369,8 +394,8 @@ def closure(frozen,contents,packets,reports,synthesis):
         require(record['binding']==binding and binding['packet_id'] not in seen,'wrong/duplicate packet');seen.add(binding['packet_id'])
         require(record['payload_sha256']==digest(canonical(packet)),'captured packet payload differs')
         require(record['thread_id'] not in threads,'reused runtime thread');threads.add(record['thread_id'])
-        require(record['report_sha256']==digest(canonical(record['report'])) and record['event_stream_sha256']==digest(record['event_stream']),'report/event digest drift')
-        actual_thread,actual=review.captured_report(record['event_stream'].encode(),canonical(record['report']),report_validator(binding))
+        require(record['report_sha256']==digest(canonical(record['report'])) and ('portable_capture' in record or record['event_stream_sha256']==digest(record['event_stream'])),'report/event digest drift')
+        actual_thread,actual=captured_bootstrap_record(record,binding)
         require(actual_thread==record['thread_id'] and actual==record['report'],'direct capture mismatch')
         require(actual['verdict']=='pass' and actual['coverage']=='complete' and not actual['unresolved_findings'],'packet failed/incomplete/findings')
         for row in packet['coverage']:
@@ -385,8 +410,8 @@ def closure(frozen,contents,packets,reports,synthesis):
     require(synthesis['binding']==expected_synthesis['binding'],'synthesis body binding differs')
     require(synthesis['payload_sha256']==digest(canonical(expected_synthesis)),'captured synthesis payload differs')
     require(synthesis['thread_id'] not in threads,'reused synthesis thread')
-    require(synthesis['report_sha256']==digest(canonical(synthesis['report'])) and synthesis['event_stream_sha256']==digest(synthesis['event_stream']),'synthesis digest drift')
-    t,report=review.captured_report(synthesis['event_stream'].encode(),canonical(synthesis['report']),report_validator(synthesis['binding']))
+    require(synthesis['report_sha256']==digest(canonical(synthesis['report'])) and ('portable_capture' in synthesis or synthesis['event_stream_sha256']==digest(synthesis['event_stream'])),'synthesis digest drift')
+    t,report=captured_bootstrap_record(synthesis,synthesis['binding'])
     require(t==synthesis['thread_id'] and report['verdict']=='pass' and report['coverage']=='complete' and not report['findings'],'synthesis incomplete/fail')
     return {'result':'complete','files':len(contents),'bytes':sum(map(len,contents.values())),'packets':len(packets)}
 
@@ -429,7 +454,10 @@ def synthesis_payload(frozen,packets,reports,contents):
 
 def validate_registry(registry):
     """Structural parity with ordinary creation/receipt consumers, not qualification."""
-    closed(registry,'schema repository_id repository_names enabled producers')
+    require(isinstance(registry, dict), 'invalid seed enrollment policy')
+    mandatory = {'schema', 'repository_id', 'repository_names', 'enabled', 'producers'}
+    require(mandatory <= set(registry) <= mandatory | {'governance', 'portable_review'}
+            and registry.get('portable_review') in (None, 'staged'), 'legacy seed policy fields differ')
     require(registry['schema']=='g1-review-enrollments/v1' and type(registry['repository_id']) is int and registry['repository_id']==1459458379 and registry['repository_names']==list(NAMES),'seed enrollment identity')
     producers=registry['producers']
     require(registry['enabled'] is True and isinstance(producers,list) and len(producers)==2,'both producers required before bootstrap capture')
@@ -550,10 +578,70 @@ def capture(repo,request,policy,enrollments,publication,classification,enrollmen
      'checks_sha256':digest(canonical(checks)),'findings':[],'unresolved_findings':[],'decision':'pass',
      'started_at':started,'completed_at':review.utc(),'authorizes_upload':False}
 
+def portable_capture(repo, request, policy, enrollments, publication, classification, checks, routes, progress):
+    from base64 import b64encode
+    spec = importlib.util.spec_from_file_location('review_runner', Path(__file__).with_name('review_runner.py'))
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    registry = ci.parse(enrollments)
+    require(registry.get('portable_review') == 'v2' and registry.get('enabled') is True
+            and registry.get('repository_id') == request['repository_id'], 'portable seed policy not released')
+    require(all(route['repository_id'] == request['repository_id'] for route in routes),
+            'bootstrap route is outside the approved repository scope')
+    frozen, contents = freeze(repo, request, policy, enrollments, publication)
+    validate_classification(frozen['manifest']['files'], classification, request['classification_sha256'])
+    validate_checks(repo, checks, frozen)
+    operation = str(uuid.uuid4())
+    started = review.utc()
+    packets, _ = prepare(frozen, contents, operation)
+
+    def review_packet(packet):
+        validate_packet_scope(packet)
+        binding = packet['binding']
+        require(binding['coverage_sha256'] == digest(canonical({k:v for k,v in packet.items() if k!='binding'})),
+                'bootstrap runtime packet differs')
+        for route in routes:
+            begin = review.utc()
+            identity = uuid.uuid4().hex
+            def emit(stage):
+                runner.status_log(progress, attempt=identity, route=route['name'], stage=stage)
+            emit('dispatch')
+            scoped = dict(route, timeout=min(route['timeout'], 3600 if packet['packet_kind'] == 'synthesis' else 1800))
+            try:
+                returned, raw = runner.invoke(scoped, packet, INSTRUCTIONS + '\nOutput schema: '
+                                               + canonical(REPORT_SCHEMA), emit, schema=REPORT_SCHEMA)
+                report = report_validator(binding)(returned)
+            except (ValueError, OSError, KeyError, TypeError, review.CaptureError, subprocess.SubprocessError):
+                emit('failed_to_return_a_usable_report')
+                continue
+            emit('validated')
+            require(report['verdict'] == 'pass' and report['coverage'] == 'complete' and not report['findings'],
+                    'bootstrap review is incomplete or has findings')
+            if route['kind'] == 'codex':
+                identity, _ = review.captured_report(raw, canonical(report), report_validator(binding))
+            return {'binding': binding, 'payload_sha256': digest(canonical(packet)), 'thread_id': identity,
+                    'adapter': route['kind'],
+                    'report': report, 'report_sha256': digest(canonical(report)), 'route': route['name'],
+                    'event_stream_sha256': digest(raw), 'portable_capture': b64encode(raw).decode(),
+                    'started_at': begin, 'completed_at': review.utc()}
+        raise review.CaptureError('bootstrap review routes exhausted')
+
+    reports = [review_packet(packet) for packet in packets]
+    synthesis = review_packet(synthesis_payload(frozen, packets, reports, contents))
+    result = closure(frozen, contents, packets, reports, synthesis)
+    require(freeze(repo, request, policy, enrollments, publication) == (frozen, contents), 'seed changed')
+    return {'schema': 'dev-bootstrap-review/v2', 'capture_operation_id': operation, 'tuple': frozen,
+            'capture_sha256': digest(Path(__file__).read_bytes()), 'instructions_sha256': digest(INSTRUCTIONS),
+            'packets_sha256': digest(canonical(packets)), 'reports': reports, 'synthesis': synthesis,
+            'coverage': result, 'checks_sha256': digest(canonical(checks)), 'decision': 'pass',
+            'started_at': started, 'completed_at': review.utc(), 'authorizes_upload': False}
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ('repo','request','policy','enrollments','publication','output'):p.add_argument('--'+name,required=True)
     for name in ('classification','enrollment','checks','evidence'):p.add_argument('--'+name)
+    p.add_argument('--routes',type=Path);p.add_argument('--progress',type=Path)
     p.add_argument('--measure-checks',action='store_true');p.add_argument('--cli',default='codex');a=p.parse_args()
     try:
         output=Path(a.output);require(not output.exists() and output.parent.is_dir(),'output exists or parent missing')
@@ -563,6 +651,14 @@ def main():
         if a.measure_checks:
             require(a.evidence and not any((a.classification,a.enrollment,a.checks)),'source checks require evidence directory only')
             value=measure_checks(*common,Path(a.evidence))
+        elif a.routes:
+            require(a.classification and a.checks and a.progress and not a.enrollment and not a.evidence,
+                    'portable capture requires classification, checks, routes and private progress')
+            spec=importlib.util.spec_from_file_location('review_runner',Path(__file__).with_name('review_runner.py'))
+            runner=importlib.util.module_from_spec(spec);spec.loader.exec_module(runner)
+            os.umask(0o077)
+            value=portable_capture(*common,read('classification'),read('checks'),runner.config(a.routes),
+                                   runner.private_state(a.progress))
         else:
             require(all((a.classification,a.enrollment,a.checks)) and not a.evidence,'capture inputs incomplete')
             value=capture(*common,read('classification'),read('enrollment'),read('checks'),a.cli)

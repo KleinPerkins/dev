@@ -450,6 +450,25 @@ class DeliveryTests(unittest.TestCase):
         self.assertIn('mergePullRequest(input:$input)',writes[1][2]['query'])
         self.assertNotIn('enablePullRequestAutoMerge',writes[1][2]['query'])
         self.assertEqual(writes[1][2]['variables']['input'],{'pullRequestId':'PR_node','expectedHeadOid':'a'*40,'mergeMethod':'SQUASH'})
+    def test_portable_delivery_binds_approval_to_review_and_never_prearms(self):
+        policy = {'enabled': True, 'portable_review': 'v2'}
+        receipt = {'schema': 'dev-review/v2', 'report': {'coverage': 'complete'}}
+        proof = dict(self.proof(), receipt=receipt)
+        read, write, writes = self.clean_apis()
+        with patch.object(gate, 'snapshot', return_value=proof):
+            result = gate.deliver(read, write, 1, policy, 'hash', NOW, gate.APP_SLUG, '123')
+        self.assertTrue(result['merged'])
+        self.assertEqual(writes[0][2]['body'], gate.contract.APPROVAL
+                         + gate.contract.digest(gate.contract.canonical(receipt)))
+        read, write = self.fake_apis()
+        approval = {'state': 'APPROVED', 'commit_id': 'a' * 40,
+                    'user': {'login': gate.APP_SLUG + '[bot]', 'id': gate.BOT_ID, 'type': 'Bot'}}
+        with patch.object(gate, 'snapshot', return_value=proof), \
+                patch.object(write, 'request', return_value=approval) as writes:
+            with self.assertRaisesRegex(gate.Rejected, 'remaining GitHub gate'):
+                gate.deliver(read, write, 1, policy, 'hash', NOW, gate.APP_SLUG, '123')
+            self.assertEqual(writes.call_count, 1)
+
     def test_fast_auto_merge_confirms_exact_native_outcome_without_retry(self):
         for confirmation in (None, {'mergeMethod':'SQUASH','enabledBy':{'login':gate.APP_SLUG+'[bot]'}}):
             for defect in (None,'foreign_actor','wrong_parent','wrong_tree','wrong_head'):
@@ -860,7 +879,7 @@ class WorkflowContractTests(unittest.TestCase):
     ADMIT="""github.repository_id == '1459458379' && (github.repository == 'KleinPerkins/dev-temp' || github.repository == 'KleinPerkins/dev') &&
       ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
        (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
-        github.event.sender.id == 49759187 && startsWith(github.event.comment.body, '<!-- g1-review-receipt:v1 -->')) ||
+        github.event.sender.id == 49759187 && (startsWith(github.event.comment.body, '<!-- g1-review-receipt:v1 -->') || startsWith(github.event.comment.body, '<!-- dev-review:v2 -->'))) ||
        (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' &&
         github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.head_repository.id == 1459458379))"""
@@ -922,7 +941,7 @@ with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
         self.assertEqual(set(checkout),{'uses','with'})
         self.assertEqual(checkout['uses'],self.CHECKOUT)
         self.assertEqual(checkout['with'],{'ref':'${{ github.workflow_sha }}','persist-credentials':False,
-            'sparse-checkout':'scripts/reviewer_app.py\n.github/review-enrollments.json\nscripts/verify.py\n.github/ci-contract.json\n.github/test-shards.json\n','sparse-checkout-cone-mode':False})
+            'sparse-checkout':'scripts/reviewer_app.py\nscripts/review_contract.py\n.github/review-enrollments.json\nscripts/verify.py\n.github/ci-contract.json\n.github/test-shards.json\n','sparse-checkout-cone-mode':False})
         self.assertEqual(set(target)-{'name'},{'id','if','run'})
         self.assertEqual(target['id'],'target');self.condition(target['if'],self.RECEIPT)
         resolver=target['run'].splitlines()

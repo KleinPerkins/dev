@@ -1,4 +1,4 @@
-"""Recheck the exact Dev originating-account admission at App approval time."""
+"""Recheck the exact Dev review admission at App approval time."""
 
 from __future__ import annotations
 
@@ -15,6 +15,12 @@ from .canonical import canonical_json, digest_ref, parse_json_object
 
 APP_SCRIPT_DIGEST = "sha256:73ec3d0ebe18e61bfa04bb1ecbdcc76792ecd043d914d25843241b17d5cde0ad"
 APP_WORKFLOW_DIGEST = "sha256:5846f782da247434d452633762bb7bbb3faa59ca6c807521fda6a565063c2398"
+PORTABLE_SCRIPT_DIGEST = "sha256:0d24a3e2aad66bb273e48eddb066da591d3f5b32d034f413b3c3b2012d860e7b"
+PORTABLE_WORKFLOW_DIGEST = "sha256:33b1a766f758d2e082565aefb26d6993388bba5e21fd30ce11323344621775c6"
+PORTABLE_CONTRACT_DIGEST = "sha256:02b4f406b5f3aaa53239f92c2e474c299acebf246365c5442b1ecc5eed3f1d96"
+PORTABLE_MARKER = "<!-- dev-review:v2 -->\n"
+PORTABLE_APPROVAL = "Dev independent review v2 "
+
 APP_WORKFLOW_ID = 420920692
 APP_WORKFLOW_PATH = ".github/workflows/reviewer-app.yml"
 APP_SCRIPT_PATH = "scripts/reviewer_app.py"
@@ -119,7 +125,36 @@ def _published_review(read: Callable[[str], Any], pull: dict[str, Any], current:
     return origin, receipt
 
 
-def _job_proves_delivery(log: bytes, current: dict[str, Any], *, number: int, commit: str, armed: bool) -> bool:
+def _portable_review(read, pull, current, approved_at, approval):
+    comments = read(f"/issues/{pull['number']}/comments?per_page=100")
+    if not isinstance(comments, list) or len(comments) >= 100:
+        raise ValueError("release_delivery_review_unverified")
+    records = []
+    for comment in comments:
+        body = comment.get("body")
+        sender = comment.get("user") or {}
+        if (sender.get("id") != OWNER_ID or sender.get("type") != "User"
+                or not isinstance(body, str) or not body.startswith(PORTABLE_MARKER)
+                or _timestamp(comment["created_at"]) > approved_at):
+            continue
+        if (comment["created_at"] != comment["updated_at"] or type(comment["id"]) is not int
+                or len(body.encode()) > 60_000):
+            raise ValueError("release_delivery_review_unverified")
+        records.append((comment["id"], parse_json_object(body.removeprefix(PORTABLE_MARKER))))
+    if not records:
+        raise ValueError("release_delivery_review_unverified")
+    _, record = max(records, key=lambda row: row[0])
+    digest = digest_ref(canonical_json(record)).removeprefix("sha256:")
+    report = record["report"]
+    if (record["schema"] != "dev-review/v2" or record["tuple"] != current
+            or report["coverage"] != "complete" or any(f["severity"] != "P3" for f in report["findings"])
+            or any(f["severity"] != "P3" for f in record["p3"])
+            or approval.get("body") != PORTABLE_APPROVAL + digest):
+        raise ValueError("release_delivery_review_unverified")
+    return record, digest
+
+
+def _job_proves_delivery(log: bytes, current: dict[str, Any], *, number: int, commit: str, armed: bool, review_sha=None) -> bool:
     targets = []
     qualified = []
     outcomes = []
@@ -140,6 +175,8 @@ def _job_proves_delivery(log: bytes, current: dict[str, Any], *, number: int, co
     if (targets != [str(number).encode("ascii")] * 2 or len(qualified) != 1 or len(outcomes) != 1
             or qualified[0].get("mutated") is not False or qualified[0].get("tuple") != current):
         return False
+    if review_sha is not None and qualified[0].get("review_sha256") != review_sha:
+        return False
     result = outcomes[0]
     if result.get("head_sha") != current["head_sha"]:
         return False
@@ -153,24 +190,26 @@ def _job_proves_delivery(log: bytes, current: dict[str, Any], *, number: int, co
 
 def _dev_workflow_witness(read: Callable[[str], Any], read_log: Callable[[str], bytes],
                           current: dict[str, Any], *, pull: dict[str, Any], commit: str,
-                          approved_at, armed: bool) -> tuple[int, int]:
+                          approved_at, armed: bool, workflow_digest=APP_WORKFLOW_DIGEST, review_sha=None) -> tuple[int, int]:
     base = current["base_sha"]
     workflow = read(f"/actions/workflows/{APP_WORKFLOW_ID}")
     if (workflow.get("id") != APP_WORKFLOW_ID or workflow.get("path") != APP_WORKFLOW_PATH
-            or digest_ref(_historical_source(read, APP_WORKFLOW_PATH, base)) != APP_WORKFLOW_DIGEST):
+            or digest_ref(_historical_source(read, APP_WORKFLOW_PATH, base)) != workflow_digest):
         raise ValueError("release_delivery_review_unverified")
     listing = read(f"/actions/workflows/{APP_WORKFLOW_ID}/runs?head_sha={base}&branch=main&per_page=100")
     rows = listing["workflow_runs"]
     if not isinstance(rows, list) or listing["total_count"] != len(rows):
         raise ValueError("release_delivery_review_unverified")
     matches = []
+    allowed_until = _timestamp(pull['merged_at']) if review_sha is not None else approved_at
     for run in rows:
         if (run.get("workflow_id") != APP_WORKFLOW_ID or run.get("path") != APP_WORKFLOW_PATH
                 or run.get("head_sha") != base or run.get("head_branch") != "main"
                 or run.get("event") not in {"issue_comment", "workflow_run"}
                 or run.get("repository", {}).get("id") != REPOSITORY_ID
                 or run.get("head_repository", {}).get("id") != REPOSITORY_ID
-                or not _timestamp(run["created_at"]) <= approved_at <= _timestamp(run["updated_at"])):
+                or not (_timestamp(run["created_at"]) <= allowed_until
+                        and approved_at <= _timestamp(run["updated_at"]))):
             continue
         run_id = run["id"]
         if type(run_id) is not int or run_id <= 0:
@@ -182,7 +221,8 @@ def _dev_workflow_witness(read: Callable[[str], Any], read_log: Callable[[str], 
             if (job.get("run_id") != run_id or job.get("head_sha") != base
                     or job.get("name") != "admit" or job.get("workflow_name") != "Reviewer App"
                     or job.get("status") != "completed" or job.get("conclusion") != "success"
-                    or not _timestamp(job["started_at"]) <= approved_at <= _timestamp(job["completed_at"])):
+                    or not (_timestamp(job["started_at"]) <= allowed_until
+                            and approved_at <= _timestamp(job["completed_at"]))):
                 continue
             successful = {step["name"] for step in job["steps"] if step.get("conclusion") == "success"}
             if not {"Qualify current receipt, CI, controls and trusted source without writes",
@@ -192,7 +232,7 @@ def _dev_workflow_witness(read: Callable[[str], Any], read_log: Callable[[str], 
             if type(job_id) is not int or job_id <= 0:
                 raise ValueError("release_delivery_review_unverified")
             if _job_proves_delivery(read_log(f"/actions/jobs/{job_id}/logs"), current,
-                                    number=pull["number"], commit=commit, armed=armed):
+                                    number=pull["number"], commit=commit, armed=armed, review_sha=review_sha):
                 matches.append((run_id, job_id))
     if len(matches) != 1:
         raise ValueError("release_delivery_review_unverified")
@@ -213,7 +253,8 @@ def verify_dev_review(
         if merged["sha"] != commit or len(parents) != 1 or re.fullmatch(r"[0-9a-f]{40}", parents[0]) is None:
             raise ValueError("release_delivery_review_unverified")
         base = parents[0]
-        if digest_ref(_historical_source(read, APP_SCRIPT_PATH, base)) != APP_SCRIPT_DIGEST:
+        app_digest = digest_ref(_historical_source(read, APP_SCRIPT_PATH, base))
+        if app_digest not in (APP_SCRIPT_DIGEST, PORTABLE_SCRIPT_DIGEST):
             raise ValueError("release_delivery_review_unverified")
         approved_at = _timestamp(approval["submitted_at"])
         if approved_at > _timestamp(pull["merged_at"]):
@@ -227,9 +268,23 @@ def verify_dev_review(
         current = {"repository": REPOSITORY, "repository_id": REPOSITORY_ID,
                    "head_sha": head, "base_sha": base, "merge_base_sha": merge_base,
                    "diff_sha256": diff_hash, "policy_sha256": digest_ref(policy_bytes).removeprefix("sha256:")}
-        origin, receipt = _published_review(read, pull, current, approved_at)
+        review_sha = None
+        workflow_digest = APP_WORKFLOW_DIGEST
+        if app_digest == PORTABLE_SCRIPT_DIGEST:
+            workflow_digest = PORTABLE_WORKFLOW_DIGEST
+            if digest_ref(_historical_source(read, "scripts/review_contract.py", base)) != PORTABLE_CONTRACT_DIGEST:
+                raise ValueError("release_delivery_review_unverified")
+        if policy.get("portable_review") == "v2":
+            if app_digest != PORTABLE_SCRIPT_DIGEST or armed:
+                raise ValueError("release_delivery_review_unverified")
+            current.update(pr=pull["number"], pr_node_id=pull["node_id"])
+            origin = {"github_user_id": pull["user"]["id"], "pr_node_id": pull["node_id"]}
+            receipt, review_sha = _portable_review(read, pull, current, approved_at, approval)
+        else:
+            origin, receipt = _published_review(read, pull, current, approved_at)
         run, job = _dev_workflow_witness(read, read_log, current, pull=pull, commit=commit,
-                                         approved_at=approved_at, armed=armed)
+                                         approved_at=approved_at, armed=armed, workflow_digest=workflow_digest,
+                                         review_sha=review_sha)
         return digest_ref(canonical_json({"origin": origin, "review": receipt, "run_id": run, "job_id": job}))
     except (ValueError, TypeError, AttributeError, KeyError, OSError, subprocess.SubprocessError) as exc:
         raise ValueError("release_delivery_review_unverified") from exc

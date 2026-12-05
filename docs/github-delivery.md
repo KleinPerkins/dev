@@ -133,3 +133,23 @@ Turning the writer OFF inhibits the later write path; it is not cancellation
 or proof that already queued/in-flight App work and native merge requests have
 settled. Any separately released rename or host transition must observe that
 settlement under its owner procedure before proceeding.
+
+## Portable review cutover
+
+A repository activates portable review by changing `portable_review` from
+`staged` to `v2` in the protected enrollment policy after the hosted and local
+outage canaries pass. Recheck the immutable repository ID and live default
+branch, retain the preimage, and refresh the review of open PRs after activation.
+The legacy receipt and origin witness apply to historical merges under their
+original policy.
+
+With v2 active, review success clears readiness and the App uses the current
+review and CI evidence to approve and squash. If another GitHub condition still
+blocks the merge, rerun admission after it clears so the App checks the current
+base again. P3 filing runs with separate issue-writing permissions and can be
+retried using the Review follow-ups workflow.
+
+Use the ordinary protected delivery path for activation. If that path cannot
+admit the migration, hold writes for a separately authorized exact-revision
+migration. Roll back through a protected revert to the staged policy and verify
+the live review and CI gates, or keep delivery held if that path is unavailable.
