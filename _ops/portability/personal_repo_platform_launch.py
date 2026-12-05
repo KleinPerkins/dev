@@ -174,15 +174,15 @@ def _runtime_release(revision, files, previous=None):
     return RepoPlatformRelease(revision, {name: tuple(row) for name, row in files.items()}, previous)
 
 
-def profile_release():
+def profile_release(*, include_client=True):
     """Read only the release and native client pinned by the owning Dev source."""
     path = Path(__file__).with_name("personal-repo-platform-runtime.json")
     try:
         pin = json.loads(path.read_bytes())
     except FileNotFoundError:
         return None
-    fields = {"schema", "repository_id", "revision", "files", "codex"}
-    if (not isinstance(pin, dict) or not fields <= pin.keys() <= fields | {"previous"}
+    fields = {"schema", "repository_id", "revision", "files"}
+    if (not isinstance(pin, dict) or not fields <= pin.keys() <= fields | {"previous", "codex", "checkout_selection"}
             or pin["schema"] != "dev-repo-platform-runtime/v1" or pin["repository_id"] != 1472074383):
         raise ValueError("invalid Dev repo-platform release pin")
     previous = None
@@ -193,7 +193,7 @@ def profile_release():
             raise ValueError("invalid Dev repo-platform predecessor pin")
         previous = _runtime_release(prior["revision"], prior["files"])
     release = _runtime_release(pin["revision"], pin["files"], previous)
-    codex = _codex_client_pin(pin["codex"])
+    codex = _codex_client_pin(pin.get("codex")) if include_client else None
     return release, codex
 
 
@@ -208,7 +208,18 @@ def _admitted_linked_primary(owner, project_id, checkout, thread_id, deadline):
         raise Refused("the Dev owner has not bound the linked checkout to an in-place primary")
     candidates = json_load(scope.record, INPUT_MAX)["observations"]
     selected = selection_digest(project_id, checkout, thread_id)
-    if sum(row["checkout"] == checkout and row["native_selection_digest"] == selected for row in candidates) != 1:
+    matches = [row for row in candidates if row["checkout"] == checkout]
+    if len(matches) != 1:
+        raise Refused("the linked checkout has no unique owner selection")
+    row = matches[0]
+    if "checkout_selection_digest" in row:
+        from issue_checkout_evidence import checkout_selection_digest
+        if row["checkout_selection_digest"] != checkout_selection_digest(bound[0]):
+            raise Refused("the linked checkout differs from the Dev physical selection")
+        required = row["recovery_key"] if row.get("legacy_project_id") else selected
+    else:
+        required = row.get("native_selection_digest")
+    if required != selected:
         raise Refused("the selected native thread differs from the committed Dev evidence")
     return lexical(bound[0].common_directory.removesuffix("/.git"))
 
@@ -219,17 +230,28 @@ def _run_owner(argv, *, home, codex_home, release, observe, read_hosting, read_d
     from personal_core import bind_personal_index, configure_entry, repo_platform_runtime_entry
 
     destination = errors if errors is not None else sys.stderr
+    if codex_home is not None and not any(arg.partition("=")[0] == "--project-id" for arg in argv):
+        if "--help" not in argv and "-h" not in argv:
+            print("The Codex launcher requires --project-id for the live project check.", file=destination)
+            return 1
     try:
-        entry = repo_platform_runtime_entry(home, codex_home, release)
-        configure_entry(entry, "check")
-        package = entry.release
+        if codex_home is None:
+            package = release.open(home)
+        else:
+            entry = repo_platform_runtime_entry(home, codex_home, release)
+            configure_entry(entry, "check")
+            package = entry.release
     except (OSError, ValueError, PortabilityError) as error:
         print(f"Repo-platform could not open the installed Dev profile. {error}", file=destination)
         return 1
 
     with _runtime_imports(package):
         try:
-            bind_personal_index(home, codex_home, reuse=True)
+            if codex_home is None:
+                from neutral_repo_platform import bind_index
+                bind_index(home)
+            else:
+                bind_personal_index(home, codex_home, reuse=True)
         except (OSError, ValueError, PortabilityError) as error:
             print(f"Repo-platform could not bind the installed Skills index. {error}", file=destination)
             return 1
@@ -252,6 +274,8 @@ def _run_owner(argv, *, home, codex_home, release, observe, read_hosting, read_d
         from repo_platform.host import read_owner_session
 
         def read_native(project_id, checkout, *, thread_id=None, deadline):
+            if observe is None:
+                raise Refused("this entry accepts Dev checkout selection; use the Codex launcher for a project ID")
             return observe(owner, owner_state, project_id, checkout, thread_id=thread_id, deadline=deadline)
 
         try:

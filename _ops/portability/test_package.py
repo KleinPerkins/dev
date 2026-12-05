@@ -23,6 +23,69 @@ import personal_core
 import personal_index_package
 
 
+class NeutralPlatformInstallTests(unittest.TestCase):
+    def test_install_switch_rollback_and_foreign_slot(self):
+        import install_repo_platform as installer
+
+        source = Path(__file__).resolve().parents[2]
+        with (tempfile.TemporaryDirectory() as raw,
+              patch.object(installer, "pinned_release"),
+              patch.object(installer, "prepare_dependencies"),
+              patch.object(installer.index, "verify"),
+              patch.object(installer.DevSkillRelease, "verify")):
+            home = Path(raw).resolve()
+            second_source = home / "new-dev"
+            for name in installer.FILES:
+                path = second_source / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source / name, path)
+            with (second_source / installer.ENTRY).open("a") as script:
+                script.write("\n# Updated fixture release\n")
+            installer.configure(home, "install", source=source)
+            slot = home / ".local/bin/repo-platform"
+            first = slot.resolve(strict=True)
+            # Exercise the symlink as an executable: __file__ may point at
+            # ~/.local/bin even though its manifest lives in the sealed package.
+            result = subprocess.run([str(slot), "unknown-command"], text=True, capture_output=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertRegex(result.stderr, "has not pinned|choose preview, adopt or create")
+            inode = slot.lstat().st_ino
+            installer.configure(home, "install", source=source)
+            self.assertEqual(slot.lstat().st_ino, inode)
+            installer.configure(home, "install", source=second_source)
+            self.assertNotEqual(slot.resolve(strict=True), first)
+            installer.configure(home, "install", source=source)
+            installer.configure(home, "check", source=source)
+            self.assertEqual(slot.resolve(strict=True), first)
+            installer.configure(home, "withdraw", source=source)
+            self.assertFalse(os.path.lexists(slot))
+            self.assertTrue(first.is_file())
+            slot.write_text("another installer")
+            with self.assertRaisesRegex(ValueError, "occupied"):
+                installer.configure(home, "install", source=source)
+            self.assertEqual(slot.read_text(), "another installer")
+            self.assertFalse((home / ".codex").exists())
+
+    def test_neutral_release_has_its_own_capability_gate(self):
+        import neutral_repo_platform as neutral
+
+        with (patch.object(Path, "read_bytes", return_value=b'{"schema":"dev-repo-platform-runtime/v1"}'),
+              self.assertRaisesRegex(ValueError, "has not pinned")):
+            neutral.pinned_release()
+
+    def test_neutral_creator_keeps_owner_arguments_and_resume(self):
+        import neutral_repo_platform as neutral
+
+        with (patch.object(neutral, "DevSkillRelease") as cls,
+              patch.object(os, "execv") as execute):
+            cls.return_value.root = Path("/verified")
+            neutral.create(Path("/example"), ["--private", "sample.product", "--resume", "--no-push"])
+            cls.return_value.verify.assert_called_once_with()
+            execute.assert_called_once_with("/bin/bash", ["/bin/bash", "/verified/_ops/bin/dev-new-repo.sh",
+                                                         "--personal-codex", "sample.product", "--private",
+                                                         "--resume", "--no-push"])
+
+
 class PersonalCoreTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
