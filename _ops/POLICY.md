@@ -273,6 +273,12 @@ silently enroll it with the retired controller. A pending scaffold is not CI-rea
 
 ### Chaos Scheduler
 
+On December 4, 2026, the Dev owner authorized replacing the blanket exclusion
+for `KleinPerkins/chaos-scheduler` with the repository-owned maintenance route
+below. The authorization covers Dev policy, routing, generated source guidance,
+tests and protected delivery of those changes. Product settings, dependency
+updates, release actions and host installation have separate authority.
+
 `KleinPerkins/chaos-scheduler` (GitHub ID `1276794021`) is an existing public
 Personal product at `~/dev/personal/src/KleinPerkins/chaos-scheduler`. Its
 `repository-owned` disposition routes authorized maintenance, including

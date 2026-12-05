@@ -70,8 +70,14 @@ class SuccessorDeliveryTests(unittest.TestCase):
         self.assertEqual(policy.classify('kleinperkins/chaos-scheduler', p), 'identity-unverified')
 
     def test_scheduler_routes_to_its_owner_without_local_or_remote_writes(self):
+        canonical = self.base / 'personal/src/KleinPerkins/chaos-scheduler'
+        canonical.parent.mkdir(parents=True)
+        self.repo.rename(canonical)
+        self.repo = canonical
         subprocess.run(['git', '-C', self.repo, 'remote', 'set-url', 'origin',
                         'git@github.com:KleinPerkins/chaos-scheduler.git'], check=True)
+        subprocess.run(['git', '-C', self.repo, 'config', 'user.email',
+                        '49759187+KleinPerkins@users.noreply.github.com'], check=True)
         # The maintenance route is discoverable even with held work in the checkout.
         (self.repo / 'unrelated-work.txt').write_text('preserve me')
         before = self.snapshot()
@@ -81,6 +87,9 @@ class SuccessorDeliveryTests(unittest.TestCase):
         self.assertIn('REPOSITORY-OWNED', verify.stdout)
         self.assertIn('REPOSITORY_OWNED_UNVERIFIED', verify.stdout)
         self.assertNotIn('SUCCESSOR_NOT_READY', verify.stdout)
+        doctor = self.call(['bash', ROOT / '_ops/checks/dev-doctor.sh', '--root', self.base])
+        self.assertIn('REPOSITORY_OWNED_UNVERIFIED', doctor.stdout)
+        self.assertIn('Follow the product’s own CI, review, merge and release policy', doctor.stdout)
 
         for options in [[], ['--dry-run']]:
             with self.subTest(options=options):
@@ -97,6 +106,14 @@ class SuccessorDeliveryTests(unittest.TestCase):
         subprocess.run(['git', '-C', self.repo, 'remote', 'set-url', 'origin',
                         'https://other.invalid/KleinPerkins/chaos-scheduler.git'], check=True)
         self.assertEqual(policy.observe(self.repo, policy.load_policy())[0], 'DELIVERY_UNKNOWN')
+
+    def test_guidance_scopes_shared_app_and_scheduler_delivery(self):
+        for relative in ['agent-context.md', 'dev-operating-model.mdc']:
+            guidance = (ROOT / '_ops/rules' / relative).read_text()
+            with self.subTest(source=relative):
+                self.assertIn('For the shared Actions/App cohort, the qualified Reviewer App alone approves', guidance)
+                self.assertIn('Follow its repository-owned maintenance, CI, review, merge and release policy', guidance)
+                self.assertNotIn('The qualified Chaos Scheduler App alone approves', guidance)
 
     def test_all_phase_a_mutating_commands_refuse(self):
         for verb in ['apply', 'enforce', 'pause', 'repair', 'rollback']:
