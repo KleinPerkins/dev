@@ -182,7 +182,7 @@ def profile_release(*, include_client=True):
     except FileNotFoundError:
         return None
     fields = {"schema", "repository_id", "revision", "files"}
-    if (not isinstance(pin, dict) or not fields <= pin.keys() <= fields | {"previous", "codex", "checkout_selection"}
+    if (not isinstance(pin, dict) or not fields <= pin.keys() <= fields | {"previous", "codex", "checkout_selection", "personal_github"}
             or pin["schema"] != "dev-repo-platform-runtime/v1" or pin["repository_id"] != 1472074383):
         raise ValueError("invalid Dev repo-platform release pin")
     previous = None
@@ -320,7 +320,7 @@ def run_desktop(argv, *, home, codex_home, list_projects, read_linked_thread, ou
         if pinned is None:
             raise ValueError("the Dev owner has not pinned a repo-platform runtime release")
         release, _ = pinned
-        read_hosting, read_delivery = _owner_readers()
+        read_hosting, read_delivery = _owner_readers(home)
 
         def observe(_owner, _owner_state, project_id, checkout, *, thread_id, deadline):
             from repo_platform.desktop import DesktopReader
@@ -336,8 +336,8 @@ def run_desktop(argv, *, home, codex_home, list_projects, read_linked_thread, ou
         return 1
 
 
-def _owner_readers():
-    from github_checkout_provider import read_github_repository
+def _owner_readers(home=None):
+    from github_checkout_provider import PersonalGitHubClient, read_github_repository
     from personal_checkout_inventory import Refused
 
     path = Path(__file__).resolve().parents[1] / "baseline/delivery-policy.py"
@@ -348,7 +348,7 @@ def _owner_readers():
     if config.read_bytes() != raw:
         raise ValueError("Dev delivery policy changed while being read")
     revision = sha256(raw).hexdigest()
-    private = {row["repository_id"] for row in policy["repositories"]
+    private = {row["repository_id"]: row["repository"] for row in policy["repositories"]
                if row["disposition"] == "private-no-ci"}
 
     def check_policy(deadline):
@@ -358,7 +358,14 @@ def _owner_readers():
     def read_hosting(repository_id, *, deadline):
         check_policy(deadline)
         if repository_id in private:
-            raise Refused("the Dev owner has not qualified private checkout adoption for this profile")
+            pin_path = Path(__file__).resolve().with_name("personal-repo-platform-runtime.json")
+            client = json.loads(pin_path.read_bytes()).get("personal_github")
+            if home is None or client is None:
+                raise Refused("the Dev owner has not qualified private checkout adoption for this profile")
+            reader = PersonalGitHubClient(*_executable_pin(client, "Personal GitHub client"))
+            observed = reader.read(home, repository_id, private[repository_id], deadline=deadline)
+            check_policy(deadline)
+            return observed
         return read_github_repository(repository_id, deadline=deadline)
 
     def read_delivery(hosted, *, deadline):
@@ -386,7 +393,7 @@ def main():
         home = Path.home()
         codex_home = Path(os.environ.get("CODEX_HOME") or home / ".codex")
         release, client = pinned
-        read_hosting, read_delivery = _owner_readers()
+        read_hosting, read_delivery = _owner_readers(home)
         return run_cli(sys.argv[1:], home=home, codex_home=codex_home, release=release, client=client,
                        read_hosting=read_hosting, read_delivery=read_delivery)
     except (OSError, ValueError, PortabilityError) as error:

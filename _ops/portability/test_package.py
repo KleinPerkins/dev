@@ -685,6 +685,29 @@ refused(digests, reuse=True)
                 read(private["repository_id"], deadline=float("inf"))
         public_read.assert_not_called()
 
+    def test_repo_platform_selects_private_transport_only_for_admitted_private_ids(self):
+        import personal_repo_platform_launch as platform
+
+        policy_path = Path(__file__).resolve().parents[1] / "baseline/delivery-policy.json"
+        policy = json.loads(policy_path.read_bytes())
+        private = next(row for row in policy["repositories"] if row["disposition"] == "private-no-ci")
+        source = Path(__file__).resolve().with_name("personal_repo_platform_launch.py")
+        deadline = float("inf")
+        with (patch.object(platform, "__file__", str(source)),
+              patch("github_checkout_provider.PersonalGitHubClient") as personal,
+              patch("github_checkout_provider.read_github_repository") as public):
+            read, _ = platform._owner_readers(self.home)
+            self.assertIs(read(private["repository_id"], deadline=deadline), personal.return_value.read.return_value)
+            public.assert_not_called()
+            release = json.loads(source.with_name("personal-repo-platform-runtime.json").read_bytes())
+            pin = release["personal_github"]
+            personal.assert_called_once_with(Path(pin["binary"]), pin["length"], pin["sha256"])
+            personal.return_value.read.assert_called_once_with(self.home, private["repository_id"],
+                                                               private["repository"], deadline=deadline)
+            self.assertIs(read(1, deadline=deadline), public.return_value)
+            public.assert_called_once_with(1, deadline=deadline)
+            self.assertEqual(personal.call_count, 1)
+
     def select_new_doctor(self):
         import personal_dev_skills as dev
         previous = dev.RELEASES["dev-doctor"]
