@@ -113,7 +113,8 @@ def refresh_after_evidence_reissue(
         raise Refused("the owner record differs from the committed checkout evidence")
     record = json_load(owner_record, INPUT_MAX)
     selected = OwnerPhysicalBindings(tuple(physical.find(binding) for binding in scope.bindings))
-    if (not isinstance(record, dict) or record.get("schema") != "dev-checkout-owner-evidence/v1"
+    schemas = {"dev-checkout-owner-evidence/v1", "dev-checkout-owner-evidence/v2"}
+    if (not isinstance(record, dict) or record.get("schema") not in schemas
             or record.get("operation") != operation or record.get("physical_binding_digest") != selected.digest()):
         raise Refused("the owner evidence does not bind the selected physical checkouts")
     config_digests = owner_config_proofs(record, (binding.checkout for binding in scope.bindings))

@@ -31,7 +31,7 @@ SKILLS_REVISION = RELEASE["revision"]
 @dataclass(frozen=True)
 class OwnerSessionPlan:
     root: Path
-    codex_home: Path
+    codex_home: Path | None
     operation: str
     projection: Projection
     descriptor: bytes
@@ -42,7 +42,7 @@ class OwnerSessionPlan:
         return {
             "schema": "dev-repo-platform/owner-session-preview/v1",
             "owner_state": str(self.root),
-            "codex_home": str(self.codex_home),
+            "codex_home": str(self.codex_home) if self.codex_home is not None else None,
             "inventory_version": self.projection.version,
             "operation": self.operation,
             "descriptor_sha256": sha256(self.descriptor).hexdigest(),
@@ -170,10 +170,11 @@ def _owner_root(home):
 def _checked_plan(root, codex_home, operation, settings, physical):
     if not isinstance(physical, OwnerPhysicalBindings):
         raise Refused("the Dev owner session requires owner-supplied physical evidence")
-    physical_path(codex_home)
-    entry = _entry(root, codex_home)
-    if os.path.lexists(entry.slot):
-        verify_entry_ownership(entry)
+    if codex_home is not None:
+        physical_path(codex_home)
+        entry = _entry(root, codex_home)
+        if os.path.lexists(entry.slot):
+            verify_entry_ownership(entry)
     previous = _current_descriptor(root)
 
     inventory = Inventory(root / "inventory")
@@ -245,6 +246,10 @@ def _install(plan, inventory, scope, paths, proofs, settings, receipt):
             verify_current()
             _publish_exact(plan.root, *receipt)
             _publish_descriptor(plan)
+            if plan.codex_home is None:
+                if _current_descriptor(plan.root) != plan.descriptor:
+                    raise Refused("the installed neutral owner descriptor failed readback")
+                return plan.root
             return configure_entry(_entry(plan.root, plan.codex_home, descriptor=plan.descriptor), "install")
 
         with deadline(2):
@@ -257,8 +262,9 @@ def _install(plan, inventory, scope, paths, proofs, settings, receipt):
 def installed_owner_root(home, codex_home):
     """Resolve the exact profile-owned entry for the installed native launcher."""
     root = _owner_root(home)
-    entry = _entry(root, physical_path(codex_home))
-    configure_entry(entry, "check")
+    if codex_home is not None:
+        entry = _entry(root, physical_path(codex_home))
+        configure_entry(entry, "check")
     current = _current_descriptor(root)
     descriptor = json_load(current, INPUT_MAX) if current is not None else None
     if not isinstance(descriptor, dict) or descriptor.get("schema") not in {

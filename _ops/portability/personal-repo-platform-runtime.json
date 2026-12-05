@@ -1,4 +1,5 @@
 {
+  "checkout_selection": "dev-checkout-selection/v2",
   "codex": {
     "binary": "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
     "bundle_files": {
@@ -25,18 +26,18 @@
   "files": {
     "repo_platform/adoption.py": [
       "100644",
-      11971,
-      "b47435eb5caee5f4a0db75d31a5bd55f78e0896ea1f424b799c77e91a222568a"
+      15584,
+      "70f2d4fbaadafb57369ef3145457d809d90420043f453db54d803c261710e2c1"
     ],
     "repo_platform/adoption_results.py": [
       "100644",
-      5103,
-      "7ec96fadb9957d527b061fe202282856b1f51784f57de97429b3eb2a6167d6fe"
+      5774,
+      "127bde9eb08200a3cb4ea4b36c16997ba4ebb034f5d4fa6dc7dfb1b9a8d0e2e2"
     ],
     "repo_platform/command.py": [
       "100644",
-      5590,
-      "a777940d3f03422177d6eb80a4730e9d09e992c8b5cef35491406ff522b29e44"
+      5486,
+      "1e8f8fec56886e72c3b95d8748a3dff6e1629b662f36b9652b4a1254cbd10701"
     ],
     "repo_platform/desktop.py": [
       "100644",
@@ -55,8 +56,8 @@
     ],
     "repo_platform/recovery.py": [
       "100644",
-      13784,
-      "c7d00fce4de7fff2bcc19239cd046627da8564adc27d57a150ae6fe6aa8db357"
+      15775,
+      "c7d8f13840a7b8639bdcaa300123918955940da8d1df190236289ff2b1e0699f"
     ],
     "repo_platform/skills_repair.py": [
       "100644",
@@ -64,7 +65,52 @@
       "70ea893ff656dd39f8a7b88096cba0ebafad26750ee77d4a9062e6c7523c297c"
     ]
   },
+  "previous": {
+    "files": {
+      "repo_platform/adoption.py": [
+        "100644",
+        11971,
+        "b47435eb5caee5f4a0db75d31a5bd55f78e0896ea1f424b799c77e91a222568a"
+      ],
+      "repo_platform/adoption_results.py": [
+        "100644",
+        5103,
+        "7ec96fadb9957d527b061fe202282856b1f51784f57de97429b3eb2a6167d6fe"
+      ],
+      "repo_platform/command.py": [
+        "100644",
+        5590,
+        "a777940d3f03422177d6eb80a4730e9d09e992c8b5cef35491406ff522b29e44"
+      ],
+      "repo_platform/desktop.py": [
+        "100644",
+        2036,
+        "378c8185dcc4228a909c22e13d2d38c7de096b82f98b4470355ffb8a07381526"
+      ],
+      "repo_platform/discovery.py": [
+        "100644",
+        15331,
+        "a7e2c4670e9ca3dcea7b11cf72027a09f6f45dca31f5907cd14ec4786f37d040"
+      ],
+      "repo_platform/host.py": [
+        "100644",
+        6236,
+        "dab7c4e63d5f0a6569ca6e1cfee35ff4c2477c478195c377db1d73a9fc22ee7f"
+      ],
+      "repo_platform/recovery.py": [
+        "100644",
+        13784,
+        "c7d00fce4de7fff2bcc19239cd046627da8564adc27d57a150ae6fe6aa8db357"
+      ],
+      "repo_platform/skills_repair.py": [
+        "100644",
+        3982,
+        "70ea893ff656dd39f8a7b88096cba0ebafad26750ee77d4a9062e6c7523c297c"
+      ]
+    },
+    "revision": "9de51bcb6d34f5696869c206c84856de25b6c26c"
+  },
   "repository_id": 1472074383,
-  "revision": "9de51bcb6d34f5696869c206c84856de25b6c26c",
+  "revision": "e6da8b46f7c2369a622d46ae6a6993d855729d6b",
   "schema": "dev-repo-platform-runtime/v1"
 }
