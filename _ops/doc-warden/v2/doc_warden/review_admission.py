@@ -19,6 +19,10 @@ PORTABLE_SCRIPT_DIGEST = "sha256:0d24a3e2aad66bb273e48eddb066da591d3f5b32d034f41
 PORTABLE_WORKFLOW_DIGEST = "sha256:33b1a766f758d2e082565aefb26d6993388bba5e21fd30ce11323344621775c6"
 PORTABLE_CONTRACT_DIGEST = "sha256:02b4f406b5f3aaa53239f92c2e474c299acebf246365c5442b1ecc5eed3f1d96"
 PORTABLE_MARKER = "<!-- dev-review:v2 -->\n"
+SIGNED_SCRIPT_DIGEST = "sha256:b6f4321473a0e87f27cdf61dd32da2ba85b8ff7a520fa32a6f9a5d42657f8ac1"
+SIGNED_CONTRACT_DIGEST = "sha256:ebc24864ada7101a28671124317151705c9362c1de8a173a2b27fe4830651aeb"
+SIGNED_WORKFLOW_DIGEST = "sha256:3047b3dbbe0a0d1ea067168fbc7947be656e386a06e9609d48e4a70461a4dd8e"
+SIGNED_APPROVAL = "Dev independent signed review v2 "
 PORTABLE_APPROVAL = "Dev independent review v2 "
 
 APP_WORKFLOW_ID = 420920692
@@ -125,7 +129,46 @@ def _published_review(read: Callable[[str], Any], pull: dict[str, Any], current:
     return origin, receipt
 
 
-def _portable_review(read, pull, current, approved_at, approval):
+def _signed_record_at_approval(read, pull, approved_at, approval):
+    prefix = f"dev-review/{pull['number']}/"
+    refs = read("/git/matching-refs/tags/" + prefix)
+    if not isinstance(refs, list) or len(refs) > 99:
+        raise ValueError("release_delivery_review_unverified")
+    records = []
+    for ref in refs:
+        name = ref["ref"].removeprefix("refs/tags/")
+        if not name.startswith(prefix) or not re.fullmatch(r"[1-9][0-9]?", name[len(prefix):]):
+            raise ValueError("release_delivery_review_unverified")
+        sequence = int(name[len(prefix):])
+        target = ref["object"]
+        if target["type"] != "tag" or not re.fullmatch(r"[0-9a-f]{40}", target["sha"]):
+            raise ValueError("release_delivery_review_unverified")
+        tag = read("/git/tags/" + target["sha"])
+        published = _timestamp(tag["tagger"]["date"])
+        if published > approved_at:
+            continue
+        body = tag["message"]
+        if (tag["tag"] != name or tag["sha"] != target["sha"] or not body.startswith(PORTABLE_MARKER)
+                or len(body.encode()) > 60_000):
+            raise ValueError("release_delivery_review_unverified")
+        envelope = parse_json_object(body.removeprefix(PORTABLE_MARKER))
+        record = envelope["record"]
+        if (type(envelope.get("sequence")) is not int or envelope["sequence"] != sequence
+                or tag["object"]["type"] != "commit" or tag["object"]["sha"] != record["tuple"]["head_sha"]):
+            raise ValueError("release_delivery_review_unverified")
+        # The byte-pinned historical App proves signature admission by approving the exact record.
+        digest = digest_ref(canonical_json(record)).removeprefix("sha256:")
+        if approval["body"] == SIGNED_APPROVAL + digest:
+            records.append(record)
+    if len(records) != 1:
+        raise ValueError("release_delivery_review_unverified")
+    return records[0]
+
+
+def _portable_review(read, pull, current, approved_at, approval, *, signed=False):
+    if signed:
+        record = _signed_record_at_approval(read, pull, approved_at, approval)
+        return _verify_portable_record(record, current, approval, SIGNED_APPROVAL)
     comments = read(f"/issues/{pull['number']}/comments?per_page=100")
     if not isinstance(comments, list) or len(comments) >= 100:
         raise ValueError("release_delivery_review_unverified")
@@ -144,12 +187,16 @@ def _portable_review(read, pull, current, approved_at, approval):
     if not records:
         raise ValueError("release_delivery_review_unverified")
     _, record = max(records, key=lambda row: row[0])
+    return _verify_portable_record(record, current, approval, PORTABLE_APPROVAL)
+
+
+def _verify_portable_record(record, current, approval, approval_prefix):
     digest = digest_ref(canonical_json(record)).removeprefix("sha256:")
     report = record["report"]
     if (record["schema"] != "dev-review/v2" or record["tuple"] != current
             or report["coverage"] != "complete" or any(f["severity"] != "P3" for f in report["findings"])
             or any(f["severity"] != "P3" for f in record["p3"])
-            or approval.get("body") != PORTABLE_APPROVAL + digest):
+            or approval.get("body") != approval_prefix + digest):
         raise ValueError("release_delivery_review_unverified")
     return record, digest
 
@@ -254,7 +301,7 @@ def verify_dev_review(
             raise ValueError("release_delivery_review_unverified")
         base = parents[0]
         app_digest = digest_ref(_historical_source(read, APP_SCRIPT_PATH, base))
-        if app_digest not in (APP_SCRIPT_DIGEST, PORTABLE_SCRIPT_DIGEST):
+        if app_digest not in (APP_SCRIPT_DIGEST, PORTABLE_SCRIPT_DIGEST, SIGNED_SCRIPT_DIGEST):
             raise ValueError("release_delivery_review_unverified")
         approved_at = _timestamp(approval["submitted_at"])
         if approved_at > _timestamp(pull["merged_at"]):
@@ -270,16 +317,22 @@ def verify_dev_review(
                    "diff_sha256": diff_hash, "policy_sha256": digest_ref(policy_bytes).removeprefix("sha256:")}
         review_sha = None
         workflow_digest = APP_WORKFLOW_DIGEST
-        if app_digest == PORTABLE_SCRIPT_DIGEST:
-            workflow_digest = PORTABLE_WORKFLOW_DIGEST
-            if digest_ref(_historical_source(read, "scripts/review_contract.py", base)) != PORTABLE_CONTRACT_DIGEST:
+        if app_digest in (PORTABLE_SCRIPT_DIGEST, SIGNED_SCRIPT_DIGEST):
+            workflow_digest, contract_digest = (
+                (SIGNED_WORKFLOW_DIGEST, SIGNED_CONTRACT_DIGEST) if app_digest == SIGNED_SCRIPT_DIGEST
+                else (PORTABLE_WORKFLOW_DIGEST, PORTABLE_CONTRACT_DIGEST)
+            )
+            if digest_ref(_historical_source(read, "scripts/review_contract.py", base)) != contract_digest:
                 raise ValueError("release_delivery_review_unverified")
         if policy.get("portable_review") == "v2":
-            if app_digest != PORTABLE_SCRIPT_DIGEST or armed:
+            signed = "portable_review_signers" in policy
+            if app_digest not in (PORTABLE_SCRIPT_DIGEST, SIGNED_SCRIPT_DIGEST) or armed:
+                raise ValueError("release_delivery_review_unverified")
+            if signed and app_digest != SIGNED_SCRIPT_DIGEST:
                 raise ValueError("release_delivery_review_unverified")
             current.update(pr=pull["number"], pr_node_id=pull["node_id"])
             origin = {"github_user_id": pull["user"]["id"], "pr_node_id": pull["node_id"]}
-            receipt, review_sha = _portable_review(read, pull, current, approved_at, approval)
+            receipt, review_sha = _portable_review(read, pull, current, approved_at, approval, signed=signed)
         else:
             origin, receipt = _published_review(read, pull, current, approved_at)
         run, job = _dev_workflow_witness(read, read_log, current, pull=pull, commit=commit,
