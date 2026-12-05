@@ -150,6 +150,7 @@ IDs with `private: false`. Use these IDs for the public delivery cohort.
 |---|---:|---|
 | `KleinPerkins/kp-mcp` | 1460922143 | [Repository metadata](https://api.github.com/repositories/1460922143) |
 | `KleinPerkins/operator-voice` | 1460922064 | [Repository metadata](https://api.github.com/repositories/1460922064) |
+| `KleinPerkins/skills` | 1461925043 | [Repository metadata](https://api.github.com/repositories/1461925043) |
 
 Dev bootstrap resolves a missing Skills/MCP source and Snow release access through
 GitHub's original numeric ID. Read-only `gh api --hostname github.com /repositories/{id}` must report
