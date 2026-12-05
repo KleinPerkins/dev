@@ -75,6 +75,11 @@ review. A reviewer reporting a resolved blocker must supply the same finding ID
 and supporting evidence. If the base or policy moves, capture against the new
 base. If a ready PR becomes stale, refresh the review and CI before merge.
 
+If Dev rejects the review before dispatch, the private progress record identifies
+the check that stopped it. For example, if the exact change or requested context
+could not be prepared, the record confirms that no reviewer started and omits
+the underlying error and review inputs.
+
 P3 issues use the evidence in the App-approved report for the merged revision.
 The follow-up job runs after merge and reconciles missed writes independently.
 Each issue includes the expected behavior, affected code, triggering scenario

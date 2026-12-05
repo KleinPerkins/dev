@@ -271,16 +271,25 @@ def inherited(comments, current, sender_id):
 
 
 def capture(api, root, repo, name, number, routes, context):
-    creation.owner(api.call('GET', '/user'))
-    pr, base = target(api, name, number)
-    creation.owner(pr['user'])
-    packet = freeze(repo, name, pr, base, context)
-    current = packet['tuple']
-    prefix = '/repos/' + name
-    comments = page_comments(api, prefix, number)
-    packet['prior_blockers'], packet['prior_p3'] = inherited(comments, current, creation.OWNER_ID)
-    for route in routes:
-        require(route['repository_id'] == current['repository_id'], 'route not authorized for this repository')
+    status_log(root, stage='preflight_started')
+    check = 'verify GitHub access and the PR'
+    try:
+        creation.owner(api.call('GET', '/user'))
+        pr, base = target(api, name, number)
+        creation.owner(pr['user'])
+        check = 'prepare the exact change and requested context'
+        packet = freeze(repo, name, pr, base, context)
+        current = packet['tuple']
+        check = 'load prior review records'
+        prefix = '/repos/' + name
+        comments = page_comments(api, prefix, number)
+        packet['prior_blockers'], packet['prior_p3'] = inherited(comments, current, creation.OWNER_ID)
+        check = 'verify that the configured routes are allowed for this repository'
+        for route in routes:
+            require(route['repository_id'] == current['repository_id'], 'route not authorized for this repository')
+    except (ValueError, TypeError, KeyError, OSError, legacy.CaptureError, subprocess.SubprocessError):
+        status_log(root, stage='preflight_rejected', reason=f'Dev could not {check}. No reviewer was started.')
+        raise
     for route in routes:
         attempt = uuid.uuid4().hex
         progress = lambda stage: status_log(root, attempt=attempt, route=route['name'], stage=stage)
