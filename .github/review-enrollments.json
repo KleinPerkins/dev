@@ -6,7 +6,7 @@
     "KleinPerkins/dev"
   ],
   "enabled": true,
-  "portable_review": "staged",
+  "portable_review": "v2",
   "producers": [
     {
       "id": "enrollment-24c0a5f2",
