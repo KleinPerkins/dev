@@ -102,6 +102,25 @@ class ReviewContractTests(unittest.TestCase):
 
 
 class ReviewRunnerTests(unittest.TestCase):
+    def test_preflight_records_where_review_stopped_without_logging_inputs(self):
+        api = Mock()
+        user = {'id': runner.creation.OWNER_ID, 'type': 'User'}
+        api.call.return_value = user
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(runner, 'target', return_value=({'user': user}, 'b' * 40)), \
+                 patch.object(runner, 'freeze', side_effect=contract.Invalid('private fixture detail')), \
+                 patch.object(runner, 'invoke') as invoke:
+                with self.assertRaises(contract.Invalid):
+                    runner.capture(api, root, root, 'KleinPerkins/dev', 2, [], [])
+            invoke.assert_not_called()
+            log = (root / 'progress.jsonl').read_text()
+            events = [json.loads(line) for line in log.splitlines()]
+            self.assertEqual([event['stage'] for event in events], ['preflight_started', 'preflight_rejected'])
+            self.assertEqual(events[-1]['reason'],
+                             'Dev could not prepare the exact change and requested context. No reviewer was started.')
+            self.assertNotIn('private fixture detail', log)
+
     def test_command_dispatch_observes_process_and_returns_direct_report(self):
         route = {'kind': 'agent', 'argv': [sys.executable, '-c',
                  'import json,sys; assert "packet" in json.load(sys.stdin); print('
