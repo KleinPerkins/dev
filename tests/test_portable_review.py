@@ -1,4 +1,5 @@
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -8,6 +9,7 @@ from unittest.mock import Mock, patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
+from delivery_v1 import review as shared_review
 import review_runner as runner
 import review_followups as followups
 
@@ -48,6 +50,28 @@ def comment(value, identity):
 
 
 class ReviewContractTests(unittest.TestCase):
+    def test_signed_release_admits_current_report_and_refuses_unsigned(self):
+        current = target()
+        value = record(report(), current)
+        value['rubric_sha256'] = shared_review.digest(shared_review.RUBRIC.encode())
+        with tempfile.TemporaryDirectory() as directory:
+            key = Path(directory) / 'testkey'
+            subprocess.run([shared_review.SSH_KEYGEN, '-q', '-t', 'ed25519', '-N', '', '-f', str(key)],
+                           check=True, timeout=15)
+            public = ' '.join(key.with_suffix('.pub').read_text().split()[:2])
+            policy = {'repository_id': current['repository_id'], 'portable_review': 'v2',
+                      'portable_review_signers': {'test': public}}
+            row = comment(shared_review.sign_record(value, 'test', key, 1), 1)
+            with patch.object(shared_review, 'verify_review_ref_guard') as guard, \
+                    patch.object(shared_review, 'signed_records', return_value=[row]):
+                read = Mock()
+                accepted = shared_review.admit_signed_review(read, policy, current, datetime.now(timezone.utc))
+                self.assertEqual(accepted, value)
+                guard.assert_called_once_with(read, policy)
+                row['body'] = shared_review.MARKER + shared_review.canonical(value).decode()
+                with self.assertRaisesRegex(shared_review.Invalid, 'signature'):
+                    shared_review.admit_signed_review(read, policy, current, datetime.now(timezone.utc))
+
     def test_shared_calibration(self):
         for scenario, data, expected in [
             ('clean', report(), 'pass'), ('style only', report(), 'pass'),

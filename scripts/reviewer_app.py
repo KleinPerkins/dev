@@ -44,6 +44,26 @@ _spec.loader.exec_module(contract)
 class Rejected(RuntimeError):
     pass
 
+# Signing-policy fields: presence as a dict key signals signed mode,
+# regardless of value.  A null (None) value for any field must fail closed.
+_SIGNING_POLICY_FIELDS = (
+    'portable_review_tag_ruleset',
+    'portable_review_tag_writer',
+    'portable_review_tag_ruleset_revision',
+    'portable_review_signers',
+)
+
+
+def _is_signed_mode(policy):
+    """Detect signed review mode by field membership, not value.
+
+    If any signing-policy field is present as a key in the policy dict,
+    treat it as a signed-mode signal.  A null value for any field must
+    fail closed — the caller must validate values before proceeding.
+    """
+    return any(f in policy for f in _SIGNING_POLICY_FIELDS)
+
+
 def require(condition, message):
     if not condition:
         raise Rejected(message)
@@ -347,7 +367,23 @@ def git_tuple(head, base, token):
         patch = command('-c', 'color.ui=false', 'diff', '--no-ext-diff', '--no-textconv', '--binary', base+'...'+head, '--')
         return merge_base, digest(patch)
 
-def validate_ci_log(log, pr, merge_sha, run, contract_hash):
+def _shared_receipt_helper():
+    """Load the trusted delivery helper from sibling path under -I -B."""
+    source = ROOT / 'scripts/delivery_v1/ci.py'
+    spec = importlib.util.spec_from_file_location('delivery_ci', source)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+def _review_helper():
+    """Load the signed review helper from sibling path under -I -B."""
+    source = ROOT / 'scripts/delivery_v1/review.py'
+    spec = importlib.util.spec_from_file_location('delivery_review', source)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+def validate_ci_log(log, pr, merge_sha, run, contract_hash, *, strict=False):
     marker = 'DEV_CI_AGGREGATE_V1 '
     receipts = []
     for line in log.splitlines():
@@ -370,8 +406,22 @@ def validate_ci_log(log, pr, merge_sha, run, contract_hash):
         'workflow': 'CI'}
     require(receipts[0] == {'schema': 'dev-ci-aggregate/v1', 'identity': expected, 'result': 'success', 'contract_sha256': contract_hash},
             'tested CI revision/base/head/run drift')
+    if strict:
+        helper = _shared_receipt_helper()
+        shared_marker = helper.MARKER
+        shared_receipts = []
+        for line in log.splitlines():
+            line = re.sub(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ', '', line)
+            if line.startswith(shared_marker):
+                try:
+                    shared_receipts.append(json.loads(line[len(shared_marker):]))
+                except ValueError:
+                    raise Rejected('malformed shared receipt') from None
+        require(len(shared_receipts) == 1, 'shared receipt missing/duplicated')
+        expected_jobs = [j for j in CI_JOBS if j != 'ci-required']
+        helper.verify(log, expected, expected_jobs, contract_hash)
 
-def validate_ci(api, prefix, pr, merge_sha):
+def validate_ci(api, prefix, pr, merge_sha, *, strict=False):
     workflow = api.request(prefix + '/actions/workflows/ci.yml')
     require(workflow['path'] == '.github/workflows/ci.yml' and workflow['state'] == 'active', 'CI workflow identity')
     runs = api.pages(prefix + '/actions/workflows/' + str(workflow['id']) + '/runs?event=pull_request&head_sha=' + pr['head']['sha'], 'workflow_runs')
@@ -384,7 +434,7 @@ def validate_ci(api, prefix, pr, merge_sha):
     bindings = [p for p in run['pull_requests'] if p['number'] == pr['number']]
     require(len(bindings) == 1 and bindings[0]['head']['sha'] == pr['head']['sha']
             and bindings[0]['base']['sha'] == pr['base']['sha'], 'CI base/head drift')
-    validate_ci_jobs(api, prefix, pr, merge_sha, run)
+    validate_ci_jobs(api, prefix, pr, merge_sha, run, strict=strict)
     return run['id'], run['run_attempt']
 
 def ci_contract_hash(api, prefix, revision):
@@ -398,7 +448,7 @@ def ci_contract_hash(api, prefix, revision):
         values.append(raw)
     return digest(values[0] + b'\0' + values[1])
 
-def validate_ci_jobs(api, prefix, pr, merge_sha, run):
+def validate_ci_jobs(api, prefix, pr, merge_sha, run, *, strict=False):
     jobs = api.pages(prefix + f"/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs", 'jobs')
     require(len(jobs) == len(CI_JOBS) and {j.get('name') for j in jobs} == set(CI_JOBS), 'extra or missing CI job')
     for name in CI_JOBS:
@@ -413,7 +463,7 @@ def validate_ci_jobs(api, prefix, pr, merge_sha, run):
                 and check['conclusion'] == 'success' and check['head_sha'] in ((pr['head']['sha'], merge_sha) if pr is not None else (merge_sha,))
                 and check['check_suite']['id'] == run['check_suite_id'], 'wrong CI producer/suite')
         if name == 'ci-required':
-            validate_ci_log(api.job_log(job['id']), pr, merge_sha, run, ci_contract_hash(api, prefix, merge_sha))
+            validate_ci_log(api.job_log(job['id']), pr, merge_sha, run, ci_contract_hash(api, prefix, merge_sha), strict=strict)
 
 def require_unarmed(pr):
     # This read observes current state; it cannot atomically exclude another
@@ -445,15 +495,31 @@ def snapshot(api, number, policy, policy_hash, now, *, require_successor_only=Fa
     merge_base, diff_hash = git_tuple(pr['head']['sha'], base, api.token)
     current = {'repository': REPOSITORY, 'repository_id': REPOSITORY_ID, 'head_sha': pr['head']['sha'],
                'base_sha': base, 'merge_base_sha': merge_base, 'diff_sha256': diff_hash, 'policy_sha256': policy_hash}
-    comments = api.pages(prefix + f'/issues/{number}/comments')
-    if policy.get('portable_review') == 'v2':
+    # Compute signed mode from field membership (not value).
+    signed = _is_signed_mode(policy)
+    if signed:
+        # Signed mode: require v2 and all signing-policy fields present and not None.
+        require(policy.get('portable_review') == 'v2', 'signed review requires v2')
+        for _f in _SIGNING_POLICY_FIELDS:
+            require(_f in policy and policy[_f] is not None,
+                    'signed review policy fields incomplete')
         current.update(pr=pr['number'], pr_node_id=pr['node_id'])
         origin = {'github_user_id': pr['user']['id'], 'pr_node_id': pr['node_id']}
+        review = _review_helper()
+        signed_receipt = review.admit_signed_review(
+            lambda path: api.request(prefix + path), policy, current, now)
+        receipt = signed_receipt  # use the COMPLETE admitted record
+    elif policy.get('portable_review') == 'v2':
+        # Unconfigured v2: retain existing comment path, do not import signed helper.
+        current.update(pr=pr['number'], pr_node_id=pr['node_id'])
+        origin = {'github_user_id': pr['user']['id'], 'pr_node_id': pr['node_id']}
+        comments = api.pages(prefix + f'/issues/{number}/comments')
         receipt, _ = contract.choose_record(comments, current, now, OWNER_ID)
     else:
+        comments = api.pages(prefix + f'/issues/{number}/comments')
         origin = choose_origin(comments, policy, pr, now)
         receipt = choose_receipt(comments, policy, current, policy_hash, now, origin)
-    ci = validate_ci(api, prefix, pr, merge_sha)
+    ci = validate_ci(api, prefix, pr, merge_sha, strict=signed)
     return {'tuple': current, 'origin': origin, 'receipt': receipt, 'ci': ci, 'merge_sha': merge_sha,
             'node_id': pr['node_id'], 'bypass_visibility': {str(r['id']): ('visible' if 'bypass_actors' in r else 'redacted-or-unavailable') for r in rulesets}, 'controls_sha256': digest(canonical([{k: repo[k] for k in ('id', 'default_branch', 'private', 'allow_squash_merge', 'allow_merge_commit', 'allow_rebase_merge', 'allow_auto_merge')}, rules, rulesets]))}
 
@@ -580,6 +646,7 @@ def deliver(read_api, write_api, number, policy, policy_hash, now, app_slug, ins
     head = first['tuple']['head_sha']
     require_unarmed(read_api.request('/repos/' + REPOSITORY + f'/pulls/{number}'))
     portable = policy.get('portable_review') == 'v2'
+    signed = _is_signed_mode(policy)
     review_body = (contract.APPROVAL + contract.digest(contract.canonical(first['receipt'])) if portable
                    else 'G1: completed enrolled local review and current CI/control gates verified. Q16 operational trust applies.')
     prior = existing_approval(read_api, number, head, review_body) if portable else existing_approval(read_api, number, head)
@@ -619,6 +686,8 @@ def deliver(read_api, write_api, number, policy, policy_hash, now, app_slug, ins
             'variables': {'input': inputs}})
         response = mutation_result(result, 'mergePullRequest', 'native squash merge not confirmed')
         return confirm_native_merge(read_api, number, first, response)
+    # In signed mode, never arm deferred GitHub auto-merge for a blocked PR.
+    require(not signed, 'PR is blocked. Rerun App admission after the remaining GitHub gate clears.')
     require(not portable, 'PR is blocked. Rerun App admission after the remaining GitHub gate clears.')
     result = write_api.request('/graphql', 'POST', {
         'query': 'mutation($input:EnablePullRequestAutoMergeInput!){enablePullRequestAutoMerge(input:$input){pullRequest{autoMergeRequest{mergeMethod enabledBy{login}}}}}',

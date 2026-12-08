@@ -208,6 +208,12 @@ def main():
     else:
         require(a.shard is None,'aggregate cannot select shard');hash_=validate_aggregate(parse(os.environ.get('CI_NEEDS','null')),expected)
         print('DEV_CI_AGGREGATE_V1 '+canonical({'schema':'dev-ci-aggregate/v1','identity':expected,'result':'success','contract_sha256':hash_}).decode())
+        # Stage the shared receipt alongside the output used by existing App releases.
+        source = ROOT / 'scripts/delivery_v1/ci.py'
+        spec = importlib.util.spec_from_file_location('delivery_ci', source)
+        shared = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(shared)
+        print(shared.encode(expected, SHARDS, hash_))
 if __name__=='__main__':
     try:main()
     except (ContractError,ValueError,OSError,subprocess.SubprocessError,KeyError,TypeError) as e:

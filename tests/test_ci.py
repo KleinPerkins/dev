@@ -27,6 +27,58 @@ class Receipts(unittest.TestCase):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.root=Path(self.temp.name);self.policy=policy_fixture(self.root)
         self.patcher=patch.object(ci,'policy',return_value=self.policy);self.patcher.start();self.addCleanup(self.patcher.stop)
     def test_exact_union_passes(self):ci.validate_aggregate(evidence(*self.policy),ci.identity(ENV))
+    def test_native_aggregate_round_trip_through_shared_verifier(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        spec = importlib.util.spec_from_file_location('delivery_ci', ROOT/'scripts/delivery_v1/ci.py')
+        shared = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(shared)
+        output = StringIO()
+        env = dict(ENV, CI_NEEDS=json.dumps(evidence(*self.policy)))
+        with (
+            patch.dict(ci.os.environ, env),
+            patch.object(ci, 'check_checkout'),
+            patch.object(sys, 'argv', ['verify.py', 'aggregate']),
+            redirect_stdout(output),
+        ):
+            ci.main()
+        log = output.getvalue()
+        identity = ci.identity(ENV)
+        shared.verify(log, identity, ci.SHARDS, self.policy[2])
+        self.assertIn('DEV_CI_AGGREGATE_V1 ', log)
+        with self.assertRaises(ValueError):
+            shared.verify(log, dict(identity, run_attempt='3'), ci.SHARDS, self.policy[2])
+        with self.assertRaises(ValueError):
+            shared.verify(log, identity, ci.SHARDS[:-1], self.policy[2])
+        with self.assertRaises(ValueError):
+            shared.verify(log + log, identity, ci.SHARDS, self.policy[2])
+        # App integration: validate_ci_log with strict=True also accepts the real output
+        spec = importlib.util.spec_from_file_location('reviewer_app', ROOT/'scripts/reviewer_app.py')
+        gate = importlib.util.module_from_spec(spec); spec.loader.exec_module(gate)
+        pr = {'number': 12, 'head': {'sha': 'c'*40}, 'base': {'sha': 'd'*40}}
+        run = {'id': 100, 'run_attempt': 2, 'event': 'pull_request'}
+        gate.validate_ci_log(log, pr, 'a'*40, run, self.policy[2], strict=True)
+        # strict rejects when shared line is missing (legacy-only log)
+        legacy_only = '2026-11-15T12:00:00.1234567Z DEV_CI_AGGREGATE_V1 ' + json.dumps(
+            {'schema': 'dev-ci-aggregate/v1', 'identity': identity, 'result': 'success', 'contract_sha256': self.policy[2]},
+            sort_keys=True, separators=(',',':'))
+        with self.assertRaises(gate.Rejected):
+            gate.validate_ci_log(legacy_only, pr, 'a'*40, run, self.policy[2], strict=True)
+        # strict rejects duplicate shared receipt (aggregate untouched)
+        parts = log.split('DEV_DELIVERY_CI_V1 ')
+        dup = parts[0] + 'DEV_DELIVERY_CI_V1 ' + parts[1] + '\n' + 'DEV_DELIVERY_CI_V1 ' + parts[1]
+        with self.assertRaises(gate.Rejected):
+            gate.validate_ci_log(dup, pr, 'a'*40, run, self.policy[2], strict=True)
+        # legacy mode: duplicate shared line is ignored, legacy line stays valid
+        gate.validate_ci_log(dup, pr, 'a'*40, run, self.policy[2], strict=False)
+        # strict rejects stale shared identity (aggregate untouched; shared verify raises ValueError)
+        stale = parts[0] + 'DEV_DELIVERY_CI_V1 ' + parts[1].replace('d'*40, 'x'*40, 1) + (' ' + parts[2] if len(parts) > 2 else '')
+        with self.assertRaises(ValueError):
+            gate.validate_ci_log(stale, pr, 'a'*40, run, self.policy[2], strict=True)
+        # legacy mode: stale shared line is ignored, legacy line stays valid
+        gate.validate_ci_log(stale, pr, 'a'*40, run, self.policy[2], strict=False)
+
     def test_dispatch_aggregate_cannot_mix_event_or_run_identity(self):
         expected=ci.identity(dict(ENV,GITHUB_EVENT_NAME='workflow_dispatch',GITHUB_REF='refs/heads/main',
             CI_HEAD_SHA='',CI_BASE_SHA='',GITHUB_WORKFLOW_REF='KleinPerkins/dev-temp/.github/workflows/ci.yml@refs/heads/main'))

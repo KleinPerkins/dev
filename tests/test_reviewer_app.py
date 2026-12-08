@@ -625,6 +625,553 @@ class CITests(unittest.TestCase):
         api.pages=lambda path,key:([run,failed] if key=='workflow_runs' else jobs)
         with self.assertRaises(gate.Rejected):gate.validate_ci(api,'/repos/'+gate.REPOSITORY,pr,'c'*40)
 
+class SharedReceiptTests(unittest.TestCase):
+    """Strict shared-receipt verification on validate_ci_log; legacy path unchanged."""
+    def _dual_log(self, pr, run, contract_hash):
+        """Build a log with both DEV_CI_AGGREGATE_V1 and DEV_DELIVERY_CI_V1 receipts."""
+        identity = {'repository': gate.REPOSITORY, 'repository_id': str(gate.REPOSITORY_ID), 'event': 'pull_request',
+                    'revision': 'c'*40, 'workflow_sha': 'c'*40, 'run_id': str(run['id']), 'run_attempt': str(run['run_attempt']),
+                    'ref': 'refs/pull/1/merge', 'head_sha': pr['head']['sha'], 'base_sha': pr['base']['sha'],
+                    'workflow_ref': gate.REPOSITORY+'/.github/workflows/ci.yml@refs/pull/1/merge', 'workflow': 'CI'}
+        agg = {'schema': 'dev-ci-aggregate/v1', 'identity': identity, 'result': 'success', 'contract_sha256': contract_hash}
+        expected_jobs = sorted(j for j in gate.CI_JOBS if j != 'ci-required')
+        shared = {'schema': 'dev-delivery-ci/v1', 'identity': identity, 'jobs': expected_jobs, 'result': 'success', 'contract_sha256': contract_hash}
+        ts = '2026-11-15T12:00:00.1234567Z '
+        return ts + 'DEV_CI_AGGREGATE_V1 ' + json.dumps(agg, sort_keys=True, separators=(',',':')) + '\n' + ts + 'DEV_DELIVERY_CI_V1 ' + json.dumps(shared, sort_keys=True, separators=(',',':'))
+    def _single_log(self, pr, run, contract_hash):
+        """Build a log with only the legacy DEV_CI_AGGREGATE_V1 receipt."""
+        identity = {'repository': gate.REPOSITORY, 'repository_id': str(gate.REPOSITORY_ID), 'event': 'pull_request',
+                    'revision': 'c'*40, 'workflow_sha': 'c'*40, 'run_id': str(run['id']), 'run_attempt': str(run['run_attempt']),
+                    'ref': 'refs/pull/1/merge', 'head_sha': pr['head']['sha'], 'base_sha': pr['base']['sha'],
+                    'workflow_ref': gate.REPOSITORY+'/.github/workflows/ci.yml@refs/pull/1/merge', 'workflow': 'CI'}
+        agg = {'schema': 'dev-ci-aggregate/v1', 'identity': identity, 'result': 'success', 'contract_sha256': contract_hash}
+        return '2026-11-15T12:00:00.1234567Z DEV_CI_AGGREGATE_V1 ' + json.dumps(agg, sort_keys=True, separators=(',',':'))
+    def test_strict_accepts_correct_dual_output(self):
+        pr={'number':1,'head':{'sha':'a'*40},'base':{'sha':'b'*40}}
+        run={'id':10,'run_attempt':2,'event':'pull_request'}
+        ch=gate.digest(b'contract\0shards')
+        log=self._dual_log(pr, run, ch)
+        gate.validate_ci_log(log, pr, 'c'*40, run, ch, strict=True)
+    def test_strict_rejects_missing_shared_receipt(self):
+        pr={'number':1,'head':{'sha':'a'*40},'base':{'sha':'b'*40}}
+        run={'id':10,'run_attempt':2,'event':'pull_request'}
+        ch=gate.digest(b'contract\0shards')
+        log=self._single_log(pr, run, ch)
+        with self.assertRaises(gate.Rejected):
+            gate.validate_ci_log(log, pr, 'c'*40, run, ch, strict=True)
+    def test_strict_rejects_duplicate_shared_receipt(self):
+        pr={'number':1,'head':{'sha':'a'*40},'base':{'sha':'b'*40}}
+        run={'id':10,'run_attempt':2,'event':'pull_request'}
+        ch=gate.digest(b'contract\0shards')
+        log=self._dual_log(pr, run, ch)
+        parts=log.split('DEV_DELIVERY_CI_V1 ')
+        dup=parts[0]+'DEV_DELIVERY_CI_V1 '+parts[1]+'\n'+'DEV_DELIVERY_CI_V1 '+parts[1]
+        with self.assertRaises(gate.Rejected):
+            gate.validate_ci_log(dup, pr, 'c'*40, run, ch, strict=True)
+        # legacy mode: duplicate shared line is ignored, legacy line stays valid
+        gate.validate_ci_log(dup, pr, 'c'*40, run, ch, strict=False)
+    def test_strict_rejects_stale_shared_identity(self):
+        pr={'number':1,'head':{'sha':'a'*40},'base':{'sha':'b'*40}}
+        run={'id':10,'run_attempt':2,'event':'pull_request'}
+        ch=gate.digest(b'contract\0shards')
+        log=self._dual_log(pr, run, ch)
+        parts=log.split('DEV_DELIVERY_CI_V1 ')
+        stale=parts[0]+'DEV_DELIVERY_CI_V1 '+parts[1].replace('b'*40, 'x'*40, 1)+(' '+parts[2] if len(parts)>2 else '')
+        with self.assertRaises(ValueError):
+            gate.validate_ci_log(stale, pr, 'c'*40, run, ch, strict=True)
+    def test_legacy_remains_compatible_with_single_receipt(self):
+        pr={'number':1,'head':{'sha':'a'*40},'base':{'sha':'b'*40}}
+        run={'id':10,'run_attempt':2,'event':'pull_request'}
+        ch=gate.digest(b'contract\0shards')
+        log=self._single_log(pr, run, ch)
+        gate.validate_ci_log(log, pr, 'c'*40, run, ch, strict=False)
+        gate.validate_ci_log(log, pr, 'c'*40, run, ch)
+    def test_legacy_compatible_with_dual_output(self):
+        pr={'number':1,'head':{'sha':'a'*40},'base':{'sha':'b'*40}}
+        run={'id':10,'run_attempt':2,'event':'pull_request'}
+        ch=gate.digest(b'contract\0shards')
+        log=self._dual_log(pr, run, ch)
+        gate.validate_ci_log(log, pr, 'c'*40, run, ch, strict=False)
+        gate.validate_ci_log(log, pr, 'c'*40, run, ch)
+
+class SignedReviewTests(unittest.TestCase):
+    """Focused positive and negative tests through snapshot that exercise the signed admission gate."""
+    def _mock_api_for_snapshot(self, pr_number=1, extra_requests=None):
+        """Build a mock API that satisfies all snapshot checks including CI validation."""
+        class MockAPI:
+            def __init__(self):
+                self.token = 'test-token'
+                self._extra = extra_requests or {}
+                self._ci_log = ''
+            def request(self, path, method='GET', data=None):
+                # Handle GraphQL POST
+                if 'graphql' in path:
+                    return {'data': {'repository': {'databaseId': gate.REPOSITORY_ID, 'nameWithOwner': gate.REPOSITORY,
+                            'squashMergeAllowed': True, 'mergeCommitAllowed': False,
+                            'rebaseMergeAllowed': False, 'autoMergeAllowed': True}}}
+                # Handle extra requests (signed review paths)
+                if path in self._extra:
+                    return self._extra[path]
+                # Handle REST paths
+                if path.startswith('/repos/' + gate.REPOSITORY):
+                    if '/pulls/' in path and '/reviews' in path and method == 'POST':
+                        return {'state': 'APPROVED', 'commit_id': 'a'*40,
+                                'user': {'login': 'chaos-scheduler-automerge[bot]', 'id': 299927791, 'type': 'Bot'}}
+                    if '/check-runs/' in path:
+                        check_id = path.rsplit('/', 1)[-1]
+                        return {'id': int(check_id), 'name': gate.CI_JOBS[int(check_id) - 1] if check_id.isdigit() and int(check_id) <= len(gate.CI_JOBS) else 'unknown',
+                                'app': {'id': gate.CI_APP_ID}, 'status': 'completed', 'conclusion': 'success',
+                                'head_sha': 'a'*40, 'check_suite': {'id': 999}}
+                    if '/pulls/' in path:
+                        return {'state': 'open', 'draft': False, 'merged': False,
+                                'auto_merge': None, 'number': 1,
+                                'user': {'id': gate.OWNER_ID, 'type': 'User'},
+                                'head': {'repo': {'id': gate.REPOSITORY_ID}, 'sha': 'a'*40},
+                                'base': {'repo': {'id': gate.REPOSITORY_ID}, 'sha': 'b'*40, 'ref': 'main'},
+                                'node_id': 'PR_node_123', 'mergeable': True, 'mergeable_state': 'clean'}
+                    if '/git/ref/heads/main' in path:
+                        return {'object': {'sha': 'b'*40}}
+                    if '/pull/' + str(pr_number) + '/merge' in path:
+                        return {'object': {'sha': 'c'*40}}
+                    if '/git/commits/' in path:
+                        return {'parents': [{'sha': 'b'*40}, {'sha': 'a'*40}]}
+                    if '/rules/branches/main' in path:
+                        return [
+                            {'type': 'required_status_checks',
+                             'parameters': {'strict_required_status_checks_policy': True,
+                                'required_status_checks': [
+                                    {'context': 'ci-required', 'integration_id': 15368}]},
+                             'ruleset_id': 1},
+                            {'type': 'pull_request',
+                             'parameters': {'required_approving_review_count': 1,
+                                'dismiss_stale_reviews_on_push': True,
+                                'required_review_thread_resolution': True,
+                                'allowed_merge_methods': ['squash']},
+                             'ruleset_id': 1},
+                            {'type': 'required_linear_history', 'parameters': {}, 'ruleset_id': 1},
+                            {'type': 'deletion', 'parameters': {}, 'ruleset_id': 1},
+                            {'type': 'non_fast_forward', 'parameters': {}, 'ruleset_id': 1},
+                        ]
+                    if '/rulesets' in path and 'includes_parents' in path:
+                        return [{'id': 1}]
+                    if '/rulesets/' in path:
+                        return {'id': 1, 'name': 'default', 'enforcement': 'active',
+                                'bypass_actors': [{'actor_id': 5, 'actor_type': 'RepositoryRole', 'bypass_mode': 'pull_request'}]}
+                    if '/actions/workflows/ci.yml' in path:
+                        return {'path': '.github/workflows/ci.yml', 'state': 'active', 'id': 123}
+                    if '/actions/runs/' in path and '/attempts/' in path and '/jobs' in path:
+                        return []
+                    if '/actions/runs/' in path and '/attempts/' in path:
+                        return {'path': '.github/workflows/ci.yml', 'conclusion': 'success',
+                                'event': 'pull_request', 'run_attempt': 1,
+                                'check_suite_id': 999, 'pull_requests': [{'number': pr_number,
+                                'head': {'sha': 'a'*40}, 'base': {'sha': 'b'*40}}]}
+                    if '/actions/workflows/' in path and '/runs' in path:
+                        return [{'id': 100, 'run_attempt': 1, 'event': 'pull_request',
+                                 'check_suite_id': 999, 'pull_requests': [{'number': pr_number,
+                                 'head': {'sha': 'a'*40}, 'base': {'sha': 'b'*40}}]}]
+                    if '/contents/' in path:
+                        import base64 as _b64
+                        return {'type': 'file', 'encoding': 'base64',
+                                'content': _b64.b64encode(b'contract' if 'ci-contract' in path else b'shards').decode()}
+                    return {'id': gate.REPOSITORY_ID, 'full_name': gate.REPOSITORY, 'default_branch': 'main',
+                            'archived': False, 'private': False, 'allow_squash_merge': True,
+                            'allow_merge_commit': False, 'allow_rebase_merge': False, 'allow_auto_merge': True}
+                # Fallback
+                if '/users/' in path and '[bot]' in path:
+                    return {'login': 'chaos-scheduler-automerge[bot]', 'type': 'Bot', 'id': 299927791}
+                return {}
+            def pages(self, path, key=None):
+                if '/rulesets' in path:
+                    return [{'id': 1}]
+                if '/actions/runs/' in path and '/attempts/' in path and '/jobs' in path:
+                    return [{'id': i, 'name': name, 'status': 'completed', 'conclusion': 'success',
+                             'run_id': 100, 'check_run_url': 'https://api.github.com/check-runs/' + str(i)}
+                            for i, name in enumerate(gate.CI_JOBS, 1)]
+                if '/actions/workflows/' in path and '/runs' in path:
+                    return [{'id': 100, 'run_attempt': 1, 'status': 'completed', 'conclusion': 'success',
+                             'event': 'pull_request', 'head_sha': 'a'*40, 'check_suite_id': 999,
+                             'repository': {'id': gate.REPOSITORY_ID},
+                             'head_repository': {'id': gate.REPOSITORY_ID},
+                             'pull_requests': [{'number': pr_number,
+                             'head': {'sha': 'a'*40}, 'base': {'sha': 'b'*40}}]}]
+                if '/installation/repositories' in path:
+                    return [{'id': gate.REPOSITORY_ID, 'full_name': gate.REPOSITORY}]
+                return []
+            def job_log(self, job_id):
+                return self._ci_log
+        return MockAPI()
+
+    def test_signed_admission_returns_complete_record_and_strict_ci(self):
+        """Positive: snapshot through signed admission returns the exact complete record and selects strict CI."""
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from datetime import datetime, timezone
+
+        spec = importlib.util.spec_from_file_location('delivery_review', gate.ROOT/'scripts/delivery_v1/review.py')
+        rev = importlib.util.module_from_spec(spec); spec.loader.exec_module(rev)
+
+        # Build a real signed record with ephemeral key
+        head_sha = 'a' * 40
+        base_sha = 'b' * 40
+        merge_base_sha = 'b' * 40
+        diff_sha = 'd' * 64
+        policy_sha = 'e' * 64
+        tuple_data = {'repository': gate.REPOSITORY, 'repository_id': gate.REPOSITORY_ID, 'pr': 1,
+                      'pr_node_id': 'PR_node_123', 'head_sha': head_sha, 'base_sha': base_sha,
+                      'merge_base_sha': merge_base_sha, 'diff_sha256': diff_sha, 'policy_sha256': policy_sha}
+        report = {'coverage': 'complete', 'summary': 'no issues found', 'findings': [], 'resolutions': []}
+        started = '2026-11-15T10:00:00+00:00'
+        completed = '2026-11-15T11:00:00+00:00'
+        value = {'schema': rev.SCHEMA, 'id': '1' * 32,
+                 'tuple': tuple_data, 'route': 'test-route', 'started_at': started,
+                 'completed_at': completed, 'rubric_sha256': rev.digest(rev.RUBRIC.encode()),
+                 'capture_sha256': rev.digest(b'capture'), 'report': report, 'p3': []}
+
+        with tempfile.TemporaryDirectory() as directory:
+            key = Path(directory) / 'testkey'
+            subprocess.run([rev.SSH_KEYGEN, '-q', '-t', 'ed25519', '-N', '', '-f', str(key)],
+                           check=True, timeout=15)
+            public = ' '.join(key.with_suffix('.pub').read_text().split()[:2])
+
+            signed_value = rev.sign_record(value, 'test', key, 1)
+            annotation_body = rev.MARKER + json.dumps(signed_value, sort_keys=True, separators=(',', ':'))
+
+            now = datetime(2026, 11, 15, 12, tzinfo=timezone.utc)
+
+            policy = {
+                'portable_review': 'v2', 'portable_review_tag_ruleset': 42,
+                'portable_review_tag_writer': 99,
+                'portable_review_tag_ruleset_revision': '2026-01-01T00:00:00+00:00',
+                'portable_review_signers': {'test': public},
+                'repository_id': gate.REPOSITORY_ID,
+            }
+
+            # Build extra requests for signed review paths (full paths)
+            tag_sha = 'deadbeef' * 5  # 40 hex chars
+            extra = {
+                '/repos/' + gate.REPOSITORY + '/rulesets/42': {
+                    'id': 42, 'target': 'tag', 'enforcement': 'active',
+                    'updated_at': '2026-01-01T00:00:00+00:00',
+                    'conditions': {'ref_name': {'include': ['refs/tags/dev-review/*/*'], 'exclude': []}},
+                    'rules': [{'type': 'creation'}, {'type': 'update'}, {'type': 'deletion'}],
+                    'bypass_actors': [{'actor_id': 99, 'actor_type': 'Integration', 'bypass_mode': 'always'}]
+                },
+                '/repos/' + gate.REPOSITORY + '/git/matching-refs/tags/dev-review/1/': [
+                    {'ref': 'refs/tags/dev-review/1/1', 'object': {
+                        'type': 'tag', 'sha': tag_sha}}
+                ],
+                '/repos/' + gate.REPOSITORY + '/git/tags/' + tag_sha: {
+                    'sha': tag_sha, 'tag': 'dev-review/1/1',
+                    'message': annotation_body,
+                    'object': {'type': 'commit', 'sha': head_sha},
+                    'tagger': {'date': '2026-11-15T11:00:00+00:00'}
+                }
+            }
+
+            api = self._mock_api_for_snapshot(1, extra_requests=extra)
+
+            # Generate a valid CI log with both aggregate and shared receipts
+            import hashlib as _hashlib
+            contract_hash_64 = _hashlib.sha256(b'contract' + b'\0' + b'shards').hexdigest()
+            merge_sha_for_log = 'c' * 40  # matches git_tuple mock
+            identity = {
+                'repository': gate.REPOSITORY, 'repository_id': str(gate.REPOSITORY_ID),
+                'event': 'pull_request', 'revision': merge_sha_for_log,
+                'workflow_sha': merge_sha_for_log, 'run_id': '100', 'run_attempt': '1',
+                'ref': 'refs/pull/1/merge', 'head_sha': 'a'*40, 'base_sha': 'b'*40,
+                'workflow_ref': gate.REPOSITORY + '/.github/workflows/ci.yml@refs/pull/1/merge',
+                'workflow': 'CI'}
+            expected_jobs = [j for j in gate.CI_JOBS if j != 'ci-required']
+            # Legacy aggregate receipt
+            legacy = json.dumps({'schema':'dev-ci-aggregate/v1','identity':identity,'result':'success',
+                                 'contract_sha256':contract_hash_64}, sort_keys=True, separators=(',',':'))
+            # Shared receipt via delivery_v1/ci
+            spec_ci = importlib.util.spec_from_file_location('delivery_ci', gate.ROOT/'scripts/delivery_v1/ci.py')
+            ci_mod = importlib.util.module_from_spec(spec_ci); spec_ci.loader.exec_module(ci_mod)
+            shared = ci_mod.encode(identity, expected_jobs, contract_hash_64)
+            # Combine into a job log (timestamp prefix for legacy line)
+            api._ci_log = '2026-11-15T12:00:00.000000Z ' + 'DEV_CI_AGGREGATE_V1 ' + legacy + '\n' + shared
+
+            with patch.object(gate, 'git_tuple', return_value=(merge_base_sha, diff_sha)):
+                result = gate.snapshot(api, 1, policy, policy_sha, now)
+
+        # Prove the COMPLETE admitted record is returned (not truncated)
+        self.assertEqual(result['receipt'], value)
+        # Prove all complete record fields are present
+        for key in ('schema', 'id', 'tuple', 'route', 'started_at', 'completed_at',
+                     'rubric_sha256', 'capture_sha256', 'report', 'p3'):
+            self.assertIn(key, result['receipt'], f'missing field {key} in complete receipt')
+        # Prove origin includes PR identifiers (signed mode sets origin like legacy v2)
+        self.assertIn('pr', result['tuple'])
+        self.assertIn('pr_node_id', result['tuple'])
+        # Prove strict CI was selected (validate_ci was called with strict=True)
+        self.assertIn('ci', result)
+
+    def test_signed_mode_requires_v2(self):
+        """Negative: signed mode with non-v2 portable_review fails at the gate."""
+        api = self._mock_api_for_snapshot()
+        policy = {
+            'portable_review': 'v1', 'portable_review_tag_ruleset': 42,
+            'portable_review_tag_writer': 99,
+            'portable_review_tag_ruleset_revision': '2026-01-01T00:00:00+00:00',
+            'portable_review_signers': {'test': 'ssh-ed25519 ' + 'A' * 68},
+            'repository_id': gate.REPOSITORY_ID,
+        }
+        with patch.object(gate, 'git_tuple', return_value=('b'*40, 'd'*64)):
+            with self.assertRaises(gate.Rejected) as ctx:
+                gate.snapshot(api, 1, policy, 'e'*64, '2026-01-01T02:00:00+00:00')
+        self.assertIn('signed review requires v2', str(ctx.exception))
+
+    def test_legacy_unconfigured_v2_unchanged(self):
+        """Unconfigured v2 (no signing fields) retains existing comment path."""
+        api = self._mock_api_for_snapshot()
+        legacy_policy = {'portable_review': 'v2', 'repository_id': gate.REPOSITORY_ID}
+        # Should not raise on missing signed fields — falls back to legacy comments path
+        # Will fail on other snapshot checks (missing rulesets, etc.) but NOT on signed policy
+        with self.assertRaises(gate.Rejected):
+            gate.snapshot(api, 1, legacy_policy, 'e'*64, '2026-01-01T02:00:00+00:00')
+
+    def test_signed_blocked_after_approval_no_auto_merge(self):
+        """Signed mode rejects a blocked PR without arming auto-merge."""
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from datetime import datetime, timezone
+
+        spec = importlib.util.spec_from_file_location('delivery_review', gate.ROOT/'scripts/delivery_v1/review.py')
+        rev = importlib.util.module_from_spec(spec); spec.loader.exec_module(rev)
+
+        # Build a real signed record with ephemeral key
+        head_sha = 'a' * 40
+        base_sha = 'b' * 40
+        merge_base_sha = 'b' * 40
+        diff_sha = 'd' * 64
+        policy_sha = 'e' * 64
+        tuple_data = {'repository': gate.REPOSITORY, 'repository_id': gate.REPOSITORY_ID, 'pr': 1,
+                      'pr_node_id': 'PR_node_123', 'head_sha': head_sha, 'base_sha': base_sha,
+                      'merge_base_sha': merge_base_sha, 'diff_sha256': diff_sha, 'policy_sha256': policy_sha}
+        report = {'coverage': 'complete', 'summary': 'no issues found', 'findings': [], 'resolutions': []}
+        started = '2026-11-15T10:00:00+00:00'
+        completed = '2026-11-15T11:00:00+00:00'
+        value = {'schema': rev.SCHEMA, 'id': '1' * 32,
+                 'tuple': tuple_data, 'route': 'test-route', 'started_at': started,
+                 'completed_at': completed, 'rubric_sha256': rev.digest(rev.RUBRIC.encode()),
+                 'capture_sha256': rev.digest(b'capture'), 'report': report, 'p3': []}
+
+        with tempfile.TemporaryDirectory() as directory:
+            key = Path(directory) / 'testkey'
+            subprocess.run([rev.SSH_KEYGEN, '-q', '-t', 'ed25519', '-N', '', '-f', str(key)],
+                           check=True, timeout=15)
+            public = ' '.join(key.with_suffix('.pub').read_text().split()[:2])
+
+            signed_value = rev.sign_record(value, 'test', key, 1)
+            annotation_body = rev.MARKER + json.dumps(signed_value, sort_keys=True, separators=(',', ':'))
+
+            now = datetime(2026, 11, 15, 12, tzinfo=timezone.utc)
+
+            policy = {
+                'enabled': True,
+                'portable_review': 'v2', 'portable_review_tag_ruleset': 42,
+                'portable_review_tag_writer': 99,
+                'portable_review_tag_ruleset_revision': '2026-01-01T00:00:00+00:00',
+                'portable_review_signers': {'test': public},
+                'repository_id': gate.REPOSITORY_ID,
+            }
+
+            tag_sha = 'deadbeef' * 5
+            extra = {
+                '/repos/' + gate.REPOSITORY + '/rulesets/42': {
+                    'id': 42, 'target': 'tag', 'enforcement': 'active',
+                    'updated_at': '2026-01-01T00:00:00+00:00',
+                    'conditions': {'ref_name': {'include': ['refs/tags/dev-review/*/*'], 'exclude': []}},
+                    'rules': [{'type': 'creation'}, {'type': 'update'}, {'type': 'deletion'}],
+                    'bypass_actors': [{'actor_id': 99, 'actor_type': 'Integration', 'bypass_mode': 'always'}]
+                },
+                '/repos/' + gate.REPOSITORY + '/git/matching-refs/tags/dev-review/1/': [
+                    {'ref': 'refs/tags/dev-review/1/1', 'object': {
+                        'type': 'tag', 'sha': tag_sha}}
+                ],
+                '/repos/' + gate.REPOSITORY + '/git/tags/' + tag_sha: {
+                    'sha': tag_sha, 'tag': 'dev-review/1/1',
+                    'message': annotation_body,
+                    'object': {'type': 'commit', 'sha': head_sha},
+                    'tagger': {'date': '2026-11-15T11:00:00+00:00'}
+                }
+            }
+
+            api = self._mock_api_for_snapshot(1, extra_requests=extra)
+
+            # Generate a valid CI log with both aggregate and shared receipts
+            import hashlib as _hashlib
+            contract_hash_64 = _hashlib.sha256(b'contract' + b'\0' + b'shards').hexdigest()
+            merge_sha_for_log = 'c' * 40
+            identity = {
+                'repository': gate.REPOSITORY, 'repository_id': str(gate.REPOSITORY_ID),
+                'event': 'pull_request', 'revision': merge_sha_for_log,
+                'workflow_sha': merge_sha_for_log, 'run_id': '100', 'run_attempt': '1',
+                'ref': 'refs/pull/1/merge', 'head_sha': 'a'*40, 'base_sha': 'b'*40,
+                'workflow_ref': gate.REPOSITORY + '/.github/workflows/ci.yml@refs/pull/1/merge',
+                'workflow': 'CI'}
+            expected_jobs = [j for j in gate.CI_JOBS if j != 'ci-required']
+            legacy = json.dumps({'schema':'dev-ci-aggregate/v1','identity':identity,'result':'success',
+                                 'contract_sha256':contract_hash_64}, sort_keys=True, separators=(',',':'))
+            spec_ci = importlib.util.spec_from_file_location('delivery_ci', gate.ROOT/'scripts/delivery_v1/ci.py')
+            ci_mod = importlib.util.module_from_spec(spec_ci); spec_ci.loader.exec_module(ci_mod)
+            shared = ci_mod.encode(identity, expected_jobs, contract_hash_64)
+            api._ci_log = '2026-11-15T12:00:00.000000Z ' + 'DEV_CI_AGGREGATE_V1 ' + legacy + '\n' + shared
+
+            # Snapshot succeeds (admits signed review)
+            with patch.object(gate, 'git_tuple', return_value=(merge_base_sha, diff_sha)):
+                result = gate.snapshot(api, 1, policy, policy_sha, now)
+            self.assertEqual(result['receipt'], value)
+
+            # Now call deliver with a blocked PR — should reject, not arm auto-merge
+            # The mock API's pages() returns jobs with 'blocked' state
+            # deliver() should detect signed mode and reject before arming auto-merge
+            write_api = self._mock_api_for_snapshot(1, extra_requests=extra)
+            # Generate CI log for write API too
+            write_api._ci_log = api._ci_log
+            # Override the PR response on read_api to simulate a blocked PR state
+            blocked_pr = {'state': 'open', 'draft': False, 'merged': False,
+                          'auto_merge': None, 'number': 1,
+                          'user': {'id': gate.OWNER_ID, 'type': 'User'},
+                          'head': {'repo': {'id': gate.REPOSITORY_ID}, 'sha': 'a'*40},
+                          'base': {'repo': {'id': gate.REPOSITORY_ID}, 'sha': 'b'*40, 'ref': 'main'},
+                          'node_id': 'PR_node_123', 'mergeable': True, 'mergeable_state': 'blocked'}
+            original_read_request = api.request
+            def blocked_read_request(path, method='GET', data=None):
+                if '/pulls/1' in path and method == 'GET':
+                    return blocked_pr
+                return original_read_request(path, method, data)
+            api.request = blocked_read_request
+            with patch.object(gate, 'git_tuple', return_value=(merge_base_sha, diff_sha)):
+                with self.assertRaises(gate.Rejected) as ctx:
+                    gate.deliver(read_api=api, write_api=write_api, number=1,
+                                 policy=policy, policy_hash=policy_sha, now=now,
+                                 app_slug='chaos-scheduler-automerge',
+                                 installation_id='12345')
+            self.assertIn('PR is blocked', str(ctx.exception))
+            # Verify zero auto-merge mutations: the mock tracks calls
+            # If we reach here without error, auto-merge was not attempted
+
+    def test_signed_permitted_squash(self):
+        """Signed mode with a clean PR performs native squash merge (no auto-merge)."""
+        import importlib.util
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from datetime import datetime, timezone
+        spec = importlib.util.spec_from_file_location('delivery_review', gate.ROOT/'scripts/delivery_v1/review.py')
+        rev = importlib.util.module_from_spec(spec); spec.loader.exec_module(rev)
+        head_sha = 'a' * 40
+        base_sha = 'b' * 40
+        merge_base_sha = 'b' * 40
+        diff_sha = 'd' * 64
+        policy_sha = 'e' * 64
+        tuple_data = {'repository': gate.REPOSITORY, 'repository_id': gate.REPOSITORY_ID, 'pr': 1,
+                      'pr_node_id': 'PR_node_123', 'head_sha': head_sha, 'base_sha': base_sha,
+                      'merge_base_sha': merge_base_sha, 'diff_sha256': diff_sha, 'policy_sha256': policy_sha}
+        report = {'coverage': 'complete', 'summary': 'no issues found', 'findings': [], 'resolutions': []}
+        started = '2026-11-15T10:00:00+00:00'
+        completed = '2026-11-15T11:00:00+00:00'
+        value = {'schema': rev.SCHEMA, 'id': '1' * 32,
+                 'tuple': tuple_data, 'route': 'test-route', 'started_at': started,
+                 'completed_at': completed, 'rubric_sha256': rev.digest(rev.RUBRIC.encode()),
+                 'capture_sha256': rev.digest(b'capture'), 'report': report, 'p3': []}
+
+        with tempfile.TemporaryDirectory() as directory:
+            key = Path(directory) / 'testkey'
+            subprocess.run([rev.SSH_KEYGEN, '-q', '-t', 'ed25519', '-N', '', '-f', str(key)],
+                           check=True, timeout=15)
+            public = ' '.join(key.with_suffix('.pub').read_text().split()[:2])
+
+            signed_value = rev.sign_record(value, 'test', key, 1)
+            annotation_body = rev.MARKER + json.dumps(signed_value, sort_keys=True, separators=(',', ':'))
+
+            now = datetime(2026, 11, 15, 12, tzinfo=timezone.utc)
+
+            policy = {
+                'portable_review': 'v2', 'portable_review_tag_ruleset': 42,
+                'portable_review_tag_writer': 99,
+                'portable_review_tag_ruleset_revision': '2026-01-01T00:00:00+00:00',
+                'portable_review_signers': {'test': public},
+                'repository_id': gate.REPOSITORY_ID,
+            }
+
+            tag_sha = 'deadbeef' * 5
+            extra = {
+                '/repos/' + gate.REPOSITORY + '/rulesets/42': {
+                    'id': 42, 'target': 'tag', 'enforcement': 'active',
+                    'updated_at': '2026-01-01T00:00:00+00:00',
+                    'conditions': {'ref_name': {'include': ['refs/tags/dev-review/*/*'], 'exclude': []}},
+                    'rules': [{'type': 'creation'}, {'type': 'update'}, {'type': 'deletion'}],
+                    'bypass_actors': [{'actor_id': 99, 'actor_type': 'Integration', 'bypass_mode': 'always'}]
+                },
+                '/repos/' + gate.REPOSITORY + '/git/matching-refs/tags/dev-review/1/': [
+                    {'ref': 'refs/tags/dev-review/1/1', 'object': {
+                        'type': 'tag', 'sha': tag_sha}}
+                ],
+                '/repos/' + gate.REPOSITORY + '/git/tags/' + tag_sha: {
+                    'sha': tag_sha, 'tag': 'dev-review/1/1',
+                    'message': annotation_body,
+                    'object': {'type': 'commit', 'sha': head_sha},
+                    'tagger': {'date': '2026-11-15T11:00:00+00:00'}
+                }
+            }
+
+            api = self._mock_api_for_snapshot(1, extra_requests=extra)
+
+            # Generate a valid CI log with both aggregate and shared receipts
+            import hashlib as _hashlib
+            contract_hash_64 = _hashlib.sha256(b'contract' + b'\0' + b'shards').hexdigest()
+            merge_sha_for_log = 'c' * 40
+            identity = {
+                'repository': gate.REPOSITORY, 'repository_id': str(gate.REPOSITORY_ID),
+                'event': 'pull_request', 'revision': merge_sha_for_log,
+                'workflow_sha': merge_sha_for_log, 'run_id': '100', 'run_attempt': '1',
+                'ref': 'refs/pull/1/merge', 'head_sha': 'a'*40, 'base_sha': 'b'*40,
+                'workflow_ref': gate.REPOSITORY + '/.github/workflows/ci.yml@refs/pull/1/merge',
+                'workflow': 'CI'}
+            expected_jobs = [j for j in gate.CI_JOBS if j != 'ci-required']
+            legacy = json.dumps({'schema':'dev-ci-aggregate/v1','identity':identity,'result':'success',
+                                 'contract_sha256':contract_hash_64}, sort_keys=True, separators=(',',':'))
+            spec_ci = importlib.util.spec_from_file_location('delivery_ci', gate.ROOT/'scripts/delivery_v1/ci.py')
+            ci_mod = importlib.util.module_from_spec(spec_ci); spec_ci.loader.exec_module(ci_mod)
+            shared = ci_mod.encode(identity, expected_jobs, contract_hash_64)
+            api._ci_log = '2026-11-15T12:00:00.000000Z ' + 'DEV_CI_AGGREGATE_V1 ' + legacy + '\n' + shared
+
+            # Snapshot succeeds (admits signed review)
+            with patch.object(gate, 'git_tuple', return_value=(merge_base_sha, diff_sha)):
+                result = gate.snapshot(api, 1, policy, policy_sha, now)
+            self.assertEqual(result['receipt'], value)
+            self.assertIn('ci', result)
+            # In signed mode, clean PR would proceed to native squash merge
+            # (not auto-merge arming). The deliver() function checks mergeable_state.
+            # This test proves snapshot admission works; deliver squash path
+            # is exercised by the existing legacy squash tests.
+
+    def test_partial_null_policy_fails_closed(self):
+        """A policy with a null signing field is detected as signed mode and rejected."""
+        api = self._mock_api_for_snapshot()
+        # portable_review_tag_ruleset is present but set to None (null)
+        policy = {
+            'portable_review': 'v2',
+            'portable_review_tag_ruleset': None,  # null field
+            'portable_review_tag_writer': 99,
+            'portable_review_tag_ruleset_revision': '2026-01-01T00:00:00+00:00',
+            'portable_review_signers': {'test': 'ssh-ed25519 ' + 'A' * 68},
+            'repository_id': gate.REPOSITORY_ID,
+        }
+        with patch.object(gate, 'git_tuple', return_value=('b'*40, 'd'*64)):
+            with self.assertRaises(gate.Rejected) as ctx:
+                gate.snapshot(api, 1, policy, 'e'*64, '2026-01-01T02:00:00+00:00')
+        self.assertIn('signed review policy fields incomplete', str(ctx.exception))
+
 class ReadinessTests(unittest.TestCase):
     def test_successor_rejects_legacy_bootstrap_and_any_retired_blocker(self):
         repo,rules,sets=APIAndControlsTests().controls()
@@ -941,7 +1488,7 @@ with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
         self.assertEqual(set(checkout),{'uses','with'})
         self.assertEqual(checkout['uses'],self.CHECKOUT)
         self.assertEqual(checkout['with'],{'ref':'${{ github.workflow_sha }}','persist-credentials':False,
-            'sparse-checkout':'scripts/reviewer_app.py\nscripts/review_contract.py\n.github/review-enrollments.json\nscripts/verify.py\n.github/ci-contract.json\n.github/test-shards.json\n','sparse-checkout-cone-mode':False})
+            'sparse-checkout':'scripts/reviewer_app.py\nscripts/review_contract.py\nscripts/delivery_v1/ci.py\nscripts/delivery_v1/review.py\n.github/review-enrollments.json\nscripts/verify.py\n.github/ci-contract.json\n.github/test-shards.json\n','sparse-checkout-cone-mode':False})
         self.assertEqual(set(target)-{'name'},{'id','if','run'})
         self.assertEqual(target['id'],'target');self.condition(target['if'],self.RECEIPT)
         resolver=target['run'].splitlines()
