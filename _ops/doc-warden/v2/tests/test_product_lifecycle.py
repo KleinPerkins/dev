@@ -963,6 +963,53 @@ class ProductLifecycleTests(unittest.TestCase):
             unittest.mock.call(f"/contents/.github/review-enrollments.json?ref={original_base}"),
         ])
 
+    def test_dev_review_accepts_pr_head_script_digest(self):
+        head, base, commit = (letter * 40 for letter in "abc")
+        timestamp = "2026-11-21T12:00:00Z"
+        pull = {"base": {"sha": base}, "merged_at": timestamp, "number": 75, "node_id": "PR_node_123",
+                "user": {"id": 49759187}}
+        # PR head script content (digest sha256:d8945a9d... matches PR_HEAD_SCRIPT_DIGEST)
+        pr_head_source = base64.b64encode((ROOT / "scripts/reviewer_app.py").read_bytes()).decode("ascii")
+        enrollment_source = base64.b64encode(json.dumps({
+            "schema": "g1-review-enrollments/v1", "enabled": True,
+            "repository_id": 1459458379, "repository_names": ["dev"],
+            "portable_review": "staged",
+        }).encode()).decode("ascii")
+        read = unittest.mock.Mock(side_effect=[
+            {"sha": commit, "parents": [{"sha": base}]},
+            {"encoding": "base64", "content": pr_head_source},
+            {"encoding": "base64", "content": enrollment_source},
+        ])
+        with self.assertRaisesRegex(ValueError, "^release_delivery_review_unverified$"):
+            verify_dev_review(read, unittest.mock.Mock(), pull, {"submitted_at": timestamp},
+                              commit=commit, head=head, armed=False)
+        # PR head script path reads commit, script, and enrollments (no contract check)
+        self.assertEqual(read.call_args_list, [
+            unittest.mock.call(f"/git/commits/{commit}"),
+            unittest.mock.call(f"/contents/scripts/reviewer_app.py?ref={base}"),
+            unittest.mock.call(f"/contents/.github/review-enrollments.json?ref={base}"),
+        ])
+
+    def test_dev_review_rejects_unknown_script_digest(self):
+        head, base, commit = (letter * 40 for letter in "abc")
+        timestamp = "2026-11-21T12:00:00Z"
+        pull = {"base": {"sha": base}, "merged_at": timestamp}
+        # Unknown script digest (not APP, not PORTABLE, not PR_HEAD)
+        unknown_source = base64.b64encode(b"unknown_script_content").decode("ascii")
+        read = unittest.mock.Mock(side_effect=[
+            {"sha": commit, "parents": [{"sha": base}]},
+            {"encoding": "base64", "content": unknown_source},
+            ValueError("stop after source verification"),
+        ])
+        with self.assertRaisesRegex(ValueError, "^release_delivery_review_unverified$"):
+            verify_dev_review(read, unittest.mock.Mock(), pull, {"submitted_at": timestamp},
+                              commit=commit, head=head, armed=False)
+        # Rejects before reading enrollments (fails at script digest check)
+        self.assertEqual(read.call_args_list, [
+            unittest.mock.call(f"/git/commits/{commit}"),
+            unittest.mock.call(f"/contents/scripts/reviewer_app.py?ref={base}"),
+        ])
+
     def test_dev_review_requires_protected_witness_for_direct_squash_or_armed_delivery(self):
         current = {"repository_id": 1459458379, "head_sha": "a" * 40, "base_sha": "b" * 40}
         commit = "c" * 40
