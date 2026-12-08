@@ -17,6 +17,9 @@ APP_SCRIPT_DIGEST = "sha256:73ec3d0ebe18e61bfa04bb1ecbdcc76792ecd043d914d2584324
 APP_WORKFLOW_DIGEST = "sha256:5846f782da247434d452633762bb7bbb3faa59ca6c807521fda6a565063c2398"
 PORTABLE_SCRIPT_DIGEST = "sha256:0d24a3e2aad66bb273e48eddb066da591d3f5b32d034f413b3c3b2012d860e7b"
 PORTABLE_WORKFLOW_DIGEST = "sha256:33b1a766f758d2e082565aefb26d6993388bba5e21fd30ce11323344621775c6"
+IMMUTABLE_PARENT_WORKFLOW_DIGEST = "sha256:3047b3dbbe0a0d1ea067168fbc7947be656e386a06e9609d48e4a70461a4dd8e"
+PR_HEAD_SCRIPT_DIGEST = "sha256:d8945a9dff0f19b5530d0f341c32eb94a8801d21a7ed29f8be9fecf18a122df1"
+PR_HEAD_WORKFLOW_DIGEST = "sha256:c84ce01532fd3f42fe3ea2896c61252644dac1ab4e5f3971b82e4babb502f57b"
 PORTABLE_CONTRACT_DIGEST = "sha256:02b4f406b5f3aaa53239f92c2e474c299acebf246365c5442b1ecc5eed3f1d96"
 PORTABLE_MARKER = "<!-- dev-review:v2 -->\n"
 PORTABLE_APPROVAL = "Dev independent review v2 "
@@ -30,6 +33,15 @@ OWNER_ID = 49759187
 MAX_DIFF = 5_000_000
 ORIGIN_MARKER = "<!-- g1-pr-origin:v1 -->\n"
 REVIEW_MARKER = "<!-- g1-review-receipt:v1 -->\n"
+
+# Signing-policy fields: presence as a dict key signals signed mode,
+# regardless of value.  A null (None) value for any field must fail closed.
+_SIGNING_POLICY_FIELDS = (
+    "portable_review_tag_ruleset",
+    "portable_review_tag_writer",
+    "portable_review_tag_ruleset_revision",
+    "portable_review_signers",
+)
 
 
 def _timestamp(value: str) -> datetime:
@@ -190,11 +202,11 @@ def _job_proves_delivery(log: bytes, current: dict[str, Any], *, number: int, co
 
 def _dev_workflow_witness(read: Callable[[str], Any], read_log: Callable[[str], bytes],
                           current: dict[str, Any], *, pull: dict[str, Any], commit: str,
-                          approved_at, armed: bool, workflow_digest=APP_WORKFLOW_DIGEST, review_sha=None) -> tuple[int, int]:
+                          approved_at, armed: bool, workflow_digest=(APP_WORKFLOW_DIGEST,), review_sha=None) -> tuple[int, int]:
     base = current["base_sha"]
     workflow = read(f"/actions/workflows/{APP_WORKFLOW_ID}")
     if (workflow.get("id") != APP_WORKFLOW_ID or workflow.get("path") != APP_WORKFLOW_PATH
-            or digest_ref(_historical_source(read, APP_WORKFLOW_PATH, base)) != workflow_digest):
+            or digest_ref(_historical_source(read, APP_WORKFLOW_PATH, base)) not in workflow_digest):
         raise ValueError("release_delivery_review_unverified")
     listing = read(f"/actions/workflows/{APP_WORKFLOW_ID}/runs?head_sha={base}&branch=main&per_page=100")
     rows = listing["workflow_runs"]
@@ -254,7 +266,7 @@ def verify_dev_review(
             raise ValueError("release_delivery_review_unverified")
         base = parents[0]
         app_digest = digest_ref(_historical_source(read, APP_SCRIPT_PATH, base))
-        if app_digest not in (APP_SCRIPT_DIGEST, PORTABLE_SCRIPT_DIGEST):
+        if app_digest not in (APP_SCRIPT_DIGEST, PORTABLE_SCRIPT_DIGEST, PR_HEAD_SCRIPT_DIGEST):
             raise ValueError("release_delivery_review_unverified")
         approved_at = _timestamp(approval["submitted_at"])
         if approved_at > _timestamp(pull["merged_at"]):
@@ -269,13 +281,20 @@ def verify_dev_review(
                    "head_sha": head, "base_sha": base, "merge_base_sha": merge_base,
                    "diff_sha256": diff_hash, "policy_sha256": digest_ref(policy_bytes).removeprefix("sha256:")}
         review_sha = None
-        workflow_digest = APP_WORKFLOW_DIGEST
+        workflow_digest = (APP_WORKFLOW_DIGEST,)
         if app_digest == PORTABLE_SCRIPT_DIGEST:
-            workflow_digest = PORTABLE_WORKFLOW_DIGEST
+            workflow_digest = (PORTABLE_WORKFLOW_DIGEST, IMMUTABLE_PARENT_WORKFLOW_DIGEST,)
             if digest_ref(_historical_source(read, "scripts/review_contract.py", base)) != PORTABLE_CONTRACT_DIGEST:
                 raise ValueError("release_delivery_review_unverified")
+        elif app_digest == PR_HEAD_SCRIPT_DIGEST:
+            workflow_digest = (PR_HEAD_WORKFLOW_DIGEST,)
+            if digest_ref(_historical_source(read, "scripts/review_contract.py", base)) != PORTABLE_CONTRACT_DIGEST:
+                raise ValueError("release_delivery_review_unverified")
+        # Verifier supports ordinary receipts only; signed policies require distinct verified admission.
+        if any(field in policy for field in _SIGNING_POLICY_FIELDS):
+            raise ValueError("release_delivery_review_unverified")
         if policy.get("portable_review") == "v2":
-            if app_digest != PORTABLE_SCRIPT_DIGEST or armed:
+            if app_digest not in (PORTABLE_SCRIPT_DIGEST, PR_HEAD_SCRIPT_DIGEST) or armed:
                 raise ValueError("release_delivery_review_unverified")
             current.update(pr=pull["number"], pr_node_id=pull["node_id"])
             origin = {"github_user_id": pull["user"]["id"], "pr_node_id": pull["node_id"]}

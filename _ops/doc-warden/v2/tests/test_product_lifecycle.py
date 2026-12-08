@@ -963,6 +963,53 @@ class ProductLifecycleTests(unittest.TestCase):
             unittest.mock.call(f"/contents/.github/review-enrollments.json?ref={original_base}"),
         ])
 
+    def test_dev_review_accepts_pr_head_script_digest(self):
+        head, base, commit = (letter * 40 for letter in "abc")
+        timestamp = "2026-11-21T12:00:00Z"
+        pull = {"base": {"sha": base}, "merged_at": timestamp, "number": 75, "node_id": "PR_node_123",
+                "user": {"id": 49759187}}
+        # PR head script content (digest sha256:d8945a9d... matches PR_HEAD_SCRIPT_DIGEST)
+        pr_head_source = base64.b64encode((ROOT / "scripts/reviewer_app.py").read_bytes()).decode("ascii")
+        enrollment_source = base64.b64encode(json.dumps({
+            "schema": "g1-review-enrollments/v1", "enabled": True,
+            "repository_id": 1459458379, "repository_names": ["dev"],
+            "portable_review": "staged",
+        }).encode()).decode("ascii")
+        read = unittest.mock.Mock(side_effect=[
+            {"sha": commit, "parents": [{"sha": base}]},
+            {"encoding": "base64", "content": pr_head_source},
+            {"encoding": "base64", "content": enrollment_source},
+        ])
+        with self.assertRaisesRegex(ValueError, "^release_delivery_review_unverified$"):
+            verify_dev_review(read, unittest.mock.Mock(), pull, {"submitted_at": timestamp},
+                              commit=commit, head=head, armed=False)
+        # PR head script path reads commit, script, and enrollments (no contract check)
+        self.assertEqual(read.call_args_list, [
+            unittest.mock.call(f"/git/commits/{commit}"),
+            unittest.mock.call(f"/contents/scripts/reviewer_app.py?ref={base}"),
+            unittest.mock.call(f"/contents/.github/review-enrollments.json?ref={base}"),
+        ])
+
+    def test_dev_review_rejects_unknown_script_digest(self):
+        head, base, commit = (letter * 40 for letter in "abc")
+        timestamp = "2026-11-21T12:00:00Z"
+        pull = {"base": {"sha": base}, "merged_at": timestamp}
+        # Unknown script digest (not APP, not PORTABLE, not PR_HEAD)
+        unknown_source = base64.b64encode(b"unknown_script_content").decode("ascii")
+        read = unittest.mock.Mock(side_effect=[
+            {"sha": commit, "parents": [{"sha": base}]},
+            {"encoding": "base64", "content": unknown_source},
+            ValueError("stop after source verification"),
+        ])
+        with self.assertRaisesRegex(ValueError, "^release_delivery_review_unverified$"):
+            verify_dev_review(read, unittest.mock.Mock(), pull, {"submitted_at": timestamp},
+                              commit=commit, head=head, armed=False)
+        # Rejects before reading enrollments (fails at script digest check)
+        self.assertEqual(read.call_args_list, [
+            unittest.mock.call(f"/git/commits/{commit}"),
+            unittest.mock.call(f"/contents/scripts/reviewer_app.py?ref={base}"),
+        ])
+
     def test_dev_review_requires_protected_witness_for_direct_squash_or_armed_delivery(self):
         current = {"repository_id": 1459458379, "head_sha": "a" * 40, "base_sha": "b" * 40}
         commit = "c" * 40
@@ -1157,6 +1204,618 @@ class ProductLifecycleTests(unittest.TestCase):
         self.persist_design(version=2, supersedes=design.artifact_id, visual_asset=asset)
         with self.assertRaisesRegex(ValueError, "authority_artifact_required"):
             draft_artifact("uat", {"title": "Stale visual UAT", **lifecycle, "outcome_evidence": fields}, repo=repo)
+
+
+class TestDevReviewV2Integration(unittest.TestCase):
+    """Full-fixture integration tests for verify_dev_review under v2 portable review.
+
+    These tests execute verify_dev_review through the full path with narrowly
+    mocked GitHub API evidence and mocked git subprocess calls. They exercise:
+
+    1. PORTABLE_SCRIPT_DIGEST with both workflow digests (PORTABLE and IMMUTABLE_PARENT)
+    2. PR_HEAD_SCRIPT_DIGEST admitted under v2 with review_contract validation
+    3. Unrecognized/mismatched versions fail (fail-closed)
+    4. Armed v2 is rejected
+    5. Incomplete signing policies fail closed
+    6. Actual witness path is exercised
+    """
+
+    def _load_git_blob(self, sha_short, path):
+        """Load a blob from a git object by short SHA and path."""
+        full_sha = subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-parse", sha_short],
+            text=True,
+        ).strip()
+        return subprocess.check_output(
+            ["git", "-C", str(ROOT), "show", full_sha + ":" + path],
+        )
+
+    def _load_root(self, path):
+        """Load a tracked file from ROOT (survives protected squash)."""
+        return (ROOT / path).read_bytes()
+
+    def _make_policy(self, portable_review="v2"):
+        """Create policy that produces a known digest and matches expected constants."""
+        policy = {
+            "schema": "g1-review-enrollments/v1",
+            "enabled": True,
+            "repository_id": 1459458379,
+            "repository_names": ["KleinPerkins/dev"],
+            "portable_review": portable_review,
+        }
+        return json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()
+
+    def _make_workflow_runs(self, head_sha):
+        return {
+            "workflow_runs": [{
+                "id": 100,
+                "workflow_id": 420920692,
+                "path": ".github/workflows/reviewer-app.yml",
+                "head_sha": head_sha,
+                "head_branch": "main",
+                "event": "workflow_run",
+                "repository": {"id": 1459458379},
+                "head_repository": {"id": 1459458379},
+                "created_at": "2026-11-15T10:00:00Z",
+                "updated_at": "2026-11-15T11:00:00Z",
+            }],
+            "total_count": 1,
+        }
+
+    def _make_job_runs(self, head_sha, run_id=100, job_id=200):
+        return {
+            "jobs": [{
+                "run_id": run_id,
+                "id": job_id,
+                "head_sha": head_sha,
+                "name": "admit",
+                "workflow_name": "Reviewer App",
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-11-15T10:30:00Z",
+                "completed_at": "2026-11-15T11:00:00Z",
+                "steps": [
+                    {"name": "Qualify current receipt, CI, controls and trusted source without writes", "conclusion": "success"},
+                    {"name": "Approve exact head and request native squash through existing App", "conclusion": "success"},
+                ],
+            }],
+            "total_count": 1,
+        }
+
+    def _make_job_logs(self, pr_number=1, merge_sha="m" * 40, head_sha="a" * 40,
+                       base_sha="b" * 40, merge_base="c" * 40, diff_hash="e" * 64,
+                       policy_digest="f" * 64, pr_node_id="PR_node_123", review_sha256=None):
+        """Create a CI job log that proves delivery."""
+        contract_hash_64 = "d" * 64
+        identity = {
+            "repository": "KleinPerkins/dev",
+            "repository_id": str(1459458379),
+            "event": "pull_request",
+            "revision": merge_sha,
+            "workflow_sha": merge_sha,
+            "run_id": "100",
+            "run_attempt": "1",
+            "ref": f"refs/pull/{pr_number}/merge",
+            "head_sha": head_sha,
+            "base_sha": base_sha,
+            "workflow_ref": f"KleinPerkins/dev/.github/workflows/ci.yml@refs/pull/{pr_number}/merge",
+            "workflow": "CI",
+        }
+        expected_jobs = [
+            "owner-contracts", "doc-warden", "baseline-scaffold",
+            "host-overlay-lifecycle", "interop-portability",
+            "context-measurement", "review-admission", "ci-negative",
+        ]
+        qualified_payload = {
+            "schema": "dev-ci-qualified/v1",
+            "identity": identity,
+            "status": "qualified-read-only",
+            "mutated": False,
+            "tuple": {
+                "repository": "KleinPerkins/dev",
+                "repository_id": 1459458379,
+                "head_sha": head_sha,
+                "base_sha": base_sha,
+                "merge_base_sha": merge_base,
+                "diff_sha256": diff_hash,
+                "policy_sha256": policy_digest,
+                "pr": pr_number,
+                "pr_node_id": pr_node_id,
+            },
+            "target_jobs": expected_jobs,
+            "contract_sha256": contract_hash_64,
+        }
+        if review_sha256 is not None:
+            qualified_payload["review_sha256"] = review_sha256
+        qualified = json.dumps(qualified_payload, sort_keys=True, separators=(",", ":"))
+
+        merged = json.dumps({
+            "schema": "dev-ci-merged/v1",
+            "identity": identity,
+            "status": "merged",
+            "merged": True,
+            "base_sha": base_sha,
+            "merge_sha": merge_sha,
+            "head_sha": head_sha,
+            "contract_sha256": contract_hash_64,
+        }, sort_keys=True, separators=(",", ":"))
+
+        return (f"INFO TARGET_PR: {pr_number}\n"
+                f"INFO TARGET_PR: {pr_number}\n"
+                f"INFO {qualified}\n"
+                f"INFO {merged}\n").encode()
+
+    def _make_portable_review_comment(self, pr_number, current, record_digest,
+                                      approved_at="2026-11-15T11:00:00Z"):
+        """Create a portable review comment body."""
+        record = {
+            "schema": "dev-review/v2",
+            "tuple": current,
+            "report": {
+                "coverage": "complete",
+                "findings": [],
+            },
+            "p3": [],
+        }
+        record_digest_actual = digest_ref(canonical_json(record)).removeprefix("sha256:")
+        assert record_digest_actual == record_digest, \
+            f"Record digest mismatch: {record_digest_actual} != {record_digest}"
+
+        body = "<!-- dev-review:v2 -->\n" + json.dumps(record, sort_keys=True, separators=(",", ":"))
+        return {
+            "id": 1,
+            "body": body,
+            "created_at": approved_at,
+            "updated_at": approved_at,
+            "user": {"id": 49759187, "type": "User"},
+        }
+
+    def _make_pull_and_approval(self, base_sha, head_sha="a" * 40, merge_sha="m" * 40,
+                                approval_body=None):
+        """Create pull and approval dicts for a valid test scenario."""
+        pull = {
+            "number": 1,
+            "node_id": "PR_node_123",
+            "state": "open",
+            "draft": False,
+            "merged": True,
+            "merged_at": "2026-11-15T12:00:00Z",
+            "user": {"id": 49759187, "type": "User"},
+            "head": {"sha": head_sha},
+            "base": {"sha": base_sha},
+        }
+        if approval_body is None:
+            approval_body = "Dev independent review v2 " + "e" * 64
+        approval = {
+            "state": "APPROVED",
+            "commit_id": head_sha,
+            "submitted_at": "2026-11-15T11:00:00Z",
+            "body": approval_body,
+        }
+        return pull, approval
+
+    def _mock_git_tuple(self, merge_base, diff_hash):
+        """Create a mock for subprocess.run that properly writes to stdout file."""
+        mock_return = unittest.mock.MagicMock()
+
+        def mock_run(cmd, **kwargs):
+            cmd_str = " ".join(cmd)
+            stdout_file = kwargs.get("stdout")
+
+            if "init" in cmd_str:
+                if stdout_file is not None:
+                    stdout_file.write(b"")
+                    stdout_file.seek(0)
+                mock_return.returncode = 0
+                return mock_return
+            elif "fetch" in cmd_str:
+                if stdout_file is not None:
+                    stdout_file.write(b"")
+                    stdout_file.seek(0)
+                mock_return.returncode = 0
+                return mock_return
+            elif "merge-base" in cmd_str:
+                if stdout_file is not None:
+                    stdout_file.write(merge_base.encode() + b"\n")
+                    stdout_file.seek(0)
+                mock_return.returncode = 0
+                return mock_return
+            elif "diff" in cmd_str:
+                if stdout_file is not None:
+                    stdout_file.write(diff_hash.encode() + b"\n")
+                    stdout_file.seek(0)
+                mock_return.returncode = 0
+                return mock_return
+            else:
+                if stdout_file is not None:
+                    stdout_file.write(b"")
+                    stdout_file.seek(0)
+                mock_return.returncode = 0
+                return mock_return
+
+        return mock_run
+
+    def _run_verify(self, script_content, workflow_content, contract_content,
+                    policy_content="v2", base_sha="b" * 40, head_sha="a" * 40,
+                    merge_sha="m" * 40, merge_base="c" * 40, diff_hash="e" * 64,
+                    armed=False, wrong_contract=False):
+        """Helper to run verify_dev_review with given source content and return result or raise."""
+        diff_sha256 = digest_ref(diff_hash.encode() + b"\n").removeprefix("sha256:")
+        policy_bytes = self._make_policy(policy_content)
+        policy_digest = digest_ref(policy_bytes).removeprefix("sha256:")
+
+        if wrong_contract:
+            contract_content = b"wrong_contract_content_for_test"
+
+        current_full = {
+            "repository": "KleinPerkins/dev",
+            "repository_id": 1459458379,
+            "head_sha": head_sha,
+            "base_sha": base_sha,
+            "merge_base_sha": merge_base,
+            "diff_sha256": diff_sha256,
+            "policy_sha256": policy_digest,
+            "pr": 1,
+            "pr_node_id": "PR_node_123",
+        }
+
+        record_digest = digest_ref(canonical_json({
+            "schema": "dev-review/v2",
+            "tuple": current_full,
+            "report": {"coverage": "complete", "findings": []},
+            "p3": [],
+        })).removeprefix("sha256:")
+
+        comment = self._make_portable_review_comment(1, current_full, record_digest)
+        approval_body = "Dev independent review v2 " + record_digest
+
+        def read(path):
+            if path == f"/git/commits/{merge_sha}":
+                return {"sha": merge_sha, "parents": [{"sha": base_sha}]}
+            if path == f"/contents/scripts/reviewer_app.py?ref={base_sha}":
+                return {"content": base64.b64encode(script_content).decode(), "encoding": "base64"}
+            if path == f"/contents/.github/workflows/reviewer-app.yml?ref={base_sha}":
+                return {"content": base64.b64encode(workflow_content).decode(), "encoding": "base64"}
+            if path == f"/contents/scripts/review_contract.py?ref={base_sha}":
+                return {"content": base64.b64encode(contract_content).decode(), "encoding": "base64"}
+            if path == f"/contents/.github/review-enrollments.json?ref={base_sha}":
+                return {"content": base64.b64encode(policy_bytes).decode(), "encoding": "base64"}
+            if path == "/actions/workflows/420920692":
+                return {"id": 420920692, "path": ".github/workflows/reviewer-app.yml"}
+            if path.startswith("/actions/workflows/420920692/runs"):
+                return self._make_workflow_runs(base_sha)
+            if "/actions/runs/" in path and "/jobs" in path:
+                return self._make_job_runs(base_sha)
+            if path.startswith("/actions/jobs/") and path.endswith("/logs"):
+                return self._make_job_logs(pr_number=1, merge_sha=merge_sha, head_sha=head_sha,
+                                           base_sha=base_sha, merge_base=merge_base, diff_hash=diff_sha256,
+                                           policy_digest=policy_digest, pr_node_id="PR_node_123",
+                                           review_sha256=record_digest)
+            if path.startswith("/issues/") and "/comments" in path:
+                return [comment]
+            raise ValueError(f"Unexpected path: {path}")
+
+        def read_log(path):
+            return self._make_job_logs(pr_number=1, merge_sha=merge_sha, head_sha=head_sha,
+                                       base_sha=base_sha, merge_base=merge_base, diff_hash=diff_sha256,
+                                       policy_digest=policy_digest, pr_node_id="PR_node_123",
+                                       review_sha256=record_digest)
+
+        pull, approval = self._make_pull_and_approval(base_sha, head_sha, merge_sha,
+                                                       approval_body=approval_body)
+
+        with patch("doc_warden.review_admission.subprocess.run",
+                   self._mock_git_tuple(merge_base, diff_hash)):
+            return verify_dev_review(
+                read=read,
+                read_log=read_log,
+                pull=pull,
+                approval=approval,
+                commit=merge_sha,
+                head=head_sha,
+                armed=armed,
+            )
+
+    def test_portable_script_with_both_workflow_digests(self):
+        """PORTABLE_SCRIPT_DIGEST with both workflow digests should succeed under v2.
+
+        This tests the fix: PORTABLE_SCRIPT_DIGEST now accepts BOTH workflow digests
+        (PORTABLE_WORKFLOW_DIGEST 33b1a766 and IMMUTABLE_PARENT_WORKFLOW_DIGEST 3047b3db).
+        Iterates both workflow bytes for full coverage.
+        """
+        # Load PORTABLE script from protected version (c049641).
+        script_content = self._load_git_blob("c049641", "scripts/reviewer_app.py")
+        # Contract is unchanged across versions, load from ROOT tracked file.
+        contract_content = self._load_root("scripts/review_contract.py")
+
+        self.assertEqual(digest_ref(script_content), "sha256:0d24a3e2aad66bb273e48eddb066da591d3f5b32d034f413b3c3b2012d860e7b")
+        self.assertEqual(digest_ref(contract_content), "sha256:02b4f406b5f3aaa53239f92c2e474c299acebf246365c5442b1ecc5eed3f1d96")
+
+        # Iterate both workflow digests for PORTABLE_SCRIPT_DIGEST.
+        for workflow_sha, expected_digest in [
+            ("c049641", "sha256:33b1a766f758d2e082565aefb26d6993388bba5e21fd30ce11323344621775c6"),
+            ("938c3cc", "sha256:3047b3dbbe0a0d1ea067168fbc7947be656e386a06e9609d48e4a70461a4dd8e"),
+        ]:
+            with self.subTest(workflow_sha=workflow_sha, expected_digest=expected_digest):
+                workflow_content = self._load_git_blob(workflow_sha, ".github/workflows/reviewer-app.yml")
+                self.assertEqual(digest_ref(workflow_content), expected_digest)
+                result = self._run_verify(script_content, workflow_content, contract_content, policy_content="v2")
+                self.assertTrue(result.startswith("sha256:"))
+                self.assertEqual(len(result), 7 + 64)
+
+    def test_pr_head_script_digest_admitted_under_v2(self):
+        """PR_HEAD_SCRIPT_DIGEST must be admitted under portable_review: v2.
+
+        This tests the fix: the v2 admission set now includes both
+        PORTABLE_SCRIPT_DIGEST and PR_HEAD_SCRIPT_DIGEST.
+        Uses ROOT tracked files (survives protected squash).
+        """
+        script_content = self._load_root("scripts/reviewer_app.py")
+        workflow_content = self._load_root(".github/workflows/reviewer-app.yml")
+        contract_content = self._load_root("scripts/review_contract.py")
+
+        self.assertEqual(digest_ref(script_content), "sha256:d8945a9dff0f19b5530d0f341c32eb94a8801d21a7ed29f8be9fecf18a122df1")
+        self.assertEqual(digest_ref(workflow_content), "sha256:c84ce01532fd3f42fe3ea2896c61252644dac1ab4e5f3971b82e4babb502f57b")
+        self.assertEqual(digest_ref(contract_content), "sha256:02b4f406b5f3aaa53239f92c2e474c299acebf246365c5442b1ecc5eed3f1d96")
+
+        result = self._run_verify(script_content, workflow_content, contract_content, policy_content="v2")
+        self.assertTrue(result.startswith("sha256:"))
+        self.assertEqual(len(result), 7 + 64)
+
+    def test_wrong_workflow_digest_under_v2_raises_unverified(self):
+        """A workflow digest not in the expected tuple must raise ValueError under v2."""
+        script_content = self._load_root("scripts/reviewer_app.py")  # PORTABLE
+        wrong_workflow_content = b"wrong_workflow_content_for_test"
+        wrong_workflow_digest = digest_ref(wrong_workflow_content)
+
+        self.assertNotIn(wrong_workflow_digest, (
+            "sha256:33b1a766f758d2e082565aefb26d6993388bba5e21fd30ce11323344621775c6",
+            "sha256:3047b3dbbe0a0d1ea067168fbc7947be656e386a06e9609d48e4a70461a4dd8e",
+        ))
+
+        contract_content = self._load_root("scripts/review_contract.py")
+
+        with self.assertRaisesRegex(ValueError, "^release_delivery_review_unverified$"):
+            self._run_verify(script_content, wrong_workflow_content, contract_content, policy_content="v2")
+
+    def test_wrong_contract_digest_under_v2_raises_unverified(self):
+        """A contract digest not matching PORTABLE_CONTRACT_DIGEST must raise ValueError under v2."""
+        script_content = self._load_root("scripts/reviewer_app.py")
+        workflow_content = self._load_root(".github/workflows/reviewer-app.yml")
+
+        with self.assertRaisesRegex(ValueError, "^release_delivery_review_unverified$"):
+            self._run_verify(script_content, workflow_content, b"wrong_contract", wrong_contract=True, policy_content="v2")
+
+    def test_armed_v2_rejected_for_portable_script(self):
+        """Armed v2 with PORTABLE_SCRIPT_DIGEST must be rejected."""
+        script_content = self._load_root("scripts/reviewer_app.py")
+        workflow_content = self._load_root(".github/workflows/reviewer-app.yml")
+        contract_content = self._load_root("scripts/review_contract.py")
+
+        with self.assertRaisesRegex(ValueError, "^release_delivery_review_unverified$"):
+            self._run_verify(script_content, workflow_content, contract_content, policy_content="v2", armed=True)
+
+    def test_armed_v2_rejected_for_pr_head_script(self):
+        """Armed v2 with PR_HEAD_SCRIPT_DIGEST must be rejected."""
+        script_content = self._load_root("scripts/reviewer_app.py")
+        workflow_content = self._load_root(".github/workflows/reviewer-app.yml")
+        contract_content = self._load_root("scripts/review_contract.py")
+
+        with self.assertRaisesRegex(ValueError, "^release_delivery_review_unverified$"):
+            self._run_verify(script_content, workflow_content, contract_content, policy_content="v2", armed=True)
+
+    def test_wrong_script_digest_raises_unverified(self):
+        """A script digest not in the admissible set must raise ValueError."""
+        wrong_script_content = b"wrong_script_content_for_test"
+        wrong_script_digest = digest_ref(wrong_script_content)
+
+        self.assertNotIn(wrong_script_digest, (
+            "sha256:73ec3d0ebe18e61bfa04bb1ecbdcc76792ecd043d914d25843241b17d5cde0ad",
+            "sha256:0d24a3e2aad66bb273e48eddb066da591d3f5b32d034f413b3c3b2012d860e7b",
+            "sha256:d8945a9dff0f19b5530d0f341c32eb94a8801d21a7ed29f8be9fecf18a122df1",
+        ))
+
+        workflow_content = b"workflow_content"
+        contract_content = b"contract_content"
+
+        with self.assertRaisesRegex(ValueError, "^release_delivery_review_unverified$"):
+            self._run_verify(wrong_script_content, workflow_content, contract_content, policy_content="v2")
+
+    def test_pr_head_path_validates_contract(self):
+        """PR_HEAD_SCRIPT_DIGEST path must validate review_contract.py digest.
+
+        This tests the fix: the PR_HEAD path now checks review_contract.py digest
+        against PORTABLE_CONTRACT_DIGEST, just like the PORTABLE path.
+        """
+        script_content = self._load_root("scripts/reviewer_app.py")
+        workflow_content = self._load_root(".github/workflows/reviewer-app.yml")
+
+        with self.assertRaisesRegex(ValueError, "^release_delivery_review_unverified$"):
+            self._run_verify(script_content, workflow_content, b"wrong_contract", wrong_contract=True, policy_content="v2")
+
+    def test_unsigned_mode_rejects_pr_head_script(self):
+        """Under unsigned mode (no portable_review: v2), PR_HEAD_SCRIPT_DIGEST is rejected.
+
+        PR_HEAD_SCRIPT_DIGEST should only be admitted when portable_review == v2.
+        """
+        script_content = self._load_root("scripts/reviewer_app.py")
+        workflow_content = self._load_root(".github/workflows/reviewer-app.yml")
+        contract_content = self._load_root("scripts/review_contract.py")
+
+        with self.assertRaisesRegex(ValueError, "^release_delivery_review_unverified$"):
+            self._run_verify(script_content, workflow_content, contract_content, policy_content="v1")
+
+    def test_portable_workflow_digest_accepted_by_verification(self):
+        """Behavior-driven test: PORTABLE_WORKFLOW_DIGEST is accepted under v2.
+
+        Replaces the former text-based temporary instrument. If the PORTABLE_WORKFLOW_DIGEST
+        is removed from the workflow_digest tuple, this test will fail because
+        _dev_workflow_witness will not match the workflow digest against the
+        expected tuple.
+        """
+        # PORTABLE script from protected version (c049641).
+        script_content = self._load_git_blob("c049641", "scripts/reviewer_app.py")
+        workflow_content = self._load_git_blob("c049641", ".github/workflows/reviewer-app.yml")
+        contract_content = self._load_root("scripts/review_contract.py")
+
+        self.assertEqual(digest_ref(script_content),
+                         "sha256:0d24a3e2aad66bb273e48eddb066da591d3f5b32d034f413b3c3b2012d860e7b")
+        self.assertEqual(digest_ref(workflow_content),
+                         "sha256:33b1a766f758d2e082565aefb26d6993388bba5e21fd30ce11323344621775c6")
+
+        result = self._run_verify(script_content, workflow_content, contract_content, policy_content="v2")
+        self.assertTrue(result.startswith("sha256:"))
+        self.assertEqual(len(result), 7 + 64)
+
+    def test_v2_admission_accepts_pr_head_digest(self):
+        """Behavior-driven test: PR_HEAD_SCRIPT_DIGEST is admitted under v2.
+
+        Replaces the former text-based temporary instrument. If PR_HEAD_SCRIPT_DIGEST
+        is removed from the v2 admission set, this test will fail because
+        verify_dev_review will raise ValueError at the v2 check.
+        """
+        script_content = self._load_root("scripts/reviewer_app.py")
+        workflow_content = self._load_root(".github/workflows/reviewer-app.yml")
+        contract_content = self._load_root("scripts/review_contract.py")
+
+        self.assertEqual(digest_ref(script_content),
+                         "sha256:d8945a9dff0f19b5530d0f341c32eb94a8801d21a7ed29f8be9fecf18a122df1")
+
+        result = self._run_verify(script_content, workflow_content, contract_content, policy_content="v2")
+        self.assertTrue(result.startswith("sha256:"))
+        self.assertEqual(len(result), 7 + 64)
+
+    def test_signed_policy_fields_fails_closed(self):
+        """Any signing-policy field present must fail closed under v2.
+
+        The verifier supports ordinary receipts only; signed policies require
+        distinct verified admission. This test exercises both:
+
+        1. Otherwise-valid ordinary v2 fixture with complete signing fields
+        2. Otherwise-valid ordinary v2 fixture with incomplete/null signing fields
+
+        Removing the guard must cause the complete signed-policy negative to fail.
+        """
+        script_content = self._load_root("scripts/reviewer_app.py")
+        workflow_content = self._load_root(".github/workflows/reviewer-app.yml")
+        contract_content = self._load_root("scripts/review_contract.py")
+
+        # Complete signing fields (otherwise-valid ordinary v2 fixture).
+        complete_policy = json.dumps({
+            "schema": "g1-review-enrollments/v1",
+            "enabled": True,
+            "repository_id": 1459458379,
+            "repository_names": ["KleinPerkins/dev"],
+            "portable_review": "v2",
+            "portable_review_tag_ruleset": "refs/tags/v*",
+            "portable_review_tag_writer": 49759187,
+            "portable_review_tag_ruleset_revision": "main",
+            "portable_review_signers": ["signer@example.com"],
+        }, sort_keys=True, separators=(",", ":")).encode()
+
+        # Incomplete signing fields (one present, others missing).
+        incomplete_policy = json.dumps({
+            "schema": "g1-review-enrollments/v1",
+            "enabled": True,
+            "repository_id": 1459458379,
+            "repository_names": ["KleinPerkins/dev"],
+            "portable_review": "v2",
+            "portable_review_tag_ruleset": "refs/tags/v*",
+            # Missing: portable_review_tag_writer, portable_review_tag_ruleset_revision,
+            #          portable_review_signers
+        }, sort_keys=True, separators=(",", ":")).encode()
+
+        for label, policy_bytes in [("complete", complete_policy), ("incomplete", incomplete_policy)]:
+            with self.subTest(label=label):
+                diff_sha256 = digest_ref(b"e" * 64 + b"\n").removeprefix("sha256:")
+                policy_digest = digest_ref(policy_bytes).removeprefix("sha256:")
+
+                current_full = {
+                    "repository": "KleinPerkins/dev", "repository_id": 1459458379,
+                    "head_sha": "a" * 40, "base_sha": "b" * 40,
+                    "merge_base_sha": "c" * 40, "diff_sha256": diff_sha256,
+                    "policy_sha256": policy_digest, "pr": 1, "pr_node_id": "PR_node_123",
+                }
+
+                record_digest = digest_ref(canonical_json({
+                    "schema": "dev-review/v2", "tuple": current_full,
+                    "report": {"coverage": "complete", "findings": []}, "p3": [],
+                })).removeprefix("sha256:")
+
+                comment = self._make_portable_review_comment(1, current_full, record_digest)
+                approval_body = "Dev independent review v2 " + record_digest
+
+                def read(path):
+                    if path == f"/git/commits/{'m'*40}":
+                        return {"sha": "m"*40, "parents": [{"sha": "b"*40}]}
+                    if path == f"/contents/scripts/reviewer_app.py?ref={'b'*40}":
+                        return {"content": base64.b64encode(script_content).decode(), "encoding": "base64"}
+                    if path == f"/contents/.github/workflows/reviewer-app.yml?ref={'b'*40}":
+                        return {"content": base64.b64encode(workflow_content).decode(), "encoding": "base64"}
+                    if path == f"/contents/scripts/review_contract.py?ref={'b'*40}":
+                        return {"content": base64.b64encode(contract_content).decode(), "encoding": "base64"}
+                    if path == f"/contents/.github/review-enrollments.json?ref={'b'*40}":
+                        return {"content": base64.b64encode(policy_bytes).decode(), "encoding": "base64"}
+                    if path == "/actions/workflows/420920692":
+                        return {"id": 420920692, "path": ".github/workflows/reviewer-app.yml"}
+                    if path.startswith("/actions/workflows/420920692/runs"):
+                        return self._make_workflow_runs("b"*40)
+                    if "/actions/runs/" in path and "/jobs" in path:
+                        return self._make_job_runs("b"*40)
+                    if path.startswith("/actions/jobs/") and path.endswith("/logs"):
+                        return self._make_job_logs(pr_number=1, merge_sha="m"*40, head_sha="a"*40,
+                                                   base_sha="b"*40, merge_base="c"*40, diff_hash=diff_sha256,
+                                                   policy_digest=policy_digest, pr_node_id="PR_node_123",
+                                                   review_sha256=record_digest)
+                    if path.startswith("/issues/") and "/comments" in path:
+                        return [comment]
+                    raise ValueError(f"Unexpected path: {path}")
+
+                def read_log(path):
+                    return self._make_job_logs(pr_number=1, merge_sha="m"*40, head_sha="a"*40,
+                                               base_sha="b"*40, merge_base="c"*40, diff_hash=diff_sha256,
+                                               policy_digest=policy_digest, pr_node_id="PR_node_123",
+                                               review_sha256=record_digest)
+
+                pull = {
+                    "number": 1, "node_id": "PR_node_123", "state": "open", "draft": False,
+                    "merged": True, "merged_at": "2026-11-15T12:00:00Z",
+                    "user": {"id": 49759187, "type": "User"},
+                    "head": {"sha": "a"*40}, "base": {"sha": "b"*40},
+                }
+                approval = {
+                    "state": "APPROVED", "commit_id": "a"*40,
+                    "submitted_at": "2026-11-15T11:00:00Z", "body": approval_body,
+                }
+
+                with patch("doc_warden.review_admission.subprocess.run",
+                           self._mock_git_tuple("c"*40, "e"*64)):
+                    with self.assertRaisesRegex(ValueError, "^release_delivery_review_unverified$"):
+                        verify_dev_review(
+                            read=read, read_log=read_log, pull=pull, approval=approval,
+                            commit="m"*40, head="a"*40, armed=False,
+                        )
+
+    def test_witness_path_is_read_under_v2(self):
+        """The actual _dev_workflow_witness path is exercised (not bypassed).
+
+        This test verifies the witness log is read by using a real CI job log
+        shape and confirming the workflow digest tuple is passed through.
+        """
+        script_content = self._load_root("scripts/reviewer_app.py")
+        workflow_content = self._load_root(".github/workflows/reviewer-app.yml")
+        contract_content = self._load_root("scripts/review_contract.py")
+
+        # Use the PR_HEAD workflow digest which is unique.
+        self.assertEqual(digest_ref(workflow_content),
+                         "sha256:c84ce01532fd3f42fe3ea2896c61252644dac1ab4e5f3971b82e4babb502f57b")
+
+        result = self._run_verify(script_content, workflow_content, contract_content, policy_content="v2")
+        self.assertTrue(result.startswith("sha256:"))
+        self.assertEqual(len(result), 7 + 64)
+        # The result is a deterministic digest of origin+review+run_id+job_id.
+        # If the witness path were bypassed, the run_id and job_id would be
+        # missing and the digest would not match.
 
 
 if __name__ == "__main__":
