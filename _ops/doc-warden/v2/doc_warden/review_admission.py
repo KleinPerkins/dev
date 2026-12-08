@@ -34,6 +34,15 @@ MAX_DIFF = 5_000_000
 ORIGIN_MARKER = "<!-- g1-pr-origin:v1 -->\n"
 REVIEW_MARKER = "<!-- g1-review-receipt:v1 -->\n"
 
+# Signing-policy fields: presence as a dict key signals signed mode,
+# regardless of value.  A null (None) value for any field must fail closed.
+_SIGNING_POLICY_FIELDS = (
+    "portable_review_tag_ruleset",
+    "portable_review_tag_writer",
+    "portable_review_tag_ruleset_revision",
+    "portable_review_signers",
+)
+
 
 def _timestamp(value: str) -> datetime:
     result = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -274,13 +283,18 @@ def verify_dev_review(
         review_sha = None
         workflow_digest = (APP_WORKFLOW_DIGEST,)
         if app_digest == PORTABLE_SCRIPT_DIGEST:
-            workflow_digest = (IMMUTABLE_PARENT_WORKFLOW_DIGEST,)
+            workflow_digest = (PORTABLE_WORKFLOW_DIGEST, IMMUTABLE_PARENT_WORKFLOW_DIGEST,)
             if digest_ref(_historical_source(read, "scripts/review_contract.py", base)) != PORTABLE_CONTRACT_DIGEST:
                 raise ValueError("release_delivery_review_unverified")
         elif app_digest == PR_HEAD_SCRIPT_DIGEST:
             workflow_digest = (PR_HEAD_WORKFLOW_DIGEST,)
+            if digest_ref(_historical_source(read, "scripts/review_contract.py", base)) != PORTABLE_CONTRACT_DIGEST:
+                raise ValueError("release_delivery_review_unverified")
+        # Verifier supports ordinary receipts only; signed policies require distinct verified admission.
+        if any(field in policy for field in _SIGNING_POLICY_FIELDS):
+            raise ValueError("release_delivery_review_unverified")
         if policy.get("portable_review") == "v2":
-            if app_digest != PORTABLE_SCRIPT_DIGEST or armed:
+            if app_digest not in (PORTABLE_SCRIPT_DIGEST, PR_HEAD_SCRIPT_DIGEST) or armed:
                 raise ValueError("release_delivery_review_unverified")
             current.update(pr=pull["number"], pr_node_id=pull["node_id"])
             origin = {"github_user_id": pull["user"]["id"], "pr_node_id": pull["node_id"]}
