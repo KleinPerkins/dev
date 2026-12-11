@@ -218,6 +218,53 @@ class NewRepositoryEndToEndTests(unittest.TestCase):
                 "",
             )
 
+    def test_personal_scaffold_baseline_is_offline_and_child_state_is_pinned(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            owner = root / "personal/src/KleinPerkins"
+            owner.mkdir(parents=True)
+            name = "isolated.product"
+            target = owner / name
+            tools = root / "tools"
+            tools.mkdir()
+            gh = tools / "gh"
+            gh.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$GH_CALLS"\nexit 1\n')
+            gh.chmod(0o700)
+            baseline = root / "baseline.sh"
+            baseline.write_text(
+                '#!/bin/bash\nset -eu\n'
+                'printf "%s\\n" "$XDG_STATE_HOME" "$GH_CONFIG_DIR" > "$OBSERVATION"\n'
+                '(cd "$CHILD_CWD"; mkdir -p "$XDG_STATE_HOME")\n'
+                'exec bash "$REAL_BASELINE" "$@"\n'
+            )
+            baseline.chmod(0o700)
+            child_cwd = root / "different-child-cwd"
+            child_cwd.mkdir()
+            gh_calls = root / "unexpected-gh"
+            observation = root / "observed-paths"
+            self.run_scaffold(
+                root, name, "--personal-codex",
+                extra_env={
+                    "PATH": f"{tools}:{os.environ['PATH']}",
+                    "GH_CALLS": str(gh_calls),
+                    "OBSERVATION": str(observation),
+                    "CHILD_CWD": str(child_cwd),
+                    "REAL_BASELINE": str(ROOT / "_ops/bin/repo-baseline.sh"),
+                    "DOC_WARDEN_FIXTURE_REPO_BASELINE": str(baseline),
+                },
+            )
+            with self.subTest("provider observation"):
+                self.assertFalse(gh_calls.exists())
+            with self.subTest("child state paths"):
+                self.assertEqual(
+                    observation.read_text().splitlines(),
+                    [str(target / ".git" / leaf) for leaf in
+                     ("doc-warden-operation-state", "doc-warden-gh-config")],
+                )
+            with self.subTest("temporary state containment"):
+                self.assertFalse((child_cwd / ".git").exists())
+                self.assertFalse((target / ".git/doc-warden-operation-state").exists())
+
     def test_personal_product_scaffold_resumes_the_exact_checkout(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
