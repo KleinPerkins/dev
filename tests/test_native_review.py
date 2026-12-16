@@ -1,7 +1,6 @@
 import importlib.util
 from pathlib import Path
 from copy import deepcopy
-from difflib import unified_diff
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -113,8 +112,12 @@ class ImmutableScopeTests(unittest.TestCase):
             scope.discover(self.read, 'HEAD', bad)
 
     def publication_input(self, priority=None, new_value=10, run=123, optional=False, moved=False, comment=11,
-                          function=None, passed_source=False, repeated_space=False, pure_rename=False):
-        first = '# The documented timeout is five seconds.\n'
+                          function=None, passed_source=False, repeated_space=False, pure_rename=False,
+                          embedded_separator=None, line_ending='\n', head_final_lf=True):
+        first = '# The documented timeout is five seconds.'
+        if embedded_separator:
+            first += embedded_separator + 'unchanged fragment'
+        first += '\n'
         extra = '# A separate annotation.\n' if moved else ''
         changed_line = 3 if moved or function else 2
         old = first+'limit = 4\n'
@@ -123,6 +126,10 @@ class ImmutableScopeTests(unittest.TestCase):
         assertion = 'assert status == "passed"\n' if passed_source else 'assert configured_limit() == 5\n'
         if repeated_space:
             assertion = 'assert value == "two  spaces"\n'
+        old = old.replace('\n', line_ending)
+        new = new.replace('\n', line_ending)
+        if not head_final_lf:
+            new = new.removesuffix(line_ending)
         old_path = 'old_timer.py' if pure_rename else 'timer.py'
         data = {scope.INSTRUCTIONS: b'Trusted instructions\n', old_path: old.encode(),
                 'test_timer.py': assertion.encode()}
@@ -199,10 +206,11 @@ class ImmutableScopeTests(unittest.TestCase):
                    *head_line, f'<!-- droid-review-completed:v1 head={head} run={run} attempt=1 -->']
         summary = dict(id=10, body='\n'.join(content), user=user, issue_url=api_url+'/issues/4',
                        html_url=summary_url, created_at=time, updated_at=end)
-        patch = list(unified_diff(old.splitlines(), new.splitlines(), lineterm=''))[2:]
+        diff = plan['untrusted_diff']
+        patch = None if pure_rename else diff[diff.index('\n@@ ') + 1:].removesuffix('\n')
         added = 2 if moved or function else 1
         files = [dict(filename='timer.py', status='modified', additions=added, deletions=1, changes=added+1,
-                      patch='\n'.join(patch), sha=plan['paths'][0]['new_blob'])]
+                      patch=patch, sha=plan['paths'][0]['new_blob'])]
         if pure_rename:
             files[0].update(status='renamed', previous_filename=old_path, additions=0, deletions=0, changes=0)
             del files[0]['patch']
@@ -305,6 +313,17 @@ class ImmutableScopeTests(unittest.TestCase):
                     self.assertEqual((result['outcome'], len(result['open_blockers'])),
                                      ('incomplete', int(priority == 'P2')))
 
+    def test_red_summary_requires_an_attributed_blocker(self):
+        for priority, expected in (('P3', 'incomplete'), ('P2', 'blocked')):
+            with self.subTest(priority=priority):
+                payload, criteria = self.publication_input(priority)
+                normal = self.use_readback(payload, criteria)
+                self.assertEqual(normal['outcome'], 'pass' if priority == 'P3' else 'blocked')
+                body = payload['summary']['body']
+                payload['summary']['body'] = body.replace('### 🟡 Changes recommended', '### 🔴 Blocking issues found')
+                red = self.use_readback(payload, criteria)
+                self.assertEqual((red['outcome'], len(red['open_blockers'])), (expected, int(priority == 'P2')))
+
     def republish_material(self, payload, **citation):
         payload['material'][0].update(citation)
         material = payload['material']
@@ -325,6 +344,24 @@ class ImmutableScopeTests(unittest.TestCase):
         self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'pass')
         self.republish_material(payload, at='head', line=1, source_line='# The documented timeout is five seconds.')
         self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'incomplete')
+
+    def test_changed_loci_count_only_physical_git_lines(self):
+        for separator in ('\f', '\r', '\u2028'):
+            with self.subTest(separator=repr(separator)):
+                payload, criteria = self.publication_input(embedded_separator=separator)
+                exact = self.use_readback(payload, criteria)['outcome']
+                self.republish_material(payload, line=2, source_line='unchanged fragment')
+                shifted = self.use_readback(payload, criteria)['outcome']
+                self.assertEqual((exact, shifted), ('pass', 'incomplete'))
+
+    def test_git_loci_keep_crlf_and_missing_final_lf(self):
+        for ending, final in (('\r\n', True), ('\n', False), ('\r\n', False)):
+            with self.subTest(ending=repr(ending), final=final):
+                payload, criteria = self.publication_input(line_ending=ending, head_final_lf=final)
+                actual = payload['source']('head', 'timer.py')
+                self.assertEqual(actual, '# The documented timeout is five seconds.' + ending
+                                 + 'limit = 10' + (ending if final else ''))
+                self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'pass')
 
     def test_pure_rename_cites_exact_destination_source(self):
         payload, criteria = self.publication_input(pure_rename=True)

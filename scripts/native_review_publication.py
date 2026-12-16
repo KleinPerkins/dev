@@ -16,7 +16,8 @@ PASSES = {'candidates', 'validator'}
 OPEN = re.compile(r'\*\*(\d+) open findings?\*\*(?: · `P[0-3]: \d+`)*\Z')
 PARENT_COUNT = r'\*\*Droid found ([1-9]\d*) issues?\*\* \(([1-9]\d* P[0-3](?:, [1-9]\d* P[0-3])*)\)'
 LINK = re.compile(r'- \[([^\n]+)\]\((https://github\.com/[^)\n]+#discussion_r\d+)\)\Z')
-VERDICTS = {'### 🟡 Changes recommended', '### 🔴 Blocking issues found'}
+BLOCKING_VERDICT = '### 🔴 Blocking issues found'
+VERDICTS = {'### 🟡 Changes recommended', BLOCKING_VERDICT}
 ESCAPE = re.compile(r'([\\`*_\[\]{}()|#!>~])')
 
 
@@ -214,6 +215,8 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
                  and visible.count(CLEAN_VERDICT) == 1 and not any(line in VERDICTS for line in visible))
     if state['findings']:
         severity = Counter(row['source_label'] for row in findings)
+        if visible[:1] == [BLOCKING_VERDICT] and not any(severity[level] for level in ('P0', 'P1', 'P2')):
+            gaps.append('The blocking summary has no attributable blocking finding.')
         count = len(findings)
         expected_count = f"**{count} open finding{'s' if count != 1 else ''}**" + ''.join(
             f' · `{level}: {severity[level]}`' for level in PRIORITY if severity[level])

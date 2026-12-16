@@ -7,6 +7,12 @@ from native_review_scope import need as require, path
 HUNK = re.compile(r'@@ -(\d{1,8})(?:,(\d{1,8}))? \+(\d{1,8})(?:,(\d{1,8}))? @@(?: .*)?\Z')
 
 
+def git_lines(text):
+    # Git coordinates count LF only; CR and Unicode separators are source bytes.
+    lines = text.split('\n')
+    return lines[:-1] if lines[-1] == '' else lines
+
+
 def loci(row, source):
     name, status = path(row['filename']), row.get('status')
     old = path(row['previous_filename']) if status == 'renamed' else name
@@ -18,11 +24,7 @@ def loci(row, source):
             and expected[2] == sum(expected[:2]), 'invalid changed-file totals')
     old_text = '' if status == 'added' else source('base', old)
     new_text = '' if status == 'removed' else source('head', name)
-    old_lines, new_lines = old_text.split('\n'), new_text.split('\n')
-    if old_lines and old_lines[-1] == '':
-        old_lines.pop()
-    if new_lines and new_lines[-1] == '':
-        new_lines.pop()
+    old_lines, new_lines = git_lines(old_text), git_lines(new_text)
     seen, position, remaining, totals = {}, [1, 1], [0, 0], [0, 0]
     marker_allowed = False
     had_eof_marker = False

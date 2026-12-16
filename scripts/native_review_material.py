@@ -1,6 +1,7 @@
 """Corroborate typed review coverage against independently selected source."""
 import re
 
+from native_review_diff import git_lines
 from native_review_scope import need as require, path as canonical_path
 import review_evidence as evidence
 
@@ -101,7 +102,7 @@ def assess(accepted_citations, visible, source, *, clean_lead=None):
                     'unknown evidence field')
             key = evidence.canonical({field: row[field] for field in CITATION})
             require(key in accepted_citations and key not in found, 'foreign or repeated source citation')
-            content = source(row['at'], row['path']).splitlines()
+            content = git_lines(source(row['at'], row['path']))
             require(row['line'] <= len(content) and content[row['line']-1].strip() == row['source_line'],
                     'typed citation differs from exact source')
             test = row['kind'] == 'test'

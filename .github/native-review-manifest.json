@@ -4,19 +4,19 @@
   "files": [
     {
       "path": ".github/native-review.md",
-      "sha256": "03c204018b30471039b3395bd7e066b4bdaf073146a9e6eb686a11209a1fb7c4"
+      "sha256": "0ac3fe3fa213bb5308dcf0fa819c668c0ac4a2c815493c7379bc19026381f039"
     },
     {
       "path": "scripts/native_review_diff.py",
-      "sha256": "ad0473b8994645832272c443f40581e3a75a1dd40f1e0be1bdd73dfa9df5ea89"
+      "sha256": "14bbb6ca415f97e7c4b3c82d18ed056a05c28ec556e1475f3c8a276f48e51894"
     },
     {
       "path": "scripts/native_review_material.py",
-      "sha256": "21489d2d1adb7cbb33812dbd461e606732279be80e381d38db37e17cd0cfd83c"
+      "sha256": "f2ac56140b06d6421c5f3d0e05cbb02cf2316c6a3cfa3bc8bdfdaadd312a0031"
     },
     {
       "path": "scripts/native_review_publication.py",
-      "sha256": "3dff49f533293f28145441cc48264720ba187789dc74346262e2a53537386d9f"
+      "sha256": "a9d8689d74940b7f46001912ac01d424e2518bdb4cb3235368d5f8b847bfbe18"
     },
     {
       "path": "scripts/native_review_readback.py",

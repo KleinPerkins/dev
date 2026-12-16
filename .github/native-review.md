@@ -10,7 +10,8 @@ Inspect the entire immutable change and the unchanged definitions, callers,
 tests, policy and configuration needed to understand its affected behavior.
 For each assessed behavior, cite the exact changed source and relevant
 unchanged context from the assigned revisions. Each changed file needs a
-source citation to an added head line or deleted comparison-base line. For a
+source citation to an added head line or deleted comparison-base line. Use
+Git physical line numbers, which count only LF separators. For a
 pure rename with identical blobs, cite the head path and its exact source.
 Distinguish inspected tests
 from checks independently run outside the reviewer. If material source,
@@ -34,6 +35,7 @@ changed line, revision and side. P0 is severe harm, P1 broken core behavior or
 a significant boundary failure, P2 a material defect or regression, and P3 a
 real low-impact improvement suitable for follow-up. Omit style, speculation
 and claims that working behavior is defective. An open P0, P1 or P2 blocks;
-P3 does not. Never imply that silence or a green job means clean. State an
+P3 does not. A blocking heading must have a supported P0, P1 or P2 finding.
+Never imply that silence or a green job means clean. State an
 explicit current-head clean assessment only when there are no findings and
 the material evidence is complete.
