@@ -8,6 +8,36 @@ SCHEMA = "dev-delivery-ci/v1"
 LOG_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ")
 
 
+def optional_ci_layer(rules, rulesets, repository, base_ref, ci_app_id):
+    """Recognize one exact extra no-bypass CI layer, not incumbent compatibility."""
+    if (type(rules) is not list or type(rulesets) is not list
+            or not all(type(row) is dict and type(row.get('ruleset_id')) is int for row in rules)
+            or not all(type(row) is dict and type(row.get('id')) is int and row['id'] > 0 for row in rulesets)
+            or len({row['id'] for row in rulesets}) != len(rulesets)):
+        return None
+    rule = {'type': 'required_status_checks', 'parameters': {
+        'strict_required_status_checks_policy': True, 'do_not_enforce_on_create': False,
+        'required_status_checks': [{'context': 'ci-required', 'integration_id': ci_app_id}],
+    }}
+    matches = []
+    for layer in rulesets:
+        id_ = layer['id']
+        effective = [row for row in rules if row['ruleset_id'] == id_]
+        if (layer.get('target') == 'branch' and layer.get('enforcement') == 'active'
+                and layer.get('source_type') == 'Repository' and layer.get('source') == repository
+                and layer.get('conditions') == {'ref_name': {'include': [base_ref], 'exclude': []}}
+                and layer.get('bypass_actors') == [] and layer.get('rules') == [rule]
+                and len(effective) == 1 and effective[0].get('ruleset_source_type') == 'Repository'
+                and effective[0].get('ruleset_source') == repository
+                and {key: effective[0].get(key) for key in rule} == rule):
+            params = effective[0]['parameters']
+            declared = layer['rules'][0]['parameters']
+            if all(p['strict_required_status_checks_policy'] is True and p['do_not_enforce_on_create'] is False
+                   and type(p['required_status_checks'][0]['integration_id']) is int for p in (params, declared)):
+                matches.append(id_)
+    return matches[0] if len(matches) == 1 else None
+
+
 def receipt(identity, required_jobs, contract_sha256=None):
     """Supply identity and required job names from trusted GitHub data in the App."""
     fields = {"repository", "repository_id", "event", "revision", "workflow_sha", "run_id",

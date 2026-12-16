@@ -153,3 +153,84 @@ Use the ordinary protected delivery path for activation. If that path cannot
 admit the migration, hold writes for a separately authorized exact-revision
 migration. Roll back through a protected revert to the staged policy and verify
 the live review and CI gates, or keep delivery held if that path is unavailable.
+
+## Native review source package
+
+`.github/native-review-manifest.json` inventories the inactive native review
+source package. The distribution package owns only those paths and its
+manifest. Verify their bytes from an approved protected release before copying
+them. Never treat a candidate copy of the manifest or instructions as trust.
+Update only verified managed bytes; a modified managed file is a conflict.
+Rollback restores the previous exact managed bytes, or removes only the
+package's paths if it was newly installed. Verify the incumbent review and CI
+gates afterward. Keep existing review routes and preferences unchanged.
+
+`scripts/native_review_readback.py` is the read-side entry. It takes the current
+run, publication, and assignment from separate authenticated readers. It
+recomputes the textual diff and Git object inventory, indexes unchanged source,
+and verifies typed source excerpts and inline anchors. Both independently
+observed passes must bind the exact brief, changed and unchanged source, and
+selected material. Coverage uses exact typed citations and explicit structured
+limitations, never free-form confidence or test-execution claims. The
+authenticated producer reader must supply an independently observed terminal
+status and conclusion bound to the exact attempt and its completion time.
+Publication alone does not prove success, and nonpassing terminal evidence
+cannot clear a blocker. A reused summary requires the independent reader to
+bind the unique authenticated comment before the attempt and the unique
+current summary to the exact run. The comment's creation time stays historical;
+only its independently observed current update must fall inside that run.
+The independent reader binds parent review and inline IDs to the full
+current attempt. Same-head historical rows can be excluded only when they
+match authenticated snapshots and the retained evidence of distinct prior
+attempts. Other unaccounted rows hold coverage. Independently authenticated
+terminal run status does not prove observation of the final publication. The
+independent reader must also bind the exact settled summary, thread selection,
+and file collection to the full attempt. Unresolved attribution or unavailable
+material leaves collection open. A provisional observation can show credible
+findings in `provisional_blockers`, separate from retained history. It returns
+no appendable record and leaves the history tip unchanged.
+An object reader with a custom operational exception must declare that type
+at the readback boundary. For example, pass
+`git_unavailable=local_review.CaptureError` with the protected local Git
+reader. An unavailable object holds the attempt without discarding retained
+blockers; unrelated implementation errors are not translated.
+Line citations do not establish coverage of Git mode
+changes; identical-blob renames qualify only when the mode also matches.
+The caller must retain trusted history and verify the current revisions and
+history tip again before acting. An identical replay adds no record. A finding
+can retain its identity across heads only when the PR, source path, side, exact
+Git blob, line and corroborated issue material match. A changed blob has no
+proven finding correspondence and its historical P3 is not an issue request.
+The read-side result returns P3 history for audit, not an issue queue.
+Unsupported output is incomplete, not approval. P0–P2 remain open until
+independently verified at a new head. No post-merge native P3 issue writer is
+included here.
+
+This package installs no workflow, provider, credentials, transport, publisher,
+or merge authority. Do not wire native readback into the protected gate without
+a separately verified producer that binds actual source consumption to
+immutable revisions and isolates candidate content. Do not use native as a
+fallback when the incumbent independent review is unavailable.
+
+### Operator-only manual squash exception
+
+Agents never invoke the exception, approve manually, or bypass the App.
+The exception is unavailable unless effective current protected rules
+independently require strict Actions `ci-required` (App `15368`) without any
+bypass actor. The owner-bypassable combined review and CI layer, an unreadable
+bypass list, a different check, or a green local run does not establish that
+requirement. From trusted source, run `python3 -I -B scripts/review_controls_diagnostic.py`
+with a JSON object on stdin containing the independently captured `repository`
+(merge settings included), effective branch `rules`, and detailed `rulesets`.
+The offline command rejects duplicate JSON fields. Its `controls_sha256` is the
+digest of canonical, unfiltered `[repository, rules, rulesets]`, not raw stdin.
+It reports
+`manual_squash_independent_ci_layer` for a proven extra CI-only ruleset if
+incumbent controls still pass without it. With compatible incumbent controls
+and no proven extra layer it reports `null`; incompatible controls fail.
+Output from an unauthenticated input is not evidence of live configuration.
+This diagnostic changes neither the App nor any rules. Future hosted
+compatibility would require separately reviewed and pinned App/helper and
+delivery-witness source, and verified live independent CI protection.
+Ordinary delivery still uses the incumbent independent review, exact CI, and
+Reviewer App. No diagnostic output proves CI success or authority to merge.
