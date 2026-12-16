@@ -61,13 +61,14 @@ class ImmutableScopeTests(unittest.TestCase):
     def obj(self, kind, data):
         return self.writable('hash-object', '-w', '-t', kind, '--stdin', data=data).strip().decode()
 
-    def commit(self, entries, parent=None, message='Immutable fixture', modes=None):
+    def commit(self, entries, parent=None, message='Immutable fixture', modes=None, extra_parents=()):
         instructions = self.obj('blob', entries['.github/native-review.md'])
         github = self.tree({'native-review.md': ('100644', 'blob', instructions)})
         files = {p: ((modes or {}).get(p, '100644'), 'blob', self.obj('blob', raw)) for p, raw in entries.items()
                  if not p.startswith('.github/')}
         tree = self.tree(dict(files, **{'.github': ('040000', 'tree', github)}))
-        return self.obj('commit', (f'tree {tree}\n' + (f'parent {parent}\n' if parent else '') +
+        parents = (parent, *extra_parents) if parent else ()
+        return self.obj('commit', (f'tree {tree}\n' + ''.join(f'parent {oid}\n' for oid in parents) +
                                    'author Test Fixture <fixture@example.test> 1 +0000\n'
                                    'committer Test Fixture <fixture@example.test> 1 +0000\n\n' +
                                    message + '\n').encode())
@@ -132,10 +133,85 @@ class ImmutableScopeTests(unittest.TestCase):
         with self.assertRaisesRegex(scope.ScopeError, 'exact distinct'):
             scope.discover(self.read, 'HEAD', bad)
 
+    def test_unsupported_inventory_preserves_validated_history_without_settling(self):
+        prior_payload, criteria = self.publication_input('P1')
+        prior = self.use_readback(prior_payload, criteria)
+        self.assertEqual(prior['outcome'], 'blocked')
+        history = dict(history=(prior['record'],), history_tip=prior['tip'])
+        guide = {scope.INSTRUCTIONS: b'Trusted instructions\n'}
+        base = prior_payload['binding']['base_sha']
+        cases = (
+            ('binary', base, self.commit(dict(guide, payload=b'\0fixture\n'), base), 'binary'),
+            ('large diff', base, self.commit(dict(guide, payload=b'x' * (scope.MAX_BLOB + 1)), base), 'oversized'),
+            ('nonregular', base, self.commit(dict(guide, payload=b'timer.py'), base,
+                                             modes={'payload': '120000'}), 'regular'),
+            ('non-UTF8 patch', base, self.commit(dict(guide, payload=b'\xff\n'), base), 'non-UTF8'),
+        )
+        big_guide = {scope.INSTRUCTIONS: b'x' * (scope.MAX_BLOB + 1)}
+        guide_base = self.commit(big_guide, base)
+        a, b = (self.commit(guide, base, message=label) for label in ('branch A', 'branch B'))
+        ambiguous_base = self.commit(guide, a, extra_parents=(b,), message='merge A with B')
+        ambiguous_head = self.commit(guide, b, extra_parents=(a,), message='merge B with A')
+        cases += (
+            ('large trusted blob', guide_base, self.commit(dict(big_guide, payload=b'value = 1\n'), guide_base),
+             'oversized source blob'),
+            ('empty diff', a, self.commit(guide, a), 'empty review inventory'),
+            ('ambiguous merge base', ambiguous_base, ambiguous_head, 'one merge base'),
+        )
+        for name, selected_base, selected_head, limitation in cases:
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(scope.UnsupportedScope, limitation):
+                    scope.discover(self.read, selected_base, selected_head)
+                current = deepcopy(prior_payload)
+                current['binding'].update(base_sha=selected_base, head_sha=selected_head, workflow_sha=selected_base)
+                held = self.use_readback(current, criteria, **history)
+                self.assertEqual((held['outcome'], held['reason'], held['record'], held['tip'], held['open_blockers']),
+                                 ('incomplete', 'Git scope is unsupported', None, prior['tip'], prior['open_blockers']))
+                self.assertEqual(held.get('provisional_blockers', []), [])
+                invalid = self.use_readback(current, criteria, history=history['history'], history_tip=E.GENESIS)
+                self.assertEqual((invalid['outcome'], invalid['record'], invalid['open_blockers']),
+                                 ('invalid', None, []))
+
+    def test_scope_boundary_rejects_malformed_reads_without_hiding_programming_errors(self):
+        payload, criteria = self.publication_input()
+        incomplete_binding = deepcopy(payload)
+        del incomplete_binding['binding']['head_sha']
+        self.assertEqual(self.use_readback(incomplete_binding, criteria)['outcome'], 'invalid')
+        for operation, response in (
+                ('merge-base', b'not an object id'),
+                ('diff', b'truncated bytes'),
+                ('ls-tree', b'unknown entry\x00'),
+                ('cat-file', b'not an object size')):
+            with self.subTest(operation=operation):
+                def reader(*args):
+                    return response if operation in args else self.read(*args)
+
+                rejected = self.use_readback(payload, criteria, git_reader=reader)
+                self.assertEqual((rejected['outcome'], rejected['reason'], rejected['record']),
+                                 ('invalid', 'malformed Git scope evidence', None))
+
+        def faulty(*args):
+            raise RuntimeError('unrelated discovery implementation error')
+
+        with self.assertRaisesRegex(RuntimeError, 'implementation error'):
+            self.use_readback(payload, criteria, git_reader=faulty)
+
+    def test_unsupported_selected_source_keeps_independently_corroborated_provisional_finding(self):
+        older_payload, older_criteria = self.publication_input('P1')
+        older = self.use_readback(older_payload, older_criteria)
+        current, criteria = self.sticky_followup(older_payload, 'P2', test_padding=scope.MAX_BLOB)
+        selected = current['scope']['source_catalog']['head']['test_timer.py']
+        with self.assertRaisesRegex(scope.UnsupportedScope, 'oversized source blob'):
+            scope.blob(self.read, selected)
+        result = self.use_readback(current, criteria, history=(older['record'],), history_tip=older['tip'])
+        self.assertEqual((result['outcome'], result['record'], result['tip'], result['open_blockers']),
+                         ('incomplete', None, older['tip'], older['open_blockers']))
+        self.assertEqual([row['finding']['priority'] for row in result['provisional_blockers']], ['P2'])
+
     def publication_input(self, priority=None, new_value=10, run=123, optional=False, moved=False, comment=11,
                           function=None, passed_source=False, repeated_space=False, pure_rename=False,
                           embedded_separator=None, line_ending='\n', head_final_lf=True,
-                          base_mode='100644', head_mode='100644', same_head_new_base=False):
+                          base_mode='100644', head_mode='100644', same_head_new_base=False, test_padding=0):
         first = '# The documented timeout is five seconds.'
         if embedded_separator:
             first += embedded_separator + 'unchanged fragment'
@@ -154,7 +230,7 @@ class ImmutableScopeTests(unittest.TestCase):
             new = new.removesuffix(line_ending)
         old_path = 'old_timer.py' if pure_rename else 'timer.py'
         data = {scope.INSTRUCTIONS: b'Trusted instructions\n', old_path: old.encode(),
-                'test_timer.py': assertion.encode()}
+                'test_timer.py': assertion.encode() + b'#' * test_padding}
         base = self.commit(data, modes={old_path: base_mode})
         if pure_rename:
             del data[old_path]
@@ -264,6 +340,15 @@ class ImmutableScopeTests(unittest.TestCase):
         views += [producer.get('threads'), producer.get('sticky_update')]
         producer['publication_final'] = dict(status='final', binding=deepcopy(payload['binding']),
                                              observation_sha256=E.digest(E.canonical(views)))
+
+    def attest_attribution_case(self, payload):
+        original = payload['producer']['publication_final']['observation_sha256']
+        self.attest_final(payload)
+        digest = payload['producer']['publication_final']['observation_sha256']
+        self.assertNotEqual(digest, original)
+        self.assertEqual(publication.final_publication(
+            payload['producer'], payload['binding'],
+            *(payload[key] for key in ('summary', 'reviews', 'inline', 'files'))), digest)
 
     def assert_attested_coverage_hold(self, payload, criteria, limitation):
         self.attest_final(payload)
@@ -645,7 +730,9 @@ class ImmutableScopeTests(unittest.TestCase):
         self.assertEqual((held['outcome'], len(held['open_blockers'])), ('incomplete', 1))
 
     def test_sticky_update_holds_without_unique_exact_independent_attribution(self):
-        previous, _ = self.publication_input()
+        previous, first_criteria = self.publication_input('P1')
+        older = self.use_readback(previous, first_criteria)
+        history = dict(history=(older['record'],), history_tip=older['tip'])
         current, criteria = self.sticky_followup(previous)
         self.assertEqual(self.use_readback(current, criteria)['outcome'], 'pass')
         for case in ('missing', 'foreign-pr', 'foreign-bot', 'foreign-id', 'foreign-attempt',
@@ -685,19 +772,43 @@ class ImmutableScopeTests(unittest.TestCase):
                     witness['current'] = [deepcopy(summary)]
                 else:
                     witness['current'][0]['body'] = prior['body']
-                self.assertEqual(self.use_readback(changed, criteria)['outcome'], 'incomplete')
+                self.attest_attribution_case(changed)
+                if case in ('stale-update', 'future-update', 'stale-marker', 'mixed-markers'):
+                    limitation = 'summary is not the exact current producer publication'
+                elif case == 'missing':
+                    limitation = 'missing independently observed sticky selection'
+                elif case in ('foreign-pr', 'foreign-bot', 'foreign-id', 'late-observation'):
+                    limitation = 'previous sticky identity or observation differs'
+                else:
+                    limitation = 'sticky selection is ambiguous or is not bound to the exact attempt'
+                with self.assertRaisesRegex(scope.ScopeError, limitation):
+                    publication.project(**changed)
+                held = self.use_readback(changed, criteria, **history)
+                self.assertEqual((held['outcome'], held['record'], held['tip'], held['open_blockers']),
+                                 ('incomplete', None, older['tip'], older['open_blockers']))
+
+    def assert_thread_attribution_hold(self, payload, *, assigned_extra=False, **history):
+        self.attest_attribution_case(payload)
+        prior = readback.prior_threads(payload['producer'], history.get('history', ()),
+                                       history.get('history_tip', E.GENESIS), payload['binding'])
+        projected = E.parse_json(publication.project(**payload, prior_history=prior))
+        limitation = ('Current publication contains unaccounted inline or parent reviews.' if assigned_extra else
+                      'Review threads are missing exact attempt attribution or conflict with independent history.')
+        self.assertIn(limitation, projected['coverage']['limitations'])
+        self.assertIsNone(projected['extensions']['publication']['final_observation_sha256'])
 
     def test_current_threads_require_full_assignment_and_preserve_attributed_blockers(self):
         payload, criteria = self.publication_input('P2')
         original = deepcopy(payload['producer']['threads'])
         for field, value in (('base_sha', '0'*40), ('policy_sha256', '0'*64), ('run_id', 999), ('run_attempt', 2)):
             with self.subTest(field=field):
-                payload['producer']['threads'] = dict(original, binding=dict(original['binding'], **{field: value}))
-                result = self.use_readback(payload, criteria)
+                changed = deepcopy(payload)
+                changed['producer']['threads'] = dict(original, binding=dict(original['binding'], **{field: value}))
+                self.assert_thread_attribution_hold(changed)
+                result = self.use_readback(changed, criteria)
                 self.assertEqual((result['outcome'], result['open_blockers']), ('incomplete', []))
-        payload['producer']['threads'] = original
         payload['reviews'].append(dict(payload['reviews'][0], id=99))
-        self.attest_final(payload)
+        self.assert_thread_attribution_hold(payload)
         retained = self.use_readback(payload, criteria)
         self.assertEqual((retained['outcome'], retained['record'], len(retained['provisional_blockers'])),
                          ('incomplete', None, 1))
@@ -720,7 +831,6 @@ class ImmutableScopeTests(unittest.TestCase):
         selected = self.use_readback(current, criteria, **history)
         self.assertEqual((selected['outcome'], selected['open_blockers']), ('blocked', older['open_blockers']))
         self.assertEqual(E.parse_json(selected['record'])['evidence']['coverage']['state'], 'complete')
-        self.assertEqual(self.use_readback(current, criteria)['outcome'], 'incomplete')
         for case in ('wrong-base', 'edited-prior', 'missing-prior', 'competing-new'):
             with self.subTest(case=case):
                 changed = deepcopy(current)
@@ -736,8 +846,15 @@ class ImmutableScopeTests(unittest.TestCase):
                     changed['reviews'].append(dict(changed['reviews'][0], id=99,
                                                    submitted_at=current['producer']['started_at']))
                     changed['producer']['threads']['reviews'] = [99]
+                self.assert_thread_attribution_hold(changed, assigned_extra=case == 'competing-new', **history)
                 result = self.use_readback(changed, criteria, **history)
-                self.assertEqual((result['outcome'], result['open_blockers']), ('incomplete', older['open_blockers']))
+                self.assertEqual((result['outcome'], result['record'], result['tip'], result['open_blockers']),
+                                 ('incomplete', None, older['tip'], older['open_blockers']))
+        with self.subTest(case='no retained history'):
+            projected = E.parse_json(publication.project(**current))
+            self.assertIn('Review threads are missing exact attempt attribution or conflict with independent history.',
+                          projected['coverage']['limitations'])
+            self.assertEqual(self.use_readback(current, criteria)['outcome'], 'incomplete')
 
     def test_provisional_result_does_not_reserve_attempt_or_replace_finalized_record(self):
         payload, criteria = self.publication_input()

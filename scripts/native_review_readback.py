@@ -3,7 +3,7 @@ from functools import lru_cache
 from subprocess import SubprocessError
 
 from native_review_publication import PRIORITY, project
-from native_review_scope import ScopeError, blob, discover, need
+from native_review_scope import ScopeError, UnsupportedScope, blob, discover, need
 import review_evidence as evidence
 
 
@@ -11,7 +11,7 @@ class GitUnavailable(ScopeError):
     pass
 
 
-def scope_unavailable(binding, policy, history, tip, now):
+def scope_unavailable(binding, policy, history, tip, now, reason):
     try:
         evidence._binding(binding)
         evidence._policy(policy)
@@ -21,7 +21,7 @@ def scope_unavailable(binding, policy, history, tip, now):
         _, _, active = evidence._read_history(history, tip, binding)
     except (ValueError, TypeError, RecursionError, OverflowError):
         return evidence._result('invalid', 'invalid binding, policy or retained history', tip, {})
-    return evidence._result('incomplete', 'exact Git scope is unavailable', tip, active)
+    return evidence._result('incomplete', reason, tip, active)
 
 
 def prior_threads(producer, history, tip, binding):
@@ -61,9 +61,15 @@ def evaluate(git, *, binding, producer, summary, reviews, inline, files, brief_t
             raise GitUnavailable('exact Git objects could not be read') from None
 
     try:
+        evidence._binding(binding)
         scope = discover(read, binding['base_sha'], binding['head_sha'])
-    except GitUnavailable:
-        result = scope_unavailable(binding, policy, history, history_tip, now)
+    except (GitUnavailable, UnsupportedScope) as error:
+        reason = 'exact Git scope is unavailable' if isinstance(error, GitUnavailable) else 'Git scope is unsupported'
+        result = scope_unavailable(binding, policy, history, history_tip, now, reason)
+        result['p3_history'] = result.pop('p3')
+        return result
+    except (ScopeError, evidence.Invalid):
+        result = evidence._result('invalid', 'malformed Git scope evidence', history_tip, {})
         result['p3_history'] = result.pop('p3')
         return result
     inventory = [row['path'] for row in scope['paths']]
