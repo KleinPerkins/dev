@@ -189,6 +189,11 @@ and file collection to the full attempt. Unresolved attribution or unavailable
 material leaves collection open. A provisional observation can show credible
 findings in `provisional_blockers`, separate from retained history. It returns
 no appendable record and leaves the history tip unchanged.
+An object reader with a custom operational exception must declare that type
+at the readback boundary. For example, pass
+`git_unavailable=local_review.CaptureError` with the protected local Git
+reader. An unavailable object holds the attempt without discarding retained
+blockers; unrelated implementation errors are not translated.
 Line citations do not establish coverage of Git mode
 changes; identical-blob renames qualify only when the mode also matches.
 The caller must retain trusted history and verify the current revisions and

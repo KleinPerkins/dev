@@ -265,6 +265,16 @@ class ImmutableScopeTests(unittest.TestCase):
         producer['publication_final'] = dict(status='final', binding=deepcopy(payload['binding']),
                                              observation_sha256=E.digest(E.canonical(views)))
 
+    def assert_attested_coverage_hold(self, payload, criteria, limitation):
+        self.attest_final(payload)
+        result = self.use_readback(payload, criteria)
+        self.assertEqual(result['outcome'], 'incomplete')
+        self.assertIsNotNone(result['record'], 'the intended coverage gate must hold settled evidence')
+        evidence = E.parse_json(result['record'])['evidence']
+        self.assertEqual(evidence['extensions']['publication']['final_observation_sha256'],
+                         payload['producer']['publication_final']['observation_sha256'])
+        self.assertIn(limitation, evidence['coverage']['limitations'])
+
     def test_explicit_clean_replay_and_staleness(self):
         payload, criteria = self.publication_input()
         raw = publication.project(**payload)
@@ -335,15 +345,22 @@ class ImmutableScopeTests(unittest.TestCase):
         contradiction['checks'][0]['statement'] = 'I was not able to inspect the timer path.'
         limitation = dict(record, limitations=[{'criterion': 'Review the timeout',
                                                 'reason': 'context-not-inspected'}])
-        for changed in (body.replace('limit = 10', 'limit = 100'),
-                        body.replace(typed(record), typed(contradiction)),
-                        body.replace(typed(record), typed(limitation)),
-                        body.replace(typed(record), typed(record) + '\nI was not able to inspect the timer path.'),
-                        body.replace('inspected-not-run', 'executed'),
-                        body.replace('Factory evidence v1: ', 'Clean because: ')):
-            self.assertNotEqual(body, changed)
-            payload['summary']['body'] = changed
-            self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'incomplete')
+        mismatch = 'Published coverage lacks the exact typed context and inspected test evidence.'
+        cases = (
+            ('wrong source', body.replace('limit = 10', 'limit = 100'), mismatch),
+            ('wrong fields', body.replace(typed(record), typed(contradiction)), mismatch),
+            ('declared limitation', body.replace(typed(record), typed(limitation)),
+             'Published review declared a material limitation.'),
+            ('contradictory prose',
+             body.replace(typed(record), typed(record) + '\nI was not able to inspect the timer path.'), mismatch),
+            ('unsupported test claim', body.replace('inspected-not-run', 'executed'), mismatch),
+            ('missing typed record', body.replace('Factory evidence v1: ', 'Clean because: '), mismatch),
+        )
+        for name, changed, expected in cases:
+            with self.subTest(name=name):
+                self.assertNotEqual(body, changed)
+                payload['summary']['body'] = changed
+                self.assert_attested_coverage_hold(payload, criteria, expected)
 
     def test_frozen_brief_and_both_independent_passes_are_required(self):
         payload, criteria = self.publication_input()
@@ -514,7 +531,8 @@ class ImmutableScopeTests(unittest.TestCase):
         original = payload['summary']['body']
         payload['summary']['body'] = original.replace(r'two\\u0020\\u0020spaces', 'two spaces')
         self.assertNotEqual(payload['summary']['body'], original)
-        self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'incomplete')
+        self.assert_attested_coverage_hold(
+            payload, criteria, 'Published coverage lacks the exact typed context and inspected test evidence.')
 
     def test_optional_annotation_preserves_only_corroborated_blockers(self):
         for priority in ('P0', 'P1', 'P2'):
@@ -579,7 +597,8 @@ class ImmutableScopeTests(unittest.TestCase):
     def use_readback(self, payload, criteria, *, git_reader=None, **kwargs):
         review = {key: value for key, value in payload.items() if key not in ('scope', 'source')}
         evaluator = {key: value for key, value in criteria.items() if key not in ('expected', 'inventory')}
-        return readback.evaluate(git_reader or self.read, **review, **dict(evaluator, **kwargs))
+        return readback.evaluate(git_reader or self.read, git_unavailable=local.CaptureError,
+                                 **review, **dict(evaluator, **kwargs))
 
     def sticky_followup(self, previous, priority=None, new_value=5, **options):
         current, criteria = self.publication_input(priority, new_value=new_value, run=124, comment=15, **options)
@@ -817,6 +836,48 @@ class ImmutableScopeTests(unittest.TestCase):
         self.assertEqual((observed['outcome'], observed['record'], observed['tip'], observed['open_blockers']),
                          ('incomplete', None, older['tip'], older['open_blockers']))
         self.assertEqual([r['finding']['priority'] for r in observed['provisional_blockers']], ['P2'])
+
+    def test_operational_git_failures_preserve_history_and_allow_the_same_attempt_to_settle(self):
+        first, first_criteria = self.publication_input('P1')
+        older = self.use_readback(first, first_criteria)
+        current, criteria = self.sticky_followup(first, 'P2')
+        history = dict(history=(older['record'],), history_tip=older['tip'])
+        selected = current['scope']['source_catalog']['head']['test_timer.py']
+        for mode in ('-s', 'blob', 'merge-base'):
+            with self.subTest(mode=mode):
+                failures = []
+
+                def reader(*args):
+                    if args[-3:] == ('cat-file', mode, selected) or args[1] == mode == 'merge-base':
+                        try:
+                            return self.read(*args[:-1], '0'*40)
+                        except local.CaptureError as expected:
+                            failures.append(type(expected))
+                            raise
+                    return self.read(*args)
+
+                held = self.use_readback(current, criteria, git_reader=reader, **history)
+                self.assertEqual(failures, [local.CaptureError])
+                self.assertEqual((held['outcome'], held['record'], held['tip'], held['open_blockers']),
+                                 ('incomplete', None, older['tip'], older['open_blockers']))
+                if mode != 'merge-base':
+                    self.assertEqual([r['finding']['priority'] for r in held['provisional_blockers']], ['P2'])
+                else:
+                    invalid = self.use_readback(current, criteria, git_reader=reader,
+                                                history=history['history'], history_tip=E.GENESIS)
+                    self.assertEqual((invalid['outcome'], invalid['record'], invalid['open_blockers']),
+                                     ('invalid', None, []))
+
+        def faulty_reader(*args):
+            if args[-3:] == ('cat-file', 'blob', selected):
+                raise RuntimeError('unrelated reader programming error')
+            return self.read(*args)
+
+        with self.assertRaisesRegex(RuntimeError, 'programming error'):
+            self.use_readback(current, criteria, git_reader=faulty_reader, **history)
+        recovered = self.use_readback(current, criteria, **history)
+        self.assertEqual((recovered['outcome'], len(recovered['open_blockers'])), ('blocked', 2))
+        self.assertIsNotNone(recovered['record'])
 
     def test_readback_retains_blocker_until_independent_fix_on_new_head(self):
         payload, criteria = self.publication_input('P1')

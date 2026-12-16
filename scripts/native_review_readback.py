@@ -1,9 +1,27 @@
 """Shared read-side review decision; no provider call, persistence, or delivery."""
 from functools import lru_cache
+from subprocess import SubprocessError
 
 from native_review_publication import PRIORITY, project
 from native_review_scope import ScopeError, blob, discover, need
 import review_evidence as evidence
+
+
+class GitUnavailable(ScopeError):
+    pass
+
+
+def scope_unavailable(binding, policy, history, tip, now):
+    try:
+        evidence._binding(binding)
+        evidence._policy(policy)
+        evidence._time(now)
+        if binding['policy_sha256'] != evidence.digest(evidence.canonical(policy)):
+            raise evidence.Invalid('policy digest mismatch')
+        _, _, active = evidence._read_history(history, tip, binding)
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        return evidence._result('invalid', 'invalid binding, policy or retained history', tip, {})
+    return evidence._result('incomplete', 'exact Git scope is unavailable', tip, active)
 
 
 def prior_threads(producer, history, tip, binding):
@@ -28,12 +46,29 @@ def prior_threads(producer, history, tip, binding):
 
 
 def evaluate(git, *, binding, producer, summary, reviews, inline, files, brief_text, material, requested,
-             policy, history, history_tip, now, verified_resolutions=()):
-    """Use only data from separately authenticated protected scope and run readers."""
-    scope = discover(git, binding['base_sha'], binding['head_sha'])
+             policy, history, history_tip, now, verified_resolutions=(), git_unavailable=None):
+    """Use protected readers; declare a custom operational Git error such as local_review.CaptureError."""
+    errors = (OSError, SubprocessError)
+    if git_unavailable is not None:
+        need(isinstance(git_unavailable, type) and issubclass(git_unavailable, Exception)
+             and git_unavailable.__module__ != 'builtins', 'declare only the adapter-specific Git failure type')
+        errors += (git_unavailable,)
+
+    def read(*args):
+        try:
+            return git(*args)
+        except errors:
+            raise GitUnavailable('exact Git objects could not be read') from None
+
+    try:
+        scope = discover(read, binding['base_sha'], binding['head_sha'])
+    except GitUnavailable:
+        result = scope_unavailable(binding, policy, history, history_tip, now)
+        result['p3_history'] = result.pop('p3')
+        return result
     inventory = [row['path'] for row in scope['paths']]
 
-    fetch = lru_cache(maxsize=16)(lambda oid: blob(git, oid))
+    fetch = lru_cache(maxsize=16)(lambda oid: blob(read, oid))
 
     def source(at, name):
         oid = scope['source_catalog'][at].get(name)
