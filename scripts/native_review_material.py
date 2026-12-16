@@ -34,6 +34,8 @@ def material_request(rows):
 def covers_changes(rows, manifest, patches):
     context = {(row['at'], row['path'], row['line']) for row in rows if row['kind'] == 'context'}
     for changed in manifest:
+        if changed['change'] in ('M', 'R') and changed['old_mode'] != changed['new_mode']:
+            return False
         name = changed['path']
         loci = patches.get(name)
         if loci and any(('base' if side == 'LEFT' else 'head', path, line) in context

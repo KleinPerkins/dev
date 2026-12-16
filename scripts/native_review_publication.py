@@ -119,14 +119,34 @@ def review_input_digest(binding, scope, brief_text, material):
     return E.digest(E.canonical(inventory))
 
 
+def terminal_status(producer, binding, end):
+    terminal = producer.get('terminal')
+    if (type(terminal) is not dict or terminal.keys() != {'binding', 'completed_at', 'status', 'conclusion'}
+            or terminal['status'] != 'completed'):
+        return 'unknown'
+    try:
+        E._binding(terminal['binding'])
+        if terminal['binding'] != binding or E._time(terminal['completed_at']) != end:
+            return 'unknown'
+    except E.Invalid:
+        return 'unknown'
+    conclusion = terminal['conclusion']
+    if type(conclusion) is not str:
+        return 'unknown'
+    return {'success': 'completed', 'failure': 'failed', 'cancelled': 'cancelled',
+            'timed_out': 'interrupted', 'skipped': 'skipped'}.get(conclusion, 'unknown')
+
+
 def project(*, binding, scope, producer, summary, reviews, inline, files, brief_text, material, source, requested,
             verified_resolutions=()):
     """`producer`, `binding`, and `scope` must come from protected independent readers.
 
+    `producer['terminal']` is the independently observed run outcome, not publication content.
     `source(at, path)` supplies merge-base or head Git blob bytes decoded as text.
     No transport, authority claims, acknowledgment, or merge action happens here.
     """
     E._binding(binding)
+    E._binding(producer['binding'])
     h, b = binding['head_sha'], binding['base_sha']
     repo, pr = binding['repository'], binding['pr']
     pr_url = f'https://github.com/{repo}/pull/{pr}'
@@ -165,7 +185,9 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
     need(len(files) == len(inventory_set) == len(inventory)
          and {row['filename'] for row in files} == inventory_set, 'publication file inventory differs')
     frozen = {row['path']: row for row in manifest}
-    patches, gaps = {}, []
+    outcome = terminal_status(producer, binding, end)
+    gaps = [] if outcome == 'completed' else ['Independent successful completion of this exact run is unverified.']
+    patches = {}
     try:
         brief(brief_text, material)
     except ValueError:
@@ -234,7 +256,8 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
     material_gaps, notes = assess(accepted_citations, '\n'.join(prose), source,
                                   clean_lead=lead if clean and not state['findings'] else None)
     if not covers_changes(notes, manifest, patches):
-        gaps.append('Published context lacks an exact changed locus or pure-rename destination citation.')
+        gaps.append('Published context lacks an exact changed locus or pure-rename destination citation, '
+                    'or the change includes unsupported Git mode metadata.')
     gaps = list(dict.fromkeys(gaps + material_gaps))
     need(type(verified_resolutions) in (tuple, list) and len(verified_resolutions) <= E.MAX_REPORT_ROWS,
          'malformed verified resolution input')
@@ -243,7 +266,7 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
         need(fix['head_sha'] == h, 'verified resolution does not belong to the selected head')
     return E.canonical(dict(
         schema=E.SCHEMA, binding=binding, started_at=producer['started_at'], completed_at=producer['completed_at'],
-        source_ref=summary['html_url'], status='partial' if gaps else 'completed',
+        source_ref=summary['html_url'], status='partial' if gaps and outcome == 'completed' else outcome,
         coverage=dict(state='incomplete' if gaps else 'complete', limitations=gaps),
         requested=requested, observed=producer.get('observed', []), findings=findings,
         resolutions=[] if gaps else list(verified_resolutions),

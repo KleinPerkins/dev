@@ -171,7 +171,12 @@ recomputes the textual diff and Git object inventory, indexes unchanged source,
 and verifies typed source excerpts and inline anchors. Both independently
 observed passes must bind the exact brief, changed and unchanged source, and
 selected material. Coverage uses exact typed citations and explicit structured
-limitations, never free-form confidence or test-execution claims.
+limitations, never free-form confidence or test-execution claims. The
+authenticated producer reader must supply an independently observed terminal
+status and conclusion bound to the exact attempt and its completion time.
+Publication alone does not prove success, and nonpassing terminal evidence
+cannot clear a blocker. Line citations do not establish coverage of Git mode
+changes; identical-blob renames qualify only when the mode also matches.
 The caller must retain trusted history and verify the current revisions and
 history tip again before acting. An identical replay adds no record. A finding
 can retain its identity across heads only when the PR, source path, side, exact

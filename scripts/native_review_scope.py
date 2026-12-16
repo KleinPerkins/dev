@@ -107,6 +107,7 @@ def discover(git, base, head):
         entries.append({'path': after, 'previous_path': before if code.startswith(b'R') else None,
                         'old_blob': None if old_oid == ZERO else old_oid.decode(),
                         'new_blob': None if new_oid == ZERO else new_oid.decode(),
+                        'old_mode': old_mode.decode(), 'new_mode': new_mode.decode(),
                         'change': chr(code[0])})
     need(0 < len(diff) <= MAX_BLOB and not re.search(
         rb'^(?:GIT binary patch|Binary files .+ differ)$', diff, re.MULTILINE),

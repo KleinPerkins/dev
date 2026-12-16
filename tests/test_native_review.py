@@ -61,10 +61,10 @@ class ImmutableScopeTests(unittest.TestCase):
     def obj(self, kind, data):
         return self.writable('hash-object', '-w', '-t', kind, '--stdin', data=data).strip().decode()
 
-    def commit(self, entries, parent=None, message='Immutable fixture'):
+    def commit(self, entries, parent=None, message='Immutable fixture', modes=None):
         instructions = self.obj('blob', entries['.github/native-review.md'])
         github = self.tree({'native-review.md': ('100644', 'blob', instructions)})
-        files = {p: ('100644', 'blob', self.obj('blob', raw)) for p, raw in entries.items()
+        files = {p: ((modes or {}).get(p, '100644'), 'blob', self.obj('blob', raw)) for p, raw in entries.items()
                  if not p.startswith('.github/')}
         tree = self.tree(dict(files, **{'.github': ('040000', 'tree', github)}))
         return self.obj('commit', (f'tree {tree}\n' + (f'parent {parent}\n' if parent else '') +
@@ -134,7 +134,8 @@ class ImmutableScopeTests(unittest.TestCase):
 
     def publication_input(self, priority=None, new_value=10, run=123, optional=False, moved=False, comment=11,
                           function=None, passed_source=False, repeated_space=False, pure_rename=False,
-                          embedded_separator=None, line_ending='\n', head_final_lf=True):
+                          embedded_separator=None, line_ending='\n', head_final_lf=True,
+                          base_mode='100644', head_mode='100644'):
         first = '# The documented timeout is five seconds.'
         if embedded_separator:
             first += embedded_separator + 'unchanged fragment'
@@ -154,12 +155,13 @@ class ImmutableScopeTests(unittest.TestCase):
         old_path = 'old_timer.py' if pure_rename else 'timer.py'
         data = {scope.INSTRUCTIONS: b'Trusted instructions\n', old_path: old.encode(),
                 'test_timer.py': assertion.encode()}
-        base = self.commit(data)
+        base = self.commit(data, modes={old_path: base_mode})
         if pure_rename:
             del data[old_path]
             new = old
             new_value = 4
-        head = self.commit(dict(data, **{'timer.py': new.encode()}), base, message=f'Fixture attempt {run}')
+        head = self.commit(dict(data, **{'timer.py': new.encode()}), base, message=f'Fixture attempt {run}',
+                           modes={'timer.py': head_mode})
         plan = scope.discover(self.read, base, head)
         policy = dict(scope_sha256='1'*64, max_age_seconds=3600, required_passes=['candidates', 'validator'],
                       allowed_pairs=[dict(model='independent-model', effort='medium')],
@@ -175,6 +177,8 @@ class ImmutableScopeTests(unittest.TestCase):
         begin, time, end = [f'2026-12-16T12:00:0{n}Z' for n in (1, 2, 3)]
         producer = dict(action_sha=publication.ACTION_SHA, binding=deepcopy(binding), publisher_id=123,
                         diff_sha256=plan['diff_sha256'], merge_base_sha=base, started_at=begin, completed_at=end)
+        producer['terminal'] = dict(binding=deepcopy(binding), completed_at=end, status='completed',
+                                    conclusion='success')
         summary_url = 'https://github.com/Example/product/pull/4#issuecomment-10'
         pr_url = 'https://github.com/Example/product/pull/4'
         api_url = 'https://api.github.com/repos/Example/product'
@@ -227,10 +231,13 @@ class ImmutableScopeTests(unittest.TestCase):
                    *head_line, f'<!-- droid-review-completed:v1 head={head} run={run} attempt=1 -->']
         summary = dict(id=10, body='\n'.join(content), user=user, issue_url=api_url+'/issues/4',
                        html_url=summary_url, created_at=time, updated_at=end)
-        diff = plan['untrusted_diff']
-        patch = None if pure_rename else diff[diff.index('\n@@ ') + 1:].removesuffix('\n')
-        added = 2 if moved or function else 1
-        files = [dict(filename='timer.py', status='modified', additions=added, deletions=1, changes=added+1,
+        diff = self.read('--no-replace-objects', 'diff', *scope.DIFF_OPTIONS,
+                         '--binary', '--find-renames', base, head, '--').decode()
+        _, marker, rest = diff.partition('\n@@ ')
+        patch = (marker[1:] + rest).removesuffix('\n')
+        added = (2 if moved or function else 1) if patch else 0
+        removed = int(bool(patch))
+        files = [dict(filename='timer.py', status='modified', additions=added, deletions=removed, changes=added+removed,
                       patch=patch, sha=plan['paths'][0]['new_blob'])]
         if pure_rename:
             files[0].update(status='renamed', previous_filename=old_path, additions=0, deletions=0, changes=0)
@@ -266,11 +273,37 @@ class ImmutableScopeTests(unittest.TestCase):
         ):
             with self.subTest(completion=completion):
                 payload['producer']['completed_at'] = completion
+                payload['producer']['terminal']['completed_at'] = completion
                 self.assertEqual(self.use_readback(payload, criteria)['outcome'], outcome)
-        payload['producer']['completed_at'] = criteria['now']
+        payload['producer']['completed_at'] = payload['producer']['terminal']['completed_at'] = criteria['now']
         projected = E.parse_json(publication.project(**payload))
         self.assertEqual(projected['completed_at'], criteria['now'])
         self.assertEqual(projected['extensions']['publication']['updated_at'], payload['summary']['updated_at'])
+
+    def test_terminal_success_requires_an_independent_exact_attempt_result(self):
+        payload, criteria = self.publication_input()
+        original = payload['producer'].pop('terminal')
+        self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'incomplete')
+        for changes, status in (
+            ({'conclusion': 'failure'}, 'failed'),
+            ({'conclusion': 'cancelled'}, 'cancelled'),
+            ({'conclusion': 'timed_out'}, 'interrupted'),
+            ({'conclusion': 'skipped'}, 'skipped'),
+            ({'conclusion': None}, 'unknown'),
+            ({'status': 'in_progress'}, 'unknown'),
+            ({'binding': dict(original['binding'], run_attempt=2)}, 'unknown'),
+            ({'binding': dict(original['binding'], run_attempt=True)}, 'unknown'),
+            ({'binding': dict(original['binding'], run_id=float(original['binding']['run_id']))}, 'unknown'),
+            ({'completed_at': '2026-12-16T12:00:04Z'}, 'unknown'),
+            ({'completed_at': 'unknown'}, 'unknown'),
+            ({}, 'completed'),
+        ):
+            with self.subTest(changes=changes):
+                payload['producer']['terminal'] = dict(original, **changes)
+                raw = E.parse_json(publication.project(**payload))
+                self.assertEqual(raw['status'], status)
+                self.assertEqual(self.use_readback(payload, criteria)['outcome'],
+                                 'pass' if status == 'completed' else 'incomplete')
 
     def test_typed_stock_assessment_distinguishes_source_literal_from_unverifiable_prose(self):
         payload, criteria = self.publication_input(passed_source=True)
@@ -435,6 +468,25 @@ class ImmutableScopeTests(unittest.TestCase):
         self.republish_material(payload, at='base', path='old_timer.py')
         self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'incomplete')
 
+    def test_pure_rename_requires_identical_modes_and_contents(self):
+        for old, new, outcome in (
+            ('100644', '100644', 'pass'), ('100755', '100755', 'pass'),
+            ('100644', '100755', 'incomplete'), ('100755', '100644', 'incomplete'),
+        ):
+            with self.subTest(old=old, new=new):
+                payload, criteria = self.publication_input(pure_rename=True, base_mode=old, head_mode=new)
+                row, = payload['scope']['paths']
+                self.assertEqual((row['change'], row['old_mode'], row['new_mode']), ('R', old, new))
+                self.assertEqual(row['old_blob'], row['new_blob'])
+                self.assertEqual(self.use_readback(payload, criteria)['outcome'], outcome)
+
+    def test_changed_git_mode_holds_coverage_with_or_without_source_edits(self):
+        payload, criteria = self.publication_input(new_value=4, head_mode='100755')
+        self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'incomplete')
+        payload, criteria = self.publication_input('P2', head_mode='100755')
+        result = self.use_readback(payload, criteria)
+        self.assertEqual((result['outcome'], len(result['open_blockers'])), ('incomplete', 1))
+
     def test_stock_transport_preserves_significant_json_string_whitespace(self):
         payload, criteria = self.publication_input(repeated_space=True)
         self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'pass')
@@ -520,6 +572,12 @@ class ImmutableScopeTests(unittest.TestCase):
                    evidence='The current exact source restores the prior timer limit.')
         self.assertEqual(self.use_readback(current, current_policy, verified_resolutions=[fix], **latest)['outcome'],
                          'pass')
+        current['producer']['terminal']['conclusion'] = 'failure'
+        held = self.use_readback(current, current_policy, verified_resolutions=[fix], **latest)
+        self.assertEqual((held['outcome'], len(held['open_blockers'])), ('incomplete', 1))
+        payload['producer']['terminal']['conclusion'] = 'cancelled'
+        found = self.use_readback(payload, criteria)
+        self.assertEqual((found['outcome'], len(found['open_blockers'])), ('incomplete', 1))
         current['producer']['merge_base_sha'] = '0' * 40
         held = self.use_readback(current, current_policy, verified_resolutions=[fix], **latest)
         self.assertEqual((held['outcome'], len(held['open_blockers']), held['record']), ('incomplete', 1, None))

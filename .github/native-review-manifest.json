@@ -4,7 +4,7 @@
   "files": [
     {
       "path": ".github/native-review.md",
-      "sha256": "0d981b4929c3aa2dce7ba471a1344783e77b6f7bd70198d5c277958da3babfde"
+      "sha256": "3b5184a07b50517fa83b05634e568228f0e350707b501e7507324d40091bf57c"
     },
     {
       "path": "scripts/native_review_diff.py",
@@ -12,11 +12,11 @@
     },
     {
       "path": "scripts/native_review_material.py",
-      "sha256": "f2ac56140b06d6421c5f3d0e05cbb02cf2316c6a3cfa3bc8bdfdaadd312a0031"
+      "sha256": "8306394ccc5c7f0819bfd408169f037385277e47c6e5c6f5d980f2702eb0ab75"
     },
     {
       "path": "scripts/native_review_publication.py",
-      "sha256": "d51ce0a0f026f88d7871d08e010d6bb7379e8f40b17eab251fa25a62e11ec5a3"
+      "sha256": "7cefea7567371161c9fa0a176fa564d7a33321e8dd5a7e3554e5604517e222f7"
     },
     {
       "path": "scripts/native_review_readback.py",
@@ -24,7 +24,7 @@
     },
     {
       "path": "scripts/native_review_scope.py",
-      "sha256": "e386b75ab1f692cd77fc6da0070713f1b2ef7e217790b7d92811199521be7f02"
+      "sha256": "0da07fa0d93fb61cef9164db02bbf20d2293b6963d8aabe8aa216d4578160423"
     },
     {
       "path": "scripts/review_evidence.py",
