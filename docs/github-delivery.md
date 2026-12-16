@@ -179,6 +179,16 @@ cannot clear a blocker. A reused summary requires the independent reader to
 bind the unique authenticated comment before the attempt and the unique
 current summary to the exact run. The comment's creation time stays historical;
 only its independently observed current update must fall inside that run.
+The independent reader binds parent review and inline IDs to the full
+current attempt. Same-head historical rows can be excluded only when they
+match authenticated snapshots and the retained evidence of distinct prior
+attempts. Other unaccounted rows hold coverage. Independently authenticated
+terminal run status does not prove observation of the final publication. The
+independent reader must also bind the exact settled summary, thread selection,
+and file collection to the full attempt. Unresolved attribution or unavailable
+material leaves collection open. A provisional observation can show credible
+findings in `provisional_blockers`, separate from retained history. It returns
+no appendable record and leaves the history tip unchanged.
 Line citations do not establish coverage of Git mode
 changes; identical-blob renames qualify only when the mode also matches.
 The caller must retain trusted history and verify the current revisions and

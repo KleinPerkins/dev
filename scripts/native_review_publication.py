@@ -170,12 +170,102 @@ def sticky_origin(witness, binding, summary, actor, begin, posted, marker_end):
             'observed_at': witness['observed_before']}
 
 
+def thread_digests(rows):
+    return {str(key): E.digest(E.canonical(row)) for key, row in rows.items()}
+
+
+def publication_digest(summary, reviews, inline, files, threads, sticky_update):
+    return E.digest(E.canonical([summary, reviews, inline, files, threads, sticky_update]))
+
+
+def final_publication(producer, binding, summary, reviews, inline, files):
+    receipt = producer.get('publication_final')
+    if (type(receipt) is not dict or receipt.keys() != {'binding', 'status', 'observation_sha256'}
+            or receipt['status'] != 'final' or not E._hex(receipt['observation_sha256'], 64)):
+        return None
+    try:
+        E._binding(receipt['binding'])
+        if receipt['binding'] == binding:
+            actual = publication_digest(summary, reviews, inline, files, producer.get('threads'),
+                                        producer.get('sticky_update'))
+            if actual == receipt['observation_sha256']:
+                return actual
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        pass
+    return None
+
+
+def selected_threads(selection, binding, begin, parents, comments, prior_history):
+    """Reconcile authenticated attempt selections with independently observed PR rows."""
+    gap = 'Review threads are missing exact attempt attribution or conflict with independent history.'
+    try:
+        need(type(selection) is dict and selection.keys() == {'binding', 'reviews', 'inline', 'prior'},
+             'missing exact thread selection')
+        E._binding(selection['binding'])
+        need(selection['binding'] == binding, 'thread selection belongs to another attempt')
+        current = []
+        for name in ('reviews', 'inline'):
+            ids = selection[name]
+            need(type(ids) is list and len(ids) <= 300 and all(E._positive(i) for i in ids)
+                 and len(ids) == len(set(ids)), 'invalid current thread IDs')
+            current.append(set(ids))
+    except (ValueError, TypeError, KeyError):
+        return {}, {}, [gap]
+
+    gaps = []
+    historical = [set(), set()]
+    prior = selection['prior']
+    if type(prior) is not list or len(prior) > 300:
+        gaps.append(gap)
+        prior = []
+    keys = ('repository', 'repository_id', 'pr', 'pr_node_id', 'head_sha', 'provider', 'workflow_ref')
+    runs, attempts = {E._run(binding)}, {E._attempt(binding)}
+    for witness in prior:
+        try:
+            need(type(witness) is dict and witness.keys() == {'binding', 'completed_at', 'reviews', 'inline'},
+                 'invalid historic thread selection')
+            other, end = witness['binding'], E._time(witness['completed_at'])
+            E._binding(other)
+            run, attempt = E._run(other), E._attempt(other)
+            need(all(other[k] == binding[k] for k in keys) and end < begin
+                 and other['base_sha'] == other['workflow_sha'] and other['run_attempt'] == 1
+                 and run not in runs and attempt not in attempts, 'history is not a distinct earlier attempt')
+            before = index(witness['reviews']), index(witness['inline'])
+            retained = prior_history.get(run, {})
+            need(retained.get('binding') == other and E._time(retained.get('completed_at')) == end
+                 and retained.get('threads') == {'reviews': thread_digests(before[0]),
+                                                 'inline': thread_digests(before[1])},
+                 'previous thread attribution does not match retained history')
+            for i, (old, observed) in enumerate(zip(before, (parents, comments))):
+                need(not old.keys() & (historical[i] | current[i]), 'competing historic thread attribution')
+                need(all(observed.get(key) == row for key, row in old.items()), 'historic thread is unavailable or edited')
+            need(all(E._time(row['submitted_at']) <= end for row in before[0].values())
+                 and all(row['pull_request_review_id'] in before[0]
+                         and E._time(row['created_at']) <= E._time(row['updated_at']) <= end
+                         for row in before[1].values()), 'historical thread is not contained in its attempt')
+        except (ValueError, TypeError, KeyError):
+            gaps.append(gap)
+        else:
+            runs.add(run)
+            attempts.add(attempt)
+            for seen, old in zip(historical, before):
+                seen.update(old)
+
+    if any(chosen | old != observed.keys()
+           for chosen, old, observed in zip(current, historical, (parents, comments))):
+        gaps.append(gap)
+    return ({key: parents[key] for key in current[0] & parents.keys()},
+            {key: comments[key] for key in current[1] & comments.keys()}, gaps)
+
+
 def project(*, binding, scope, producer, summary, reviews, inline, files, brief_text, material, source, requested,
-            verified_resolutions=()):
+            verified_resolutions=(), prior_history=None):
     """`producer`, `binding`, and `scope` must come from protected independent readers.
 
     `producer['terminal']` is the independently observed run outcome, not publication content.
     `producer['sticky_update']` binds unique authenticated before and current selections to this run.
+    `producer['threads']` binds the current review and inline IDs, and immutable prior observations.
+    `producer['publication_final']` attests that collection of the exact observed publication is final.
     `source(at, path)` supplies merge-base or head Git blob bytes decoded as text.
     No transport, authority claims, acknowledgment, or merge action happens here.
     """
@@ -227,10 +317,12 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
     frozen = {row['path']: row for row in manifest}
     outcome = terminal_status(producer, binding, end)
     gaps = [] if outcome == 'completed' else ['Independent successful completion of this exact run is unverified.']
+    unsettled = False
     patches = {}
     try:
         brief(brief_text, material)
     except ValueError:
+        unsettled = True
         gaps.append('Frozen PR brief and selected criteria differ.')
     for row in files:
         item = frozen[row['filename']]
@@ -240,10 +332,15 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
                  and row['sha'] == (item['new_blob'] or item['old_blob']), 'changed file differs')
             patches[item['path']] = loci(row, source, scope['patches'][item['path']])
         except (KeyError, TypeError, ValueError):
+            unsettled = True
             gaps.append('A changed patch differs from the complete immutable source.')
     parents, comments = index(reviews), index(inline)
     parents = {key: row for key, row in parents.items() if row.get('commit_id') == h and exact_actor(row, actor)}
     comments = {key: row for key, row in comments.items() if row.get('commit_id') == h and exact_actor(row, actor)}
+    parents, comments, thread_gaps = selected_threads(producer.get('threads'), binding, begin, parents, comments,
+                                                      prior_history or {})
+    unsettled |= bool(thread_gaps)
+    gaps.extend(thread_gaps)
     findings, linked, parent_claims, parent_severity = [], set(), {}, {}
     finding_keys = set()
     trigger = {'url': pr_url, 'api_url': f'{api}/pulls/{pr}',
@@ -255,6 +352,7 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
             finding_key = found['id']
             need(found['source_ref'] not in linked and finding_key not in finding_keys, 'duplicate inline finding')
         except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+            unsettled = True
             gaps.append('A structured finding lacks exact independent attribution or evidence.')
         else:
             findings.append(found)
@@ -290,14 +388,27 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
     elif not clean or links or counts:
         gaps.append('Explicit current-head clean assessment is missing.')
     if set(parents) != set(parent_claims) or len(comments) != len(findings):
+        unsettled = True
         gaps.append('Current publication contains unaccounted inline or parent reviews.')
     prose = [line for line in visible if line not in VERDICTS and not LINK.fullmatch(line)
              and not OPEN.fullmatch(line)]
-    material_gaps, notes = assess(accepted_citations, '\n'.join(prose), source,
+
+    def material_source(at, name):
+        nonlocal unsettled
+        try:
+            return source(at, name)
+        except (ValueError, KeyError):
+            unsettled = True
+            raise
+
+    material_gaps, notes = assess(accepted_citations, '\n'.join(prose), material_source,
                                   clean_lead=lead if clean and not state['findings'] else None)
     if not covers_changes(notes, manifest, patches):
         gaps.append('Published context lacks an exact changed locus or pure-rename destination citation, '
                     'or the change includes unsupported Git mode metadata.')
+    finalized = None if unsettled else final_publication(producer, binding, summary, reviews, inline, files)
+    if finalized is None:
+        gaps.append('Independent final publication collection for this exact run is unverified.')
     gaps = list(dict.fromkeys(gaps + material_gaps))
     need(type(verified_resolutions) in (tuple, list) and len(verified_resolutions) <= E.MAX_REPORT_ROWS,
          'malformed verified resolution input')
@@ -312,6 +423,12 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
         resolutions=[] if gaps else list(verified_resolutions),
         extensions={'publication': {'summary_id': summary['id'], 'body_sha256': E.digest(body(summary).encode()),
                                     'created_at': summary['created_at'], 'updated_at': summary['updated_at'],
+                                    'final_observation_sha256': finalized,
                                     'diff_sha256': scope['diff_sha256'], 'review_input_sha256': input_digest,
+                                    'threads': {
+                                        'reviews': thread_digests({i: parents[i] for i in parent_claims}),
+                                        'inline': thread_digests({i: r for i, r in comments.items()
+                                                                  if r.get('html_url') in linked}),
+                                    },
                                     'assessment': notes, **({'sticky_origin': origin} if origin else {})}},
     ))

@@ -135,7 +135,7 @@ class ImmutableScopeTests(unittest.TestCase):
     def publication_input(self, priority=None, new_value=10, run=123, optional=False, moved=False, comment=11,
                           function=None, passed_source=False, repeated_space=False, pure_rename=False,
                           embedded_separator=None, line_ending='\n', head_final_lf=True,
-                          base_mode='100644', head_mode='100644'):
+                          base_mode='100644', head_mode='100644', same_head_new_base=False):
         first = '# The documented timeout is five seconds.'
         if embedded_separator:
             first += embedded_separator + 'unchanged fragment'
@@ -160,10 +160,14 @@ class ImmutableScopeTests(unittest.TestCase):
             del data[old_path]
             new = old
             new_value = 4
-        head = self.commit(dict(data, **{'timer.py': new.encode()}), base, message=f'Fixture attempt {run}',
+        head = self.commit(dict(data, **{'timer.py': new.encode()}), base,
+                           message=f'Fixture attempt {123 if same_head_new_base else run}',
                            modes={'timer.py': head_mode})
+        if same_head_new_base:
+            base = self.commit(dict(data, **{old_path: old.encode()}), base, message='Independent base update')
         plan = scope.discover(self.read, base, head)
-        policy = dict(scope_sha256='1'*64, max_age_seconds=3600, required_passes=['candidates', 'validator'],
+        policy = dict(scope_sha256='1'*64, max_age_seconds=3599 if same_head_new_base else 3600,
+                      required_passes=['candidates', 'validator'],
                       allowed_pairs=[dict(model='independent-model', effort='medium')],
                       excluded_models=['writer-model'], excluded_principals=[], model_aliases={},
                       severity_maps={'factory': {p: {meaning: p} for p, meaning in publication.PRIORITY.items()}})
@@ -176,7 +180,8 @@ class ImmutableScopeTests(unittest.TestCase):
                        run_id=run, run_attempt=1, attempt_id=f'review-{run}')
         begin, time, end = [f'2026-12-16T12:00:0{n}Z' for n in (1, 2, 3)]
         producer = dict(action_sha=publication.ACTION_SHA, binding=deepcopy(binding), publisher_id=123,
-                        diff_sha256=plan['diff_sha256'], merge_base_sha=base, started_at=begin, completed_at=end)
+                        diff_sha256=plan['diff_sha256'], merge_base_sha=plan['merge_base_sha'],
+                        started_at=begin, completed_at=end)
         producer['terminal'] = dict(binding=deepcopy(binding), completed_at=end, status='completed',
                                     conclusion='success')
         summary_url = 'https://github.com/Example/product/pull/4#issuecomment-10'
@@ -232,7 +237,7 @@ class ImmutableScopeTests(unittest.TestCase):
         summary = dict(id=10, body='\n'.join(content), user=user, issue_url=api_url+'/issues/4',
                        html_url=summary_url, created_at=time, updated_at=end)
         diff = self.read('--no-replace-objects', 'diff', *scope.DIFF_OPTIONS,
-                         '--binary', '--find-renames', base, head, '--').decode()
+                         '--binary', '--find-renames', plan['merge_base_sha'], head, '--').decode()
         _, marker, rest = diff.partition('\n@@ ')
         patch = (marker[1:] + rest).removesuffix('\n')
         added = (2 if moved or function else 1) if patch else 0
@@ -242,13 +247,23 @@ class ImmutableScopeTests(unittest.TestCase):
         if pure_rename:
             files[0].update(status='renamed', previous_filename=old_path, additions=0, deletions=0, changes=0)
             del files[0]['patch']
+        producer['threads'] = dict(binding=deepcopy(binding), reviews=[r['id'] for r in parents],
+                                   inline=[r['id'] for r in comments], prior=[])
         kwargs = dict(binding=binding, scope=plan, producer=producer, summary=summary, reviews=parents,
                       inline=comments, files=files, material=material, brief_text=brief,
-                      source=lambda at, p: scope.context(self.read, head if at == 'head' else base, p),
+                      source=lambda at, p: scope.context(self.read, head if at == 'head' else plan['merge_base_sha'], p),
                       requested=[dict({'pass': phase}, model='independent-model', effort='medium')
                                  for phase in policy['required_passes']])
+        self.attest_final(kwargs)
         return kwargs, dict(expected=binding, inventory=['timer.py'], policy=policy, history=(), history_tip=E.GENESIS,
                             now='2026-12-16T12:00:10Z')
+
+    def attest_final(self, payload):
+        producer = payload['producer']
+        views = [payload[k] for k in ('summary', 'reviews', 'inline', 'files')]
+        views += [producer.get('threads'), producer.get('sticky_update')]
+        producer['publication_final'] = dict(status='final', binding=deepcopy(payload['binding']),
+                                             observation_sha256=E.digest(E.canonical(views)))
 
     def test_explicit_clean_replay_and_staleness(self):
         payload, criteria = self.publication_input()
@@ -364,10 +379,12 @@ class ImmutableScopeTests(unittest.TestCase):
                             original.replace('1 P3', '1 P3, 1 P3')):
             with self.subTest(parent_text=parent_text):
                 payload['reviews'][0]['body'] = parent_text
+                self.attest_final(payload)
                 self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'incomplete')
         blocking, criteria = self.publication_input('P2')
         parent = blocking['reviews'][0]
         parent['body'] = parent['body'].replace('1 P2', '1 P3')
+        self.attest_final(blocking)
         got = self.use_readback(blocking, criteria)
         self.assertEqual((got['outcome'], len(got['open_blockers'])), ('incomplete', 1))
 
@@ -380,6 +397,7 @@ class ImmutableScopeTests(unittest.TestCase):
                     broken = deepcopy(payload)
                     broken['summary']['body'] = payload['summary']['body'].replace(
                         'Factory evidence v1: ', f'No issues found in `{sha[:7]}`.{whitespace}Factory evidence v1: ')
+                    self.attest_final(broken)
                     result = self.use_readback(broken, criteria)
                     self.assertEqual((result['outcome'], len(result['open_blockers'])),
                                      ('incomplete', int(priority == 'P2')))
@@ -392,6 +410,7 @@ class ImmutableScopeTests(unittest.TestCase):
                 self.assertEqual(normal['outcome'], 'pass' if priority == 'P3' else 'blocked')
                 body = payload['summary']['body']
                 payload['summary']['body'] = body.replace('### 🟡 Changes recommended', '### 🔴 Blocking issues found')
+                self.attest_final(payload)
                 red = self.use_readback(payload, criteria)
                 self.assertEqual((red['outcome'], len(red['open_blockers'])), (expected, int(priority == 'P2')))
 
@@ -407,6 +426,7 @@ class ImmutableScopeTests(unittest.TestCase):
         body = payload['summary']['body']
         headline = body.split('Factory evidence v1: ', 1)[0]
         payload['summary']['body'] = headline + typed + '\n' + body.splitlines()[-1]
+        self.attest_final(payload)
 
     def test_selected_context_must_cite_an_exact_changed_locus(self):
         payload, criteria = self.publication_input()
@@ -420,6 +440,7 @@ class ImmutableScopeTests(unittest.TestCase):
         payload, criteria = self.publication_input()
         self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'pass')
         payload['files'][0]['patch'] = '@@ -2 +2 @@\n-limit = 4\n+limit = 10'
+        self.attest_final(payload)
         self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'pass')
         payload['files'][0]['changes'] = 3
         self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'incomplete')
@@ -503,6 +524,7 @@ class ImmutableScopeTests(unittest.TestCase):
                 self.assertEqual((verified['outcome'], len(verified['open_blockers'])), ('blocked', 1))
                 missing = deepcopy(payload)
                 missing['summary']['body'] = missing['summary']['body'].replace('Factory evidence v1: ', 'Prose: ')
+                self.attest_final(missing)
                 partial = self.use_readback(missing, criteria)
                 self.assertEqual((partial['outcome'], len(partial['open_blockers'])), ('incomplete', 1))
                 clean, current_policy = self.publication_input(new_value=5, run=124)
@@ -554,13 +576,13 @@ class ImmutableScopeTests(unittest.TestCase):
         payload['files'][0].update(additions=0, deletions=0, changes=0)
         self.assertEqual(E.evaluate(publication.project(**payload), **criteria)['outcome'], 'incomplete')
 
-    def use_readback(self, payload, criteria, **kwargs):
+    def use_readback(self, payload, criteria, *, git_reader=None, **kwargs):
         review = {key: value for key, value in payload.items() if key not in ('scope', 'source')}
         evaluator = {key: value for key, value in criteria.items() if key not in ('expected', 'inventory')}
-        return readback.evaluate(self.read, **review, **dict(evaluator, **kwargs))
+        return readback.evaluate(git_reader or self.read, **review, **dict(evaluator, **kwargs))
 
-    def sticky_followup(self, previous, priority=None):
-        current, criteria = self.publication_input(priority, new_value=5, run=124, comment=15)
+    def sticky_followup(self, previous, priority=None, new_value=5, **options):
+        current, criteria = self.publication_input(priority, new_value=new_value, run=124, comment=15, **options)
         for row in (current['producer'], current['producer']['terminal'], current['summary'],
                     *current['reviews'], *current['inline']):
             for field in ('started_at', 'completed_at', 'created_at', 'updated_at', 'submitted_at'):
@@ -571,6 +593,7 @@ class ImmutableScopeTests(unittest.TestCase):
         current['producer']['sticky_update'] = dict(
             binding=deepcopy(current['binding']), observed_before='2026-12-16T12:00:40Z',
             previous=[deepcopy(previous['summary'])], current=[deepcopy(current['summary'])])
+        self.attest_final(current)
         return current, criteria
 
     def test_authenticated_sticky_update_preserves_creation_and_can_close_old_blocker(self):
@@ -645,6 +668,156 @@ class ImmutableScopeTests(unittest.TestCase):
                     witness['current'][0]['body'] = prior['body']
                 self.assertEqual(self.use_readback(changed, criteria)['outcome'], 'incomplete')
 
+    def test_current_threads_require_full_assignment_and_preserve_attributed_blockers(self):
+        payload, criteria = self.publication_input('P2')
+        original = deepcopy(payload['producer']['threads'])
+        for field, value in (('base_sha', '0'*40), ('policy_sha256', '0'*64), ('run_id', 999), ('run_attempt', 2)):
+            with self.subTest(field=field):
+                payload['producer']['threads'] = dict(original, binding=dict(original['binding'], **{field: value}))
+                result = self.use_readback(payload, criteria)
+                self.assertEqual((result['outcome'], result['open_blockers']), ('incomplete', []))
+        payload['producer']['threads'] = original
+        payload['reviews'].append(dict(payload['reviews'][0], id=99))
+        self.attest_final(payload)
+        retained = self.use_readback(payload, criteria)
+        self.assertEqual((retained['outcome'], retained['record'], len(retained['provisional_blockers'])),
+                         ('incomplete', None, 1))
+
+    def test_same_head_prior_threads_are_retired_only_with_exact_finalized_history(self):
+        first, first_criteria = self.publication_input('P2')
+        older = self.use_readback(first, first_criteria)
+        self.assertEqual(older['outcome'], 'blocked')
+        current, criteria = self.sticky_followup(first, new_value=10, same_head_new_base=True)
+        self.assertEqual(first['binding']['head_sha'], current['binding']['head_sha'])
+        self.assertNotEqual(first['binding']['base_sha'], current['binding']['base_sha'])
+        self.assertNotEqual(first['binding']['policy_sha256'], current['binding']['policy_sha256'])
+        current['reviews'] = deepcopy(first['reviews'])
+        current['inline'] = deepcopy(first['inline'])
+        threads = current['producer']['threads']
+        threads['prior'] = [dict(binding=deepcopy(first['binding']), completed_at=first['producer']['completed_at'],
+                                 reviews=deepcopy(first['reviews']), inline=deepcopy(first['inline']))]
+        self.attest_final(current)
+        history = dict(history=(older['record'],), history_tip=older['tip'])
+        selected = self.use_readback(current, criteria, **history)
+        self.assertEqual((selected['outcome'], selected['open_blockers']), ('blocked', older['open_blockers']))
+        self.assertEqual(E.parse_json(selected['record'])['evidence']['coverage']['state'], 'complete')
+        self.assertEqual(self.use_readback(current, criteria)['outcome'], 'incomplete')
+        for case in ('wrong-base', 'edited-prior', 'missing-prior', 'competing-new'):
+            with self.subTest(case=case):
+                changed = deepcopy(current)
+                witness = changed['producer']['threads']['prior'][0]
+                if case == 'wrong-base':
+                    witness['binding']['base_sha'] = witness['binding']['workflow_sha'] = '0'*40
+                elif case == 'edited-prior':
+                    for row in (witness['inline'][0], changed['inline'][0]):
+                        row['body'] += '\nChanged after first review.'
+                elif case == 'missing-prior':
+                    changed['producer']['threads']['prior'] = []
+                else:
+                    changed['reviews'].append(dict(changed['reviews'][0], id=99,
+                                                   submitted_at=current['producer']['started_at']))
+                    changed['producer']['threads']['reviews'] = [99]
+                result = self.use_readback(changed, criteria, **history)
+                self.assertEqual((result['outcome'], result['open_blockers']), ('incomplete', older['open_blockers']))
+
+    def test_provisional_result_does_not_reserve_attempt_or_replace_finalized_record(self):
+        payload, criteria = self.publication_input()
+        terminal = payload['producer']['terminal']
+        terminal['status'] = 'in_progress'
+        preview = self.use_readback(payload, criteria)
+        self.assertEqual((preview['outcome'], preview['record'], preview['tip']), ('incomplete', None, E.GENESIS))
+        terminal['status'] = 'completed'
+        complete = self.use_readback(payload, criteria, history_tip=preview['tip'])
+        self.assertEqual(complete['outcome'], 'pass')
+        history = dict(history=(complete['record'],), history_tip=complete['tip'])
+        self.assertEqual(self.use_readback(payload, criteria, **history)['outcome'], 'duplicate')
+        terminal['conclusion'] = 'failure'
+        conflict = self.use_readback(payload, criteria, **history)
+        self.assertEqual((conflict['outcome'], conflict['record'], conflict['tip']),
+                         ('invalid', None, complete['tip']))
+        failed = self.use_readback(payload, criteria)
+        self.assertEqual(failed['outcome'], 'incomplete')
+        self.assertIsNotNone(failed['record'])
+        terminal['conclusion'] = 'success'
+        conflict = self.use_readback(payload, criteria, history=(failed['record'],), history_tip=failed['tip'])
+        self.assertEqual((conflict['outcome'], conflict['record'], conflict['tip']), ('invalid', None, failed['tip']))
+
+    def test_terminal_success_with_unsettled_publication_does_not_consume_attempt(self):
+        full, criteria = self.publication_input()
+        for case in ('no-receipt', 'foreign-receipt', 'missing-thread-selection', 'missing-files',
+                     'missing-patch', 'missing-material-source'):
+            with self.subTest(case=case):
+                delayed = deepcopy(full)
+                reader = self.read
+                if case == 'no-receipt':
+                    del delayed['producer']['publication_final']
+                elif case == 'foreign-receipt':
+                    delayed['producer']['publication_final']['binding']['base_sha'] = '0'*40
+                elif case == 'missing-thread-selection':
+                    del delayed['producer']['threads']
+                    self.attest_final(delayed)
+                elif case == 'missing-files':
+                    delayed['files'] = []
+                    self.attest_final(delayed)
+                elif case == 'missing-patch':
+                    del delayed['files'][0]['patch']
+                    self.attest_final(delayed)
+                else:
+                    absent = full['scope']['source_catalog']['head']['test_timer.py']
+
+                    def reader(*args):
+                        if args[-3:] == ('cat-file', 'blob', absent):
+                            raise scope.ScopeError('Unchanged test source is not yet observed.')
+                        return self.read(*args)
+                pending = self.use_readback(delayed, criteria, git_reader=reader)
+                self.assertEqual((pending['outcome'], pending['record'], pending['tip']),
+                                 ('incomplete', None, E.GENESIS))
+                self.assertEqual(self.use_readback(full, criteria, history_tip=pending['tip'])['outcome'], 'pass')
+
+    def test_delayed_inline_and_unsettled_terminal_failure_preserve_independently_supported_blockers(self):
+        older_payload, older_criteria = self.publication_input('P1')
+        older = self.use_readback(older_payload, older_criteria)
+        full, criteria = self.sticky_followup(older_payload, 'P2')
+        history = dict(history=(older['record'],), history_tip=older['tip'])
+        delayed = deepcopy(full)
+        delayed['inline'] = []
+        self.attest_final(delayed)
+        lost = self.use_readback(delayed, criteria, **history)
+        self.assertEqual((lost['outcome'], lost['record'], lost['tip'], lost['open_blockers']),
+                         ('incomplete', None, older['tip'], older['open_blockers']))
+
+        failed = deepcopy(full)
+        failed['producer']['terminal']['conclusion'] = 'failure'
+        final_receipt = failed['producer'].pop('publication_final')
+        preview = self.use_readback(failed, criteria, **history)
+        self.assertEqual((preview['outcome'], preview['record'], preview['tip'], preview['open_blockers']),
+                         ('incomplete', None, older['tip'], older['open_blockers']))
+        self.assertEqual([r['finding']['priority'] for r in preview['provisional_blockers']], ['P2'])
+
+        complete = self.use_readback(full, criteria, **history)
+        self.assertEqual((complete['outcome'], len(complete['open_blockers'])), ('blocked', 2))
+        committed = dict(history=(older['record'], complete['record']), history_tip=complete['tip'])
+        unverified = self.use_readback(failed, criteria, **committed)
+        self.assertEqual((unverified['outcome'], unverified['record'], unverified['open_blockers']),
+                         ('incomplete', None, complete['open_blockers']))
+        failed['producer']['publication_final'] = final_receipt
+        failure = self.use_readback(failed, criteria, **history)
+        self.assertIsNotNone(failure['record'])
+        self.assertEqual((failure['outcome'], len(failure['open_blockers'])), ('incomplete', 2))
+        conflicting = self.use_readback(failed, criteria, **committed)
+        self.assertEqual((conflicting['outcome'], conflicting['record'], conflicting['tip']),
+                         ('invalid', None, complete['tip']))
+
+    def test_provisional_blockers_are_visible_without_replacing_retained_history(self):
+        first, first_criteria = self.publication_input('P1')
+        older = self.use_readback(first, first_criteria)
+        current, criteria = self.sticky_followup(first, 'P2')
+        current['producer'].pop('terminal')
+        observed = self.use_readback(current, criteria, history=(older['record'],), history_tip=older['tip'])
+        self.assertEqual((observed['outcome'], observed['record'], observed['tip'], observed['open_blockers']),
+                         ('incomplete', None, older['tip'], older['open_blockers']))
+        self.assertEqual([r['finding']['priority'] for r in observed['provisional_blockers']], ['P2'])
+
     def test_readback_retains_blocker_until_independent_fix_on_new_head(self):
         payload, criteria = self.publication_input('P1')
         blocked = self.use_readback(payload, criteria)
@@ -658,6 +831,11 @@ class ImmutableScopeTests(unittest.TestCase):
                    evidence='The current exact source restores the prior timer limit.')
         self.assertEqual(self.use_readback(current, current_policy, verified_resolutions=[fix], **latest)['outcome'],
                          'pass')
+        current['producer']['terminal']['status'] = 'in_progress'
+        provisional = self.use_readback(current, current_policy, verified_resolutions=[fix], **latest)
+        self.assertEqual((provisional['outcome'], provisional['record'], provisional['open_blockers']),
+                         ('incomplete', None, blocked['open_blockers']))
+        current['producer']['terminal']['status'] = 'completed'
         current['producer']['terminal']['conclusion'] = 'failure'
         held = self.use_readback(current, current_policy, verified_resolutions=[fix], **latest)
         self.assertEqual((held['outcome'], len(held['open_blockers'])), ('incomplete', 1))
