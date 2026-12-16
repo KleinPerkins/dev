@@ -4,7 +4,7 @@ import re
 
 import review_evidence as E
 from native_review_diff import loci
-from native_review_material import CLEAN_VERDICT, assess, brief, material_request
+from native_review_material import CLEAN_VERDICT, assess, brief, covers_changes, material_request
 from native_review_scope import need, path
 
 
@@ -14,6 +14,7 @@ INLINE_OWNER = '<!-- factory-pr-inline-comment: run-type=droid-review -->'
 PRIORITY = {'P0': 'critical', 'P1': 'major', 'P2': 'material', 'P3': 'minor'}
 PASSES = {'candidates', 'validator'}
 OPEN = re.compile(r'\*\*(\d+) open findings?\*\*(?: · `P[0-3]: \d+`)*\Z')
+PARENT_COUNT = r'\*\*Droid found ([1-9]\d*) issues?\*\* \(([1-9]\d* P[0-3](?:, [1-9]\d* P[0-3])*)\)'
 LINK = re.compile(r'- \[([^\n]+)\]\((https://github\.com/[^)\n]+#discussion_r\d+)\)\Z')
 VERDICTS = {'### 🟡 Changes recommended', '### 🔴 Blocking issues found'}
 ESCAPE = re.compile(r'([\\`*_\[\]{}()|#!>~])')
@@ -64,8 +65,9 @@ def _finding(wrapped, inline, parent, sticky, h, trigger, actor, patches, begin,
     url = f"{prefix}#discussion_r{row['id']}"
     part = patches.get(name, {}).get((side, line))
     parent_lines = [line for line in body(parent).splitlines() if line.strip()]
-    parent_lead = re.compile(r'\*\*Droid found [1-9]\d* issues?\*\* \([1-9]\d* P[0-3](?:, [1-9]\d* P[0-3])*\) in `'
-                             + h[:7] + r'`\. \[Summary\]\(' + re.escape(sticky['html_url']) + r'\)\Z')
+    declaration = (re.fullmatch(PARENT_COUNT + r' in `' + h[:7] + r'`\. \[Summary\]\('
+                                + re.escape(sticky['html_url']) + r'\)', parent_lines[1])
+                   if len(parent_lines) == 2 else None)
     need(part is not None and side in ('RIGHT', 'LEFT') and E._positive(line)
          and exact_actor(row, actor) and exact_actor(parent, actor)
          and row.get('pull_request_url') == trigger['api_url']
@@ -73,7 +75,7 @@ def _finding(wrapped, inline, parent, sticky, h, trigger, actor, patches, begin,
          and parent.get('state') == 'COMMENTED'
          and parent.get('html_url') == f"{prefix}#pullrequestreview-{parent['id']}"
          and len(parent_lines) == 2 and parent_lines[0] == f'<!-- droid-review:v1 head={h} -->'
-         and parent_lead.fullmatch(parent_lines[1])
+         and declaration is not None
          and begin <= E._time(row['created_at']) <= E._time(row['updated_at']) <= end
          and begin <= E._time(parent['submitted_at']) <= end
          and row['original_line'] == line == detail.get('line')
@@ -100,7 +102,7 @@ def _finding(wrapped, inline, parent, sticky, h, trigger, actor, patches, begin,
                    title=detail['title'], source_ref=url,
                    combined_detail={field: detail[field] for field in ('body', 'why', 'verification')})
     E._finding(finding)
-    return finding, parent['id']
+    return finding, parent['id'], declaration.groups()
 
 
 def review_input_digest(binding, scope, brief_text, material):
@@ -130,7 +132,7 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
     api = f'https://api.github.com/repos/{repo}'
     manifest = scope['paths']
     inventory = sorted(row['path'] for row in manifest)
-    accepted_citations = material_request(material, inventory)
+    accepted_citations = material_request(material)
     input_digest = review_input_digest(binding, scope, brief_text, material)
     need((scope['head_sha'], scope['base_sha']) == (h, b)
          and E.digest(scope['trusted_instructions'].encode()) == binding['instructions_sha256']
@@ -179,14 +181,14 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
     parents, comments = index(reviews), index(inline)
     parents = {key: row for key, row in parents.items() if row.get('commit_id') == h and exact_actor(row, actor)}
     comments = {key: row for key, row in comments.items() if row.get('commit_id') == h and exact_actor(row, actor)}
-    findings, linked, parent_ids = [], set(), set()
+    findings, linked, parent_claims, parent_severity = [], set(), {}, {}
     finding_keys = set()
     trigger = {'url': pr_url, 'api_url': f'{api}/pulls/{pr}',
                'identity': (binding['repository_id'], pr, binding['pr_node_id'])}
     for wrapped in state['findings']:
         try:
-            found, parent_id = _finding(wrapped, comments, parents, summary, h, trigger, actor, patches, begin,
-                                        updated, scope['source_catalog'])
+            found, parent_id, claim = _finding(wrapped, comments, parents, summary, h, trigger, actor, patches,
+                                               begin, updated, scope['source_catalog'])
             finding_key = found['id']
             need(found['source_ref'] not in linked and finding_key not in finding_keys, 'duplicate inline finding')
         except (KeyError, TypeError, ValueError, IndexError, AttributeError):
@@ -195,7 +197,14 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
             findings.append(found)
             linked.add(found['source_ref'])
             finding_keys.add(finding_key)
-            parent_ids.add(parent_id)
+            parent_claims[parent_id] = claim
+            parent_severity.setdefault(parent_id, Counter())[found['source_label']] += 1
+    for parent_id, levels in parent_severity.items():
+        claimed_total, claimed_levels = parent_claims[parent_id]
+        parts = claimed_levels.split(', ')
+        if claimed_total != str(sum(levels.values())) or len(parts) != len(levels) or set(parts) != {
+                f'{count} {level}' for level, count in levels.items()}:
+            gaps.append('A parent review disagrees with its attributed inline finding count or severity.')
     visible = lines[2:-1]
     links = [(m[1], m[2]) for line in visible if (m := LINK.fullmatch(line))]
     counts = [line for line in visible if OPEN.fullmatch(line)]
@@ -210,16 +219,19 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
             f' · `{level}: {severity[level]}`' for level in PRIORITY if severity[level])
         expected_links = {(rendered(row['title']), row['source_ref']) for row in findings}
         if (not visible or visible[0] not in VERDICTS or sum(line in VERDICTS for line in visible) != 1
-                or any(line == CLEAN_VERDICT for line in visible)
+                or any(line == CLEAN_VERDICT or line == lead or line.startswith(lead + ' ') for line in visible)
                 or set(links) != expected_links or len(links) != len(expected_links) or counts != [expected_count]):
             gaps.append('Visible findings do not match the selected inline findings.')
     elif not clean or links or counts:
         gaps.append('Explicit current-head clean assessment is missing.')
-    if set(parents) != parent_ids or len(comments) != len(findings):
+    if set(parents) != set(parent_claims) or len(comments) != len(findings):
         gaps.append('Current publication contains unaccounted inline or parent reviews.')
     prose = [line for line in visible if line not in VERDICTS and not LINK.fullmatch(line)
              and not OPEN.fullmatch(line)]
-    material_gaps, notes = assess(accepted_citations, '\n'.join(prose), source, h)
+    material_gaps, notes = assess(accepted_citations, '\n'.join(prose), source,
+                                  clean_lead=lead if clean and not state['findings'] else None)
+    if not covers_changes(notes, manifest, patches):
+        gaps.append('Published context lacks an exact changed locus or pure-rename destination citation.')
     gaps = list(dict.fromkeys(gaps + material_gaps))
     need(type(verified_resolutions) in (tuple, list) and len(verified_resolutions) <= E.MAX_REPORT_ROWS,
          'malformed verified resolution input')

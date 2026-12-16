@@ -16,7 +16,7 @@ def bounded_text(value, limit):
     return type(value) is str and 0 < len(value) <= limit and value.strip() == value and value.isprintable()
 
 
-def material_request(rows, inventory):
+def material_request(rows):
     require(type(rows) is list and 2 <= len(rows) <= 32, 'explicit bounded context and test material required')
     for row in rows:
         require(type(row) is dict and row.keys() == CITATION and row['kind'] in ('context', 'test')
@@ -26,10 +26,30 @@ def material_request(rows, inventory):
         require(all(bounded_text(row[key], 400) for key in ('criterion', 'source_line')),
                 'invalid checked material text')
     keys = {evidence.canonical(row) for row in rows}
-    require(len(keys) == len(rows)
-            and set(inventory) <= {row['path'] for row in rows if row['kind'] == 'context'},
-            'selected context must uniquely cover the complete changed inventory')
+    require(len(keys) == len(rows), 'selected material must be unique')
     return {evidence.canonical(row): row['criterion'] for row in rows}
+
+
+def covers_changes(rows, manifest, patches):
+    context = {(row['at'], row['path'], row['line']) for row in rows if row['kind'] == 'context'}
+    for changed in manifest:
+        name = changed['path']
+        loci = patches.get(name)
+        if loci and any(('base' if side == 'LEFT' else 'head', path, line) in context
+                        for (side, line), path in loci.items()):
+            continue
+        if (loci == {} and changed['change'] == 'R' and changed['old_blob'] == changed['new_blob']
+                and any(at == 'head' and path == name for at, path, _ in context)):
+            continue
+        return False
+    return True
+
+
+def encode_assessment(record):
+    # Stock Markdown collapses runs of spaces before escaping; compact JSON has
+    # no runs outside string values, so escape the runs before rendering.
+    wire = re.sub(r' {2,}', lambda match: r'\u0020' * len(match[0]), evidence.canonical(record).decode())
+    return TYPED + wire
 
 
 def brief(text, rows):
@@ -53,13 +73,11 @@ def brief(text, rows):
                     for criterion in criteria), 'each brief criterion needs explicit source and test material')
 
 
-def assess(accepted_citations, visible, source, head_sha):
+def assess(accepted_citations, visible, source, *, clean_lead=None):
     """Bind typed inspection and limitations with no free-form coverage claims."""
-    lead = f'No issues found in `{head_sha[:7]}`.'
     lines = [line for line in visible.splitlines() if line != CLEAN_VERDICT]
-    prefixes = [index for index, line in enumerate(lines) if line == lead or line.startswith(lead + ' ')]
-    if prefixes == [0]:
-        lines[0] = lines[0][len(lead):].lstrip()
+    if clean_lead and lines and (lines[0] == clean_lead or lines[0].startswith(clean_lead + ' ')):
+        lines[0] = lines[0][len(clean_lead):].lstrip()
     lines = [line for line in lines if line]
     try:
         require(len(lines) == 1 and lines[0].startswith(TYPED), 'missing explicit typed source assessment')

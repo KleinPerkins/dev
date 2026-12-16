@@ -9,12 +9,17 @@ approve, merge, publish outside the assigned PR, or rely on another review.
 Inspect the entire immutable change and the unchanged definitions, callers,
 tests, policy and configuration needed to understand its affected behavior.
 For each assessed behavior, cite the exact changed source and relevant
-unchanged context from the assigned revisions. Distinguish inspected tests
+unchanged context from the assigned revisions. Each changed file needs a
+source citation to an added head line or deleted comparison-base line. For a
+pure rename with identical blobs, cite the head path and its exact source.
+Distinguish inspected tests
 from checks independently run outside the reviewer. If material source,
 context or a relevant test was unavailable, describe the gap explicitly.
 
 In the visible summary, use one `Factory evidence v1: ` line followed by
-JSON containing `checks` and `limitations`. Each check has `criterion`, `kind` (`context` or
+JSON containing `checks` and `limitations`. In JSON string values, encode each
+space in a run of repeated spaces as `\u0020` so stock Markdown cannot collapse
+significant whitespace. Each check has `criterion`, `kind` (`context` or
 `test`), `at` (`base` for comparison merge base or `head`), `path`, `line`,
 `source_line`, and `status`. Use `inspected` for source context and
 `inspected-not-run` for tests. Record each gap with `criterion` and `reason`:

@@ -22,6 +22,7 @@ sys.modules['native_review_scope'] = scope
 for module in ('review_evidence', 'native_review_diff', 'native_review_material'):
     sys.modules[module] = load(module)
 E = sys.modules['review_evidence']
+material_codec = sys.modules['native_review_material']
 publication = load('native_review_publication')
 sys.modules['native_review_publication'] = publication
 readback = load('native_review_readback')
@@ -112,7 +113,7 @@ class ImmutableScopeTests(unittest.TestCase):
             scope.discover(self.read, 'HEAD', bad)
 
     def publication_input(self, priority=None, new_value=10, run=123, optional=False, moved=False, comment=11,
-                          function=None, passed_source=False):
+                          function=None, passed_source=False, repeated_space=False, pure_rename=False):
         first = '# The documented timeout is five seconds.\n'
         extra = '# A separate annotation.\n' if moved else ''
         changed_line = 3 if moved or function else 2
@@ -120,9 +121,16 @@ class ImmutableScopeTests(unittest.TestCase):
         new = (first + f'def {function}():\n    limit = {new_value}\n' if function
                else extra + first + f'limit = {new_value}\n')
         assertion = 'assert status == "passed"\n' if passed_source else 'assert configured_limit() == 5\n'
-        data = {scope.INSTRUCTIONS: b'Trusted instructions\n', 'timer.py': old.encode(),
+        if repeated_space:
+            assertion = 'assert value == "two  spaces"\n'
+        old_path = 'old_timer.py' if pure_rename else 'timer.py'
+        data = {scope.INSTRUCTIONS: b'Trusted instructions\n', old_path: old.encode(),
                 'test_timer.py': assertion.encode()}
         base = self.commit(data)
+        if pure_rename:
+            del data[old_path]
+            new = old
+            new_value = 4
         head = self.commit(dict(data, **{'timer.py': new.encode()}), base, message=f'Fixture attempt {run}')
         plan = scope.discover(self.read, base, head)
         policy = dict(scope_sha256='1'*64, max_age_seconds=3600, required_passes=['candidates', 'validator'],
@@ -156,7 +164,7 @@ class ImmutableScopeTests(unittest.TestCase):
         producer['pass_input_sha256'] = dict.fromkeys(publication.PASSES, input_hash)
         covered = dict(checks=[dict(material[0], status='inspected'),
                                dict(material[1], status='inspected-not-run')], limitations=[])
-        evidence = publication.rendered('Factory evidence v1: ' + E.canonical(covered).decode())
+        evidence = publication.rendered(material_codec.encode_assessment(covered))
         state = dict(head=head, base=base, reviewed=[head], findings=[])
         head_line = [publication.CLEAN_VERDICT, f'No issues found in `{head[:7]}`. ' + evidence]
         comments, parents = [], []
@@ -195,6 +203,9 @@ class ImmutableScopeTests(unittest.TestCase):
         added = 2 if moved or function else 1
         files = [dict(filename='timer.py', status='modified', additions=added, deletions=1, changes=added+1,
                       patch='\n'.join(patch), sha=plan['paths'][0]['new_blob'])]
+        if pure_rename:
+            files[0].update(status='renamed', previous_filename=old_path, additions=0, deletions=0, changes=0)
+            del files[0]['patch']
         kwargs = dict(binding=binding, scope=plan, producer=producer, summary=summary, reviews=parents,
                       inline=comments, files=files, material=material, brief_text=brief,
                       source=lambda at, p: scope.context(self.read, head if at == 'head' else base, p),
@@ -264,6 +275,70 @@ class ImmutableScopeTests(unittest.TestCase):
                 publication.PASSES, publication.review_input_digest(changed['binding'], changed['scope'], brief,
                                                                    changed['material']))
             self.assertEqual(self.use_readback(changed, criteria)['outcome'], 'incomplete')
+
+    def test_parent_summary_must_agree_with_corroborated_findings(self):
+        payload, criteria = self.publication_input('P3')
+        original = payload['reviews'][0]['body']
+        self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'pass')
+        for parent_text in (original.replace('1 P3', '1 P1'),
+                            original.replace('found 1 issue', 'found 2 issues'),
+                            original.replace('1 P3', '1 P3, 1 P3')):
+            with self.subTest(parent_text=parent_text):
+                payload['reviews'][0]['body'] = parent_text
+                self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'incomplete')
+        blocking, criteria = self.publication_input('P2')
+        parent = blocking['reviews'][0]
+        parent['body'] = parent['body'].replace('1 P2', '1 P3')
+        got = self.use_readback(blocking, criteria)
+        self.assertEqual((got['outcome'], len(got['open_blockers'])), ('incomplete', 1))
+
+    def test_findings_cannot_also_have_a_clean_summary_lead(self):
+        for priority in ('P2', 'P3'):
+            payload, criteria = self.publication_input(priority)
+            sha = payload['binding']['head_sha']
+            for whitespace in (' ', '\n'):
+                with self.subTest(priority=priority, whitespace=whitespace):
+                    broken = deepcopy(payload)
+                    broken['summary']['body'] = payload['summary']['body'].replace(
+                        'Factory evidence v1: ', f'No issues found in `{sha[:7]}`.{whitespace}Factory evidence v1: ')
+                    result = self.use_readback(broken, criteria)
+                    self.assertEqual((result['outcome'], len(result['open_blockers'])),
+                                     ('incomplete', int(priority == 'P2')))
+
+    def republish_material(self, payload, **citation):
+        payload['material'][0].update(citation)
+        material = payload['material']
+        payload['producer']['pass_input_sha256'] = dict.fromkeys(
+            publication.PASSES, publication.review_input_digest(payload['binding'], payload['scope'],
+                                                               payload['brief_text'], material))
+        record = dict(checks=[dict(material[0], status='inspected'),
+                              dict(material[1], status='inspected-not-run')], limitations=[])
+        typed = publication.rendered(material_codec.encode_assessment(record))
+        body = payload['summary']['body']
+        headline = body.split('Factory evidence v1: ', 1)[0]
+        payload['summary']['body'] = headline + typed + '\n' + body.splitlines()[-1]
+
+    def test_selected_context_must_cite_an_exact_changed_locus(self):
+        payload, criteria = self.publication_input()
+        self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'pass')
+        self.republish_material(payload, at='base', line=2, source_line='limit = 4')
+        self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'pass')
+        self.republish_material(payload, at='head', line=1, source_line='# The documented timeout is five seconds.')
+        self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'incomplete')
+
+    def test_pure_rename_cites_exact_destination_source(self):
+        payload, criteria = self.publication_input(pure_rename=True)
+        self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'pass')
+        self.republish_material(payload, at='base', path='old_timer.py')
+        self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'incomplete')
+
+    def test_stock_transport_preserves_significant_json_string_whitespace(self):
+        payload, criteria = self.publication_input(repeated_space=True)
+        self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'pass')
+        original = payload['summary']['body']
+        payload['summary']['body'] = original.replace(r'two\\u0020\\u0020spaces', 'two spaces')
+        self.assertNotEqual(payload['summary']['body'], original)
+        self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'incomplete')
 
     def test_optional_annotation_preserves_only_corroborated_blockers(self):
         for priority in ('P0', 'P1', 'P2'):
