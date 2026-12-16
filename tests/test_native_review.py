@@ -21,6 +21,7 @@ sys.modules['native_review_scope'] = scope
 for module in ('review_evidence', 'native_review_diff', 'native_review_material'):
     sys.modules[module] = load(module)
 E = sys.modules['review_evidence']
+diff = sys.modules['native_review_diff']
 material_codec = sys.modules['native_review_material']
 publication = load('native_review_publication')
 sys.modules['native_review_publication'] = publication
@@ -102,6 +103,26 @@ class ImmutableScopeTests(unittest.TestCase):
         rename = plan['paths'][2]
         self.assertEqual(rename['old_blob'], rename['new_blob'])
         self.assertEqual(scope.blob(self.read, rename['new_blob']), 'value = 3\n')
+        self.assertEqual(plan['untrusted_diff'].encode(),
+                         self.read('--no-replace-objects', 'diff', *scope.DIFF_OPTIONS,
+                                   '--binary', '--find-renames', parent, head, '--'))
+        self.assertEqual(plan['patches'], {
+            scope.INSTRUCTIONS: '@@ -1 +1 @@\n-Trusted base instructions\n+Untrusted candidate instructions',
+            'add.py': '@@ -0,0 +1,2 @@\n+def active():\n+    return 2',
+            'new.py': '',
+            'retired.py': '@@ -1,2 +0,0 @@\n-def obsolete():\n-    return 1',
+        })
+
+    def test_git_patch_sections_follow_raw_paths_without_parsing_display_names(self):
+        data = {scope.INSTRUCTIONS: b'Guide\n', 'a b.py': b'value = 1\n', 'tré.py': b'value = 2\n'}
+        base = self.commit(data)
+        data.update({'a b.py': b'value = 3\n', 'tré.py': b'value = 4\n'})
+        head = self.commit(data, base)
+        plan = scope.discover(self.read, base, head)
+        self.assertEqual(plan['patches'], {
+            'a b.py': '@@ -1 +1 @@\n-value = 1\n+value = 3',
+            'tré.py': '@@ -1 +1 @@\n-value = 2\n+value = 4',
+        })
 
     def test_real_binary_change_and_ambiguous_revision_hold(self):
         _, base, _ = self.inputs()
@@ -234,6 +255,23 @@ class ImmutableScopeTests(unittest.TestCase):
         payload['summary']['body'] = payload['summary']['body'].replace(publication.CLEAN_VERDICT, '### Changes')
         self.assertEqual(E.evaluate(publication.project(**payload), **criteria)['outcome'], 'incomplete')
 
+    def test_producer_completion_and_publication_each_use_their_own_clock(self):
+        payload, criteria = self.publication_input()
+        for completion, outcome in (
+            ('2026-12-16T12:00:02Z', 'incomplete'),  # Summary update follows completion.
+            ('2026-12-16T12:00:10Z', 'pass'),
+            ('2026-12-16T12:00:11Z', 'invalid'),
+            ('2026-12-16T12:00:10', 'incomplete'),  # Completion lacks a time zone.
+            ('2026-12-16T12:00:03Z', 'pass'),
+        ):
+            with self.subTest(completion=completion):
+                payload['producer']['completed_at'] = completion
+                self.assertEqual(self.use_readback(payload, criteria)['outcome'], outcome)
+        payload['producer']['completed_at'] = criteria['now']
+        projected = E.parse_json(publication.project(**payload))
+        self.assertEqual(projected['completed_at'], criteria['now'])
+        self.assertEqual(projected['extensions']['publication']['updated_at'], payload['summary']['updated_at'])
+
     def test_typed_stock_assessment_distinguishes_source_literal_from_unverifiable_prose(self):
         payload, criteria = self.publication_input(passed_source=True)
         body = payload['summary']['body']
@@ -344,6 +382,34 @@ class ImmutableScopeTests(unittest.TestCase):
         self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'pass')
         self.republish_material(payload, at='head', line=1, source_line='# The documented timeout is five seconds.')
         self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'incomplete')
+
+    def test_provider_context_width_may_differ_when_changed_coordinates_agree(self):
+        payload, criteria = self.publication_input()
+        self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'pass')
+        payload['files'][0]['patch'] = '@@ -2 +2 @@\n-limit = 4\n+limit = 10'
+        self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'pass')
+        payload['files'][0]['changes'] = 3
+        self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'incomplete')
+
+    def test_equivalent_blobs_do_not_prove_different_patch_coordinates(self):
+        data = {scope.INSTRUCTIONS: b'Guide\n', 'count.py': b'n = 1\nn = 1\n'}
+        base = self.commit(data)
+        data['count.py'] = b'n = 1\n'
+        head = self.commit(data, base)
+        canonical = scope.discover(self.read, base, head)['patches']['count.py']
+        row = dict(filename='count.py', status='modified', additions=0, deletions=1, changes=1, patch=canonical)
+        def source(at, filename):
+            return scope.context(self.read, {'base': base, 'head': head}[at], filename)
+        self.assertEqual(diff.loci(row, source, canonical), {('LEFT', 2): 'count.py'})
+        row['patch'] = '@@ -1 +0,0 @@\n-n = 1'
+        with self.assertRaisesRegex(scope.ScopeError, 'loci differ'):
+            diff.loci(row, source, canonical)
+
+    def test_publication_holds_when_exact_git_patch_is_unavailable(self):
+        payload, criteria = self.publication_input()
+        payload['scope']['patches'] = {}
+        result = E.evaluate(publication.project(**payload), **criteria)
+        self.assertEqual(result['outcome'], 'incomplete')
 
     def test_changed_loci_count_only_physical_git_lines(self):
         for separator in ('\f', '\r', '\u2028'):

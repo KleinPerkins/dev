@@ -13,7 +13,7 @@ def git_lines(text):
     return lines[:-1] if lines[-1] == '' else lines
 
 
-def loci(row, source):
+def loci(row, source, git_patch):
     name, status = path(row['filename']), row.get('status')
     old = path(row['previous_filename']) if status == 'renamed' else name
     patch = row.get('patch', '')
@@ -24,8 +24,18 @@ def loci(row, source):
             and expected[2] == sum(expected[:2]), 'invalid changed-file totals')
     old_text = '' if status == 'added' else source('base', old)
     new_text = '' if status == 'removed' else source('head', name)
+    require(bool(patch) or (status == 'renamed' and old_text == new_text), 'textual diff is missing')
+    provider = changed(patch, old_text, new_text)
+    canonical = provider if patch == git_patch else changed(git_patch, old_text, new_text)
+    require(provider == canonical, 'publication loci differ from the independent Git diff')
+    require(expected[:2] == [sum(side == tag for side, _ in canonical) for tag in ('LEFT', 'RIGHT')],
+            'publication totals differ from the independent Git diff')
+    return {locus: old if locus[0] == 'LEFT' else name for locus in canonical}
+
+
+def changed(patch, old_text, new_text):
     old_lines, new_lines = git_lines(old_text), git_lines(new_text)
-    seen, position, remaining, totals = {}, [1, 1], [0, 0], [0, 0]
+    seen, position, remaining = set(), [1, 1], [0, 0]
     marker_allowed = False
     had_eof_marker = False
     for line in patch.split('\n') if patch else ():
@@ -54,14 +64,12 @@ def loci(row, source):
                 require(remaining[i] > 0 and 0 < n <= len(selected) and selected[n-1] == line[1:],
                         'diff line differs from exact source')
                 if line[0] == prefix:
-                    seen[(side, n)] = old if i == 0 else name
+                    seen.add((side, n))
                 position[i] += 1
                 remaining[i] -= 1
-                totals[i] += int(line[0] == prefix)
         marker_allowed = True
-    require(remaining == [0, 0] and totals == expected[:2], 'incomplete diff')
+    require(remaining == [0, 0], 'incomplete diff')
     require(old_lines[position[0]-1:] == new_lines[position[1]-1:], 'diff omits source changes after the final hunk')
     require(had_eof_marker or not (old_text and new_text and old_text.endswith('\n') != new_text.endswith('\n')),
             'diff omits an end-of-file newline change')
-    require(bool(patch) or (status == 'renamed' and old_text == new_text), 'textual diff is missing')
     return seen

@@ -176,7 +176,7 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
             need(row.get('status') == {'A': 'added', 'D': 'removed', 'M': 'modified', 'R': 'renamed'}[item['change']]
                  and row.get('previous_filename') == item['previous_path']
                  and row['sha'] == (item['new_blob'] or item['old_blob']), 'changed file differs')
-            patches[item['path']] = loci(row, source)
+            patches[item['path']] = loci(row, source, scope['patches'][item['path']])
         except (KeyError, TypeError, ValueError):
             gaps.append('A changed patch differs from the complete immutable source.')
     parents, comments = index(reviews), index(inline)
@@ -242,12 +242,13 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
         E._resolution(fix)
         need(fix['head_sha'] == h, 'verified resolution does not belong to the selected head')
     return E.canonical(dict(
-        schema=E.SCHEMA, binding=binding, started_at=producer['started_at'], completed_at=summary['updated_at'],
+        schema=E.SCHEMA, binding=binding, started_at=producer['started_at'], completed_at=producer['completed_at'],
         source_ref=summary['html_url'], status='partial' if gaps else 'completed',
         coverage=dict(state='incomplete' if gaps else 'complete', limitations=gaps),
         requested=requested, observed=producer.get('observed', []), findings=findings,
         resolutions=[] if gaps else list(verified_resolutions),
         extensions={'publication': {'summary_id': summary['id'], 'body_sha256': E.digest(body(summary).encode()),
+                                    'created_at': summary['created_at'], 'updated_at': summary['updated_at'],
                                     'diff_sha256': scope['diff_sha256'], 'review_input_sha256': input_digest,
                                     'assessment': notes}},
     ))

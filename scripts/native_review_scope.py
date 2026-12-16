@@ -84,10 +84,10 @@ def discover(git, base, head):
          'exact distinct base and head commits required')
     common = git('--no-replace-objects', 'merge-base', '--all', base, head).strip().decode()
     need(OID.fullmatch(common), 'cannot identify one merge base')
-    raw = git('--no-replace-objects', 'diff', *DIFF_OPTIONS, '--raw', '-z', '--no-abbrev',
-              '--find-renames', common, head, '--')
+    raw, boundary, diff = git('--no-replace-objects', 'diff', *DIFF_OPTIONS, '--raw', '-z', '--no-abbrev',
+                              '--binary', '--find-renames', common, head, '--').partition(b'\0\0')
     fields = raw.split(b'\0')
-    need(fields.pop() == b'' and 0 < len(fields) <= 3 * MAX_FILES, 'empty or oversized review inventory')
+    need(boundary and 0 < len(fields) <= 3 * MAX_FILES, 'empty or oversized review inventory')
     entries, seen = [], set()
     fields = iter(fields)
     for record in fields:
@@ -108,15 +108,21 @@ def discover(git, base, head):
                         'old_blob': None if old_oid == ZERO else old_oid.decode(),
                         'new_blob': None if new_oid == ZERO else new_oid.decode(),
                         'change': chr(code[0])})
-    diff = git('--no-replace-objects', 'diff', *DIFF_OPTIONS, '--binary', '--find-renames', common, head, '--')
     need(0 < len(diff) <= MAX_BLOB and not re.search(
         rb'^(?:GIT binary patch|Binary files .+ differ)$', diff, re.MULTILINE),
         'empty, binary, or oversized review diff')
+    # Git emits raw records and patch sections in the order of the same diff queue.
+    headers, *sections = re.split(rb'^diff --git ', diff, flags=re.MULTILINE)
+    need(not headers and len(sections) == len(entries), 'patch sections differ from Git inventory')
+    patches = {}
+    for item, section in zip(entries, sections):
+        _, marker, patch = section.partition(b'\n@@ ')
+        patches[item['path']] = ((marker[1:] + patch).removesuffix(b'\n')).decode('utf-8')
     instructions = context(git, base, INSTRUCTIONS)
     need(instructions.strip(), 'trusted review instructions are empty')
     return {
         'base_sha': base, 'head_sha': head, 'merge_base_sha': common,
         'diff_sha256': sha256(diff).hexdigest(), 'paths': sorted(entries, key=lambda row: row['path']),
         'source_catalog': {'base': catalog(git, common), 'head': catalog(git, head)},
-        'trusted_instructions': instructions, 'untrusted_diff': diff.decode('utf-8'),
+        'trusted_instructions': instructions, 'untrusted_diff': diff.decode('utf-8'), 'patches': patches,
     }

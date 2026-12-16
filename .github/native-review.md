@@ -10,11 +10,11 @@ Inspect the entire immutable change and the unchanged definitions, callers,
 tests, policy and configuration needed to understand its affected behavior.
 For each assessed behavior, cite the exact changed source and relevant
 unchanged context from the assigned revisions. Each changed file needs a
-source citation to an added head line or deleted comparison-base line. Use
-Git physical line numbers, which count only LF separators. For a
-pure rename with identical blobs, cite the head path and its exact source.
-Distinguish inspected tests
-from checks independently run outside the reviewer. If material source,
+source citation to an added head line or deleted comparison-base line in the
+independent Git diff. Use Git physical line numbers, which count only LF
+separators. For a pure rename with identical blobs, cite the head path and its
+exact source. Distinguish inspected tests from checks independently run
+outside the reviewer. If material source,
 context or a relevant test was unavailable, describe the gap explicitly.
 
 In the visible summary, use one `Factory evidence v1: ` line followed by
