@@ -10,6 +10,7 @@ from native_review_scope import need, path
 
 ACTION_SHA = '035954f0d86a72304d87a75a8625aa34699e1274'
 SUMMARY = '<!-- droid-review-summary:v1 -->'
+COMPLETION = re.compile(r'<!-- droid-review-completed:v1 head=([0-9a-f]{40}) run=[1-9][0-9]* attempt=1 -->')
 INLINE_OWNER = '<!-- factory-pr-inline-comment: run-type=droid-review -->'
 PRIORITY = {'P0': 'critical', 'P1': 'major', 'P2': 'material', 'P3': 'minor'}
 PASSES = {'candidates', 'validator'}
@@ -42,7 +43,9 @@ def body(row):
 
 
 def exact_actor(row, actor):
-    return isinstance(row.get('user'), dict) and row['user'].get('id') == actor and row['user'].get('type') == 'Bot'
+    user = row.get('user')
+    return (type(user) is dict and type(user.get('id')) is int
+            and user['id'] == actor and user.get('type') == 'Bot')
 
 
 def index(rows):
@@ -137,11 +140,42 @@ def terminal_status(producer, binding, end):
             'timed_out': 'interrupted', 'skipped': 'skipped'}.get(conclusion, 'unknown')
 
 
+def sticky_origin(witness, binding, summary, actor, begin, posted, marker_end):
+    need(type(witness) is dict and witness.keys() == {'binding', 'observed_before', 'previous', 'current'},
+         'missing independently observed sticky selection')
+    E._binding(witness['binding'])
+    current = witness['current']
+    need(witness['binding'] == binding and type(current) is list and len(current) == 1
+         and type(current[0]) is dict and E._positive(current[0].get('id')) and current[0] == summary
+         and exact_actor(current[0], actor)
+         and type(witness['previous']) is list and len(witness['previous']) == 1,
+         'sticky selection is ambiguous or is not bound to the exact attempt')
+    prior = witness['previous'][0]
+    need(type(prior) is dict and E._positive(prior.get('id')) and prior['id'] == summary['id']
+         and exact_actor(prior, actor)
+         and prior['issue_url'] == summary['issue_url'] and prior['html_url'] == summary['html_url']
+         and E._time(prior['created_at']) == posted
+         and posted <= E._time(prior['updated_at']) <= E._time(witness['observed_before']) < begin,
+         'previous sticky identity or observation differs')
+    original = body(prior)
+    lines = [line for line in original.splitlines() if line.strip()]
+    end = COMPLETION.fullmatch(lines[-1]) if len(lines) >= 4 else None
+    need(end is not None and lines[0] == SUMMARY and lines[-1] != marker_end
+         and sum(COMPLETION.fullmatch(line) is not None for line in lines) == 1,
+         'previous sticky publication is not independently distinguishable')
+    state = marker(lines[1], 'droid-review-state:v1')
+    need(state.get('head') == end[1] and state.get('reviewed') == [end[1]] and E._hex(state.get('base'), 40),
+         'previous sticky state disagrees with its completion')
+    return {'body_sha256': E.digest(original.encode()), 'updated_at': prior['updated_at'],
+            'observed_at': witness['observed_before']}
+
+
 def project(*, binding, scope, producer, summary, reviews, inline, files, brief_text, material, source, requested,
             verified_resolutions=()):
     """`producer`, `binding`, and `scope` must come from protected independent readers.
 
     `producer['terminal']` is the independently observed run outcome, not publication content.
+    `producer['sticky_update']` binds unique authenticated before and current selections to this run.
     `source(at, path)` supplies merge-base or head Git blob bytes decoded as text.
     No transport, authority claims, acknowledgment, or merge action happens here.
     """
@@ -174,13 +208,19 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
     need(E._positive(summary.get('id')) and exact_actor(summary, actor)
          and summary['issue_url'] == f'{api}/issues/{pr}'
          and summary['html_url'] == f"{pr_url}#issuecomment-{summary['id']}"
-         and begin <= posted <= updated <= end and len(lines) >= 4
-         and lines[0] == SUMMARY and lines[-1] == marker_end and lines.count(marker_end) == 1,
+         and posted <= updated and begin <= updated <= end and len(lines) >= 4
+         and lines[0] == SUMMARY and lines[-1] == marker_end
+         and sum(COMPLETION.fullmatch(line) is not None for line in lines) == 1,
          'summary is not the exact current producer publication')
     state = marker(lines[1], 'droid-review-state:v1')
     need(state.get('head') == h and state.get('base') == b and state.get('reviewed') == [h]
          and type(state.get('findings')) is list and len(state['findings']) <= E.MAX_REPORT_ROWS,
          'stock structured state is stale or malformed')
+    origin = None
+    if posted < begin:
+        origin = sticky_origin(producer.get('sticky_update'), binding, summary, actor, begin, posted, marker_end)
+    else:
+        need('sticky_update' not in producer, 'new publication contradicts independently observed sticky selection')
     inventory_set = set(inventory)
     need(len(files) == len(inventory_set) == len(inventory)
          and {row['filename'] for row in files} == inventory_set, 'publication file inventory differs')
@@ -273,5 +313,5 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
         extensions={'publication': {'summary_id': summary['id'], 'body_sha256': E.digest(body(summary).encode()),
                                     'created_at': summary['created_at'], 'updated_at': summary['updated_at'],
                                     'diff_sha256': scope['diff_sha256'], 'review_input_sha256': input_digest,
-                                    'assessment': notes}},
+                                    'assessment': notes, **({'sticky_origin': origin} if origin else {})}},
     ))

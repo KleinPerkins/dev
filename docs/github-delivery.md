@@ -175,7 +175,11 @@ limitations, never free-form confidence or test-execution claims. The
 authenticated producer reader must supply an independently observed terminal
 status and conclusion bound to the exact attempt and its completion time.
 Publication alone does not prove success, and nonpassing terminal evidence
-cannot clear a blocker. Line citations do not establish coverage of Git mode
+cannot clear a blocker. A reused summary requires the independent reader to
+bind the unique authenticated comment before the attempt and the unique
+current summary to the exact run. The comment's creation time stays historical;
+only its independently observed current update must fall inside that run.
+Line citations do not establish coverage of Git mode
 changes; identical-blob renames qualify only when the mode also matches.
 The caller must retain trusted history and verify the current revisions and
 history tip again before acting. An identical replay adds no record. A finding

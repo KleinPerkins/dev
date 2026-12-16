@@ -559,6 +559,92 @@ class ImmutableScopeTests(unittest.TestCase):
         evaluator = {key: value for key, value in criteria.items() if key not in ('expected', 'inventory')}
         return readback.evaluate(self.read, **review, **dict(evaluator, **kwargs))
 
+    def sticky_followup(self, previous, priority=None):
+        current, criteria = self.publication_input(priority, new_value=5, run=124, comment=15)
+        for row in (current['producer'], current['producer']['terminal'], current['summary'],
+                    *current['reviews'], *current['inline']):
+            for field in ('started_at', 'completed_at', 'created_at', 'updated_at', 'submitted_at'):
+                if field in row:
+                    row[field] = row[field].replace('T12:00:', 'T12:01:')
+        criteria['now'] = criteria['now'].replace('T12:00:', 'T12:01:')
+        current['summary']['created_at'] = previous['summary']['created_at']
+        current['producer']['sticky_update'] = dict(
+            binding=deepcopy(current['binding']), observed_before='2026-12-16T12:00:40Z',
+            previous=[deepcopy(previous['summary'])], current=[deepcopy(current['summary'])])
+        return current, criteria
+
+    def test_authenticated_sticky_update_preserves_creation_and_can_close_old_blocker(self):
+        first, first_criteria = self.publication_input('P1')
+        prior = self.use_readback(first, first_criteria)
+        self.assertEqual(prior['outcome'], 'blocked')
+        current, criteria = self.sticky_followup(first)
+        self.assertNotEqual(first['binding']['head_sha'], current['binding']['head_sha'])
+        self.assertEqual(first['summary']['id'], current['summary']['id'])
+        history = dict(history=(prior['record'],), history_tip=prior['tip'])
+        self.assertEqual(self.use_readback(current, criteria, **history)['outcome'], 'blocked')
+        finding, = prior['open_blockers']
+        fix = dict(id=finding['finding']['id'], prior_sha256=finding['finding_sha256'],
+                   head_sha=current['binding']['head_sha'], source_ref=current['summary']['html_url'],
+                   evidence='The exact new source restores the verified timer limit.')
+        self.assertEqual(self.use_readback(current, criteria, verified_resolutions=[fix], **history)['outcome'],
+                         'pass')
+        projection = E.parse_json(publication.project(**current))
+        meta = projection['extensions']['publication']
+        self.assertEqual(meta['sticky_origin']['body_sha256'], E.digest(first['summary']['body'].encode()))
+        self.assertEqual(meta['created_at'], first['summary']['created_at'])
+        self.assertEqual(meta['updated_at'], current['summary']['updated_at'])
+        self.assertEqual(projection['completed_at'], current['producer']['completed_at'])
+        current['producer']['terminal']['conclusion'] = 'cancelled'
+        held = self.use_readback(current, criteria, verified_resolutions=[fix], **history)
+        self.assertEqual((held['outcome'], len(held['open_blockers'])), ('incomplete', 1))
+        adverse, adverse_criteria = self.sticky_followup(first, 'P2')
+        adverse['producer']['terminal']['conclusion'] = 'failure'
+        held = self.use_readback(adverse, adverse_criteria)
+        self.assertEqual((held['outcome'], len(held['open_blockers'])), ('incomplete', 1))
+
+    def test_sticky_update_holds_without_unique_exact_independent_attribution(self):
+        previous, _ = self.publication_input()
+        current, criteria = self.sticky_followup(previous)
+        self.assertEqual(self.use_readback(current, criteria)['outcome'], 'pass')
+        for case in ('missing', 'foreign-pr', 'foreign-bot', 'foreign-id', 'foreign-attempt',
+                     'competing-previous', 'competing-current', 'late-observation',
+                     'stale-update', 'future-update', 'stale-marker', 'mixed-markers',
+                     'unobserved-current-body'):
+            with self.subTest(case=case):
+                changed = deepcopy(current)
+                witness = changed['producer']['sticky_update']
+                prior = witness['previous'][0]
+                summary = changed['summary']
+                if case == 'missing':
+                    del changed['producer']['sticky_update']
+                elif case == 'foreign-pr':
+                    prior['issue_url'] = prior['issue_url'].removesuffix('4') + '5'
+                elif case == 'foreign-bot':
+                    prior['user']['id'] += 1
+                elif case == 'foreign-id':
+                    prior['id'] += 1
+                elif case == 'foreign-attempt':
+                    witness['binding']['run_id'] -= 1
+                elif case == 'competing-previous':
+                    witness['previous'].append(dict(prior, id=11))
+                elif case == 'competing-current':
+                    witness['current'].append(dict(summary, id=11))
+                elif case == 'late-observation':
+                    witness['observed_before'] = changed['producer']['started_at']
+                elif case in ('stale-update', 'future-update'):
+                    summary['updated_at'] = ('2026-12-16T12:01:00Z' if case == 'stale-update'
+                                             else '2026-12-16T12:01:04Z')
+                    witness['current'] = [deepcopy(summary)]
+                elif case in ('stale-marker', 'mixed-markers'):
+                    earlier = prior['body'].splitlines()[-1]
+                    lines = summary['body'].splitlines()
+                    lines = lines[:-1] + [earlier] + (lines[-1:] if case == 'mixed-markers' else [])
+                    summary['body'] = '\n'.join(lines)
+                    witness['current'] = [deepcopy(summary)]
+                else:
+                    witness['current'][0]['body'] = prior['body']
+                self.assertEqual(self.use_readback(changed, criteria)['outcome'], 'incomplete')
+
     def test_readback_retains_blocker_until_independent_fix_on_new_head(self):
         payload, criteria = self.publication_input('P1')
         blocked = self.use_readback(payload, criteria)
