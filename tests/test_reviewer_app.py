@@ -5,6 +5,8 @@ import datetime as dt
 import importlib.util
 import json
 import shlex
+import subprocess
+import sys
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -12,6 +14,10 @@ from unittest.mock import patch
 SPEC = importlib.util.spec_from_file_location('reviewer_app', Path(__file__).resolve().parents[1] / 'scripts/reviewer_app.py')
 gate = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(gate)
+DIAGNOSTIC = Path(__file__).resolve().parents[1] / 'scripts/review_controls_diagnostic.py'
+SPEC = importlib.util.spec_from_file_location('review_controls_diagnostic', DIAGNOSTIC)
+diagnostic = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(diagnostic)
 NOW = dt.datetime(2026, 11, 15, 12, tzinfo=dt.timezone.utc)
 
 def fixture():
@@ -215,7 +221,102 @@ class APIAndControlsTests(unittest.TestCase):
         gate.validate_controls(repo,rules,sets)
     def test_app_redacted_bypass_is_not_treated_as_empty(self):
         repo,rules,sets=self.controls();del sets[0]['bypass_actors']
-        gate.validate_controls(repo,rules,sets)
+        self.assertIsNone(gate.validate_controls(repo,rules,sets))
+    def independent_ci_controls(self):
+        repo,rules,sets=self.controls()
+        ci = copy.deepcopy(rules[0])
+        ci.update(ruleset_id=2, ruleset_source_type='Repository', ruleset_source=gate.REPOSITORY)
+        ci['parameters']['do_not_enforce_on_create'] = False
+        rules.append(ci)
+        layer = dict(id=2, target='branch', enforcement='active', bypass_actors=[],
+                     source_type='Repository', source=gate.REPOSITORY,
+                     conditions={'ref_name': {'include': ['refs/heads/main'], 'exclude': []}},
+                     rules=[{k: copy.deepcopy(ci[k]) for k in ('type','parameters')}])
+        sets.append(layer)
+        return repo,rules,sets
+    def test_exact_independent_ci_overlay_is_advisory_and_does_not_replace_incumbent(self):
+        for (repo, rules, sets), expected in ((self.controls(), None), (self.independent_ci_controls(), 2)):
+            repo['full_name'] = 'KleinPerkins/dev'
+            if expected is not None:
+                sets[-1]['source'] = rules[-1]['ruleset_source'] = repo['full_name']
+            capture = dict(repository=repo, rules=rules, rulesets=sets)
+            invocation = subprocess.run([sys.executable, '-I', '-B', str(DIAGNOSTIC)],
+                                        input=json.dumps(capture), capture_output=True, text=True, check=True)
+            result=json.loads(invocation.stdout)
+            self.assertEqual(result['manual_squash_independent_ci_layer'], expected)
+            self.assertEqual(result['controls_sha256'], gate.digest(gate.canonical([repo, rules, sets])))
+            self.assertEqual(result['bypass_visibility'], {str(row['id']): 'visible' for row in sets})
+        repo, rules, sets = self.independent_ci_controls()
+        with self.assertRaisesRegex(gate.Rejected, 'owner bypass exception changed'):
+            gate.validate_controls(repo, rules, sets)
+        with self.assertRaisesRegex(diagnostic.app.Rejected, 'strict CI15368 required'):
+            diagnostic.qualify(repo, rules[1:], sets)
+        with self.assertRaisesRegex(diagnostic.app.Rejected, 'strict CI15368 required'):
+            diagnostic.qualify(repo, rules[-1:], sets[-1:])
+    def test_controls_diagnostic_rejects_duplicate_json_fields(self):
+        repo, rules, sets = self.independent_ci_controls()
+        capture = json.dumps(dict(repository=repo, rules=rules, rulesets=sets))
+        cases = (
+            '{"rulesets":[],' + capture[1:],
+            capture.replace('"enforcement": "active"', '"enforcement": "disabled", "enforcement": "active"', 1),
+        )
+        for raw in cases:
+            with self.subTest(raw=raw):
+                result = subprocess.run([sys.executable, '-I', '-B', str(DIAGNOSTIC)],
+                                        input=raw, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, '')
+                self.assertIn('duplicate JSON field', result.stderr)
+    def test_invalid_independent_ci_layers_never_supply_exception_availability(self):
+        repo,rules,sets=self.independent_ci_controls()
+        for mutation in ('hidden', 'owner', 'inactive', 'wrong-target', 'wrong-ci', 'non-strict', 'wrong-ref',
+                         'not-effective', 'not-declared', 'contradictory', 'duplicate', 'multiple',
+                         'extra-rule', 'extra-check', 'declared-source', 'effective-source'):
+            with self.subTest(mutation=mutation):
+                live, declared = copy.deepcopy((rules, sets))
+                if mutation == 'hidden':
+                    del declared[1]['bypass_actors']
+                if mutation == 'owner':
+                    declared[1]['bypass_actors'] = declared[0]['bypass_actors']
+                if mutation == 'inactive':
+                    declared[1]['enforcement'] = 'evaluate'
+                if mutation == 'wrong-target':
+                    declared[1]['target'] = 'tag'
+                if mutation == 'wrong-ref':
+                    declared[1]['conditions']['ref_name']['include'] = ['refs/heads/feature']
+                if mutation == 'declared-source':
+                    declared[1]['source'] = 'Example/other'
+                if mutation == 'effective-source':
+                    live[-1]['ruleset_source'] = 'Example/other'
+                if mutation == 'not-effective':
+                    live.pop()
+                if mutation == 'not-declared':
+                    declared[1]['rules'] = []
+                if mutation == 'contradictory':
+                    live[-1]['parameters']['do_not_enforce_on_create'] = True
+                if mutation == 'duplicate':
+                    declared.append(declared[1])
+                if mutation == 'multiple':
+                    declared.append(dict(declared[1], id=3))
+                    live.append(dict(live[-1], ruleset_id=3))
+                if mutation == 'extra-rule':
+                    declared[1]['rules'].append({'type':'pull_request'})
+                if mutation == 'extra-check':
+                    for row in (live[-1], declared[1]['rules'][0]):
+                        row['parameters']['required_status_checks'].append({'context':'other','integration_id':15368})
+                if mutation in ('wrong-ci', 'non-strict'):
+                    for row in (live[-1], declared[1]['rules'][0]):
+                        if mutation == 'wrong-ci':
+                            row['parameters']['required_status_checks'][0]['integration_id'] = 1
+                        else:
+                            row['parameters']['strict_required_status_checks_policy'] = False
+                helper=gate._shared_receipt_helper()
+                self.assertIsNone(helper.optional_ci_layer(live, declared, gate.REPOSITORY, 'refs/heads/main', 15368))
+                if mutation in ('hidden','owner','not-effective'):
+                    self.assertIsNone(diagnostic.qualify(repo, live, declared)['manual_squash_independent_ci_layer'])
+                else:
+                    with self.assertRaises(diagnostic.app.Rejected):
+                        diagnostic.qualify(repo, live, declared)
     def test_no_protection_gap_or_producer_substitution(self):
         mutations=[lambda r,q,s:r.update(allow_merge_commit=True),lambda r,q,s:q[0]['parameters'].update(strict_required_status_checks_policy=False),
                    lambda r,q,s:q[0]['parameters']['required_status_checks'][0].update(integration_id=4274739),

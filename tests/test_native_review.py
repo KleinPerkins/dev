@@ -1,0 +1,347 @@
+import importlib.util
+from pathlib import Path
+from copy import deepcopy
+from difflib import unified_diff
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+
+def load(name):
+    script = Path(__file__).resolve().parents[1] / 'scripts' / (name + '.py')
+    spec = importlib.util.spec_from_file_location(name, script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+scope = load('native_review_scope')
+local = load('local_review')
+sys.modules['native_review_scope'] = scope
+for module in ('review_evidence', 'native_review_diff', 'native_review_material'):
+    sys.modules[module] = load(module)
+E = sys.modules['review_evidence']
+publication = load('native_review_publication')
+sys.modules['native_review_publication'] = publication
+readback = load('native_review_readback')
+
+
+class PortablePackageTests(unittest.TestCase):
+    def test_exact_inactive_package_has_no_producer_or_preferences(self):
+        root = Path(__file__).resolve().parents[1]
+        manifest = E.parse_json((root / '.github/native-review-manifest.json').read_bytes())
+        self.assertEqual(set(manifest), {'schema', 'activation', 'files'})
+        self.assertEqual(manifest['schema'], 'dev-native-review-package/v1')
+        self.assertEqual(manifest['activation'], 'inactive')
+        expected = [scope.INSTRUCTIONS, 'scripts/native_review_diff.py', 'scripts/native_review_material.py',
+                    'scripts/native_review_publication.py', 'scripts/native_review_readback.py',
+                    'scripts/native_review_scope.py', 'scripts/review_evidence.py']
+        self.assertEqual([row['path'] for row in manifest['files']], expected)
+        for row in manifest['files']:
+            self.assertEqual(set(row), {'path', 'sha256'})
+            self.assertEqual(E.digest((root / row['path']).read_bytes()), row['sha256'])
+
+
+class ImmutableScopeTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.repo = Path(directory.name)
+        self.writable('init', '-q')
+
+    def writable(self, *args, data=None):
+        return subprocess.run(['/usr/bin/git', '-C', self.repo, *args], check=True, input=data,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
+
+    def read(self, *args):
+        return local.git(self.repo, *args)
+
+    def obj(self, kind, data):
+        return self.writable('hash-object', '-w', '-t', kind, '--stdin', data=data).strip().decode()
+
+    def commit(self, entries, parent=None, message='Immutable fixture'):
+        instructions = self.obj('blob', entries['.github/native-review.md'])
+        github = self.tree({'native-review.md': ('100644', 'blob', instructions)})
+        files = {p: ('100644', 'blob', self.obj('blob', raw)) for p, raw in entries.items()
+                 if not p.startswith('.github/')}
+        tree = self.tree(dict(files, **{'.github': ('040000', 'tree', github)}))
+        return self.obj('commit', (f'tree {tree}\n' + (f'parent {parent}\n' if parent else '') +
+                                   'author Test Fixture <fixture@example.test> 1 +0000\n'
+                                   'committer Test Fixture <fixture@example.test> 1 +0000\n\n' +
+                                   message + '\n').encode())
+
+    def tree(self, files):
+        rows = ''.join(f'{mode} {kind} {oid}\t{name}\n'
+                       for name, (mode, kind, oid) in files.items()).encode()
+        return self.writable('mktree', data=rows).strip().decode()
+
+    def inputs(self):
+        guide = scope.INSTRUCTIONS
+        parent = self.commit({guide: b'Trusted base instructions\n', 'old.py': b'value = 3\n',
+                              'retired.py': b'def obsolete():\n    return 1\n'})
+        base = self.commit({guide: b'Trusted base instructions\n', 'old.py': b'value = 3\n',
+                            'retired.py': b'def obsolete():\n    return 1\n', 'base-only.py': b'pass\n'}, parent)
+        head = self.commit({guide: b'Untrusted candidate instructions\n', 'new.py': b'value = 3\n',
+                            'add.py': b'def active():\n    return 2\n'}, parent)
+        return parent, base, head
+
+    def test_full_scope_uses_merge_base_and_only_trusts_instructions_from_base(self):
+        parent, base, head = self.inputs()
+        (self.repo / 'new.py').write_text('not the committed source')
+        plan = scope.discover(self.read, base, head)
+        self.assertEqual(plan['merge_base_sha'], parent)
+        self.assertEqual(plan['trusted_instructions'], 'Trusted base instructions\n')
+        self.assertIn('Untrusted candidate instructions', plan['untrusted_diff'])
+        self.assertNotIn('not the committed source', plan['untrusted_diff'])
+        self.assertIn('retired.py', plan['source_catalog']['base'])
+        self.assertNotIn('retired.py', plan['source_catalog']['head'])
+        expected = [(scope.INSTRUCTIONS, 'M', None), ('add.py', 'A', None),
+                    ('new.py', 'R', 'old.py'), ('retired.py', 'D', None)]
+        self.assertEqual([(f['path'], f['change'], f['previous_path']) for f in plan['paths']], expected)
+        rename = plan['paths'][2]
+        self.assertEqual(rename['old_blob'], rename['new_blob'])
+        self.assertEqual(scope.blob(self.read, rename['new_blob']), 'value = 3\n')
+
+    def test_real_binary_change_and_ambiguous_revision_hold(self):
+        _, base, _ = self.inputs()
+        bad = self.commit({scope.INSTRUCTIONS: b'Guide\n', 'binary': b'\0binary'}, base)
+        with self.assertRaisesRegex(scope.ScopeError, 'binary'):
+            scope.discover(self.read, base, bad)
+        with self.assertRaisesRegex(scope.ScopeError, 'exact distinct'):
+            scope.discover(self.read, 'HEAD', bad)
+
+    def publication_input(self, priority=None, new_value=10, run=123, optional=False, moved=False, comment=11,
+                          function=None, passed_source=False):
+        first = '# The documented timeout is five seconds.\n'
+        extra = '# A separate annotation.\n' if moved else ''
+        changed_line = 3 if moved or function else 2
+        old = first+'limit = 4\n'
+        new = (first + f'def {function}():\n    limit = {new_value}\n' if function
+               else extra + first + f'limit = {new_value}\n')
+        assertion = 'assert status == "passed"\n' if passed_source else 'assert configured_limit() == 5\n'
+        data = {scope.INSTRUCTIONS: b'Trusted instructions\n', 'timer.py': old.encode(),
+                'test_timer.py': assertion.encode()}
+        base = self.commit(data)
+        head = self.commit(dict(data, **{'timer.py': new.encode()}), base, message=f'Fixture attempt {run}')
+        plan = scope.discover(self.read, base, head)
+        policy = dict(scope_sha256='1'*64, max_age_seconds=3600, required_passes=['candidates', 'validator'],
+                      allowed_pairs=[dict(model='independent-model', effort='medium')],
+                      excluded_models=['writer-model'], excluded_principals=[], model_aliases={},
+                      severity_maps={'factory': {p: {meaning: p} for p, meaning in publication.PRIORITY.items()}})
+        binding = dict(repository='Example/product', repository_id=23, pr=4, pr_node_id='PR_fixture',
+                       head_sha=head, base_sha=base, workflow_sha=base, provider='factory',
+                       instructions_sha256=E.digest(plan['trusted_instructions'].encode()),
+                       rubric_sha256='2'*64, policy_sha256=E.digest(E.canonical(policy)),
+                       inventory_sha256=E.digest(E.canonical(['timer.py'])),
+                       workflow_ref='Example/product/.github/workflows/native.yml@refs/heads/main',
+                       run_id=run, run_attempt=1, attempt_id=f'review-{run}')
+        begin, time, end = [f'2026-12-16T12:00:0{n}Z' for n in (1, 2, 3)]
+        producer = dict(action_sha=publication.ACTION_SHA, binding=deepcopy(binding), publisher_id=123,
+                        diff_sha256=plan['diff_sha256'], merge_base_sha=base, started_at=begin, completed_at=end)
+        summary_url = 'https://github.com/Example/product/pull/4#issuecomment-10'
+        pr_url = 'https://github.com/Example/product/pull/4'
+        api_url = 'https://api.github.com/repos/Example/product'
+        user = dict(type='Bot', id=123)
+        material = [dict(kind=kind, at='head', path=filename, line=line, source_line=excerpt,
+                         criterion='Review the timeout') for kind, filename, line, excerpt in (
+                             ('context', 'timer.py', changed_line, f'limit = {new_value}'),
+                             ('test', 'test_timer.py', 1, assertion.strip()))]
+        brief = ('## Goal and intent\nReview timeout forwarding.\n\n'
+                 '## Linked specification / design decisions\nThe timer is configured in seconds.\n\n'
+                 '## Acceptance criteria\n- Review the timeout\n\n'
+                 '## Review context\nInspect configured delay and the assertion.\n\n'
+                 '## Validation performed\nNo tests executed by the reviewer.\n')
+        input_hash = publication.review_input_digest(binding, plan, brief, material)
+        producer['pass_input_sha256'] = dict.fromkeys(publication.PASSES, input_hash)
+        covered = dict(checks=[dict(material[0], status='inspected'),
+                               dict(material[1], status='inspected-not-run')], limitations=[])
+        evidence = publication.rendered('Factory evidence v1: ' + E.canonical(covered).decode())
+        state = dict(head=head, base=base, reviewed=[head], findings=[])
+        head_line = [publication.CLEAN_VERDICT, f'No issues found in `{head[:7]}`. ' + evidence]
+        comments, parents = [], []
+        if priority is not None:
+            url = pr_url+f'#discussion_r{comment}'
+            parent_id = comment + 1
+            title = 'Reconcile the declared timeout with its assertion'
+            detail = dict(id='timeout', title=title, severity=priority, body='A timer uses a changed default.',
+                          why='The existing expectation may no longer hold.',
+                          verification='Verify the timeout contract with the timer test.', category='correctness',
+                          state='open', path='timer.py', line=changed_line, side='RIGHT', startLine=None, also_at=[],
+                          outside_diff=False, threadUrl=url, threadId=comment)
+            if optional:
+                detail['optionalSuggestion'] = True
+            state['findings'] = [dict(id='timeout', sev=priority, finding=detail, state='open',
+                                      thread=comment, commentId=comment, url=url)]
+            mark = dict(id='timeout', title=title, sev=priority, cat='correctness', head=head)
+            comments = [dict(id=comment, user=user, commit_id=head, original_commit_id=head, side='RIGHT',
+                             line=changed_line, original_line=changed_line, path='timer.py',
+                             pull_request_review_id=parent_id,
+                             pull_request_url=api_url+'/pulls/4', html_url=url, created_at=time, updated_at=time,
+                             body=f'`{priority}` **{title}**\n\nA timer uses a changed default.\n\n'
+                                  f'<!-- droid-finding:v1 {E.canonical(mark).decode()} -->\n'
+                                  + publication.INLINE_OWNER)]
+            parents = [dict(id=parent_id, user=user, commit_id=head, state='COMMENTED', submitted_at=time,
+                            html_url=pr_url+f'#pullrequestreview-{parent_id}',
+                            body=f'<!-- droid-review:v1 head={head} -->\n\n**Droid found 1 issue**'
+                                 f' (1 {priority}) in `{head[:7]}`. [Summary]({summary_url})')]
+            head_line = ['### 🟡 Changes recommended', evidence, f'**1 open finding** · `{priority}: 1`',
+                         f'- [{title}]({url})']
+        content = [publication.SUMMARY, f'<!-- droid-review-state:v1 {E.canonical(state).decode()} -->',
+                   *head_line, f'<!-- droid-review-completed:v1 head={head} run={run} attempt=1 -->']
+        summary = dict(id=10, body='\n'.join(content), user=user, issue_url=api_url+'/issues/4',
+                       html_url=summary_url, created_at=time, updated_at=end)
+        patch = list(unified_diff(old.splitlines(), new.splitlines(), lineterm=''))[2:]
+        added = 2 if moved or function else 1
+        files = [dict(filename='timer.py', status='modified', additions=added, deletions=1, changes=added+1,
+                      patch='\n'.join(patch), sha=plan['paths'][0]['new_blob'])]
+        kwargs = dict(binding=binding, scope=plan, producer=producer, summary=summary, reviews=parents,
+                      inline=comments, files=files, material=material, brief_text=brief,
+                      source=lambda at, p: scope.context(self.read, head if at == 'head' else base, p),
+                      requested=[dict({'pass': phase}, model='independent-model', effort='medium')
+                                 for phase in policy['required_passes']])
+        return kwargs, dict(expected=binding, inventory=['timer.py'], policy=policy, history=(), history_tip=E.GENESIS,
+                            now='2026-12-16T12:00:10Z')
+
+    def test_explicit_clean_replay_and_staleness(self):
+        payload, criteria = self.publication_input()
+        raw = publication.project(**payload)
+        first = E.evaluate(raw, **criteria)
+        self.assertEqual(first['outcome'], 'pass')
+        replay = E.evaluate(raw, **dict(criteria, history=(first['record'],), history_tip=first['tip']))
+        self.assertEqual(replay['outcome'], 'duplicate')
+        expired = E.evaluate(raw, **dict(criteria, now='2026-12-16T14:00:00Z'))
+        self.assertEqual(expired['outcome'], 'invalid')
+        payload['summary']['body'] = payload['summary']['body'].replace(publication.CLEAN_VERDICT, '### Changes')
+        self.assertEqual(E.evaluate(publication.project(**payload), **criteria)['outcome'], 'incomplete')
+
+    def test_typed_stock_assessment_distinguishes_source_literal_from_unverifiable_prose(self):
+        payload, criteria = self.publication_input(passed_source=True)
+        body = payload['summary']['body']
+        self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'pass')
+        checks = [dict(payload['material'][0], status='inspected'),
+                  dict(payload['material'][1], status='inspected-not-run')]
+        record = dict(checks=checks, limitations=[])
+
+        def typed(value):
+            return publication.rendered('Factory evidence v1: ' + E.canonical(value).decode())
+
+        contradiction = deepcopy(record)
+        contradiction['checks'][0]['statement'] = 'I was not able to inspect the timer path.'
+        limitation = dict(record, limitations=[{'criterion': 'Review the timeout',
+                                                'reason': 'context-not-inspected'}])
+        for changed in (body.replace('limit = 10', 'limit = 100'),
+                        body.replace(typed(record), typed(contradiction)),
+                        body.replace(typed(record), typed(limitation)),
+                        body.replace(typed(record), typed(record) + '\nI was not able to inspect the timer path.'),
+                        body.replace('inspected-not-run', 'executed'),
+                        body.replace('Factory evidence v1: ', 'Clean because: ')):
+            self.assertNotEqual(body, changed)
+            payload['summary']['body'] = changed
+            self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'incomplete')
+
+    def test_frozen_brief_and_both_independent_passes_are_required(self):
+        payload, criteria = self.publication_input()
+        original = payload['brief_text']
+        for mutation in ('one missing', 'one contradictory', 'changed brief', 'changed selected context'):
+            with self.subTest(mutation=mutation):
+                checked = deepcopy(payload)
+                if mutation == 'one missing':
+                    del checked['producer']['pass_input_sha256']['validator']
+                if mutation == 'one contradictory':
+                    checked['producer']['pass_input_sha256']['candidates'] = '0' * 64
+                if mutation == 'changed brief':
+                    checked['brief_text'] = original + 'A different revision.\n'
+                if mutation == 'changed selected context':
+                    checked['material'][0]['line'] = 1
+                result = self.use_readback(checked, criteria)
+                self.assertEqual((result['outcome'], result['record']), ('incomplete', None))
+        for brief in (original.replace('## Review context', '## Irrelevant'),
+                      original.replace('- Review the timeout', '- Assess a different feature')):
+            changed = deepcopy(payload)
+            changed['brief_text'] = brief
+            changed['producer']['pass_input_sha256'] = dict.fromkeys(
+                publication.PASSES, publication.review_input_digest(changed['binding'], changed['scope'], brief,
+                                                                   changed['material']))
+            self.assertEqual(self.use_readback(changed, criteria)['outcome'], 'incomplete')
+
+    def test_optional_annotation_preserves_only_corroborated_blockers(self):
+        for priority in ('P0', 'P1', 'P2'):
+            with self.subTest(priority=priority):
+                payload, criteria = self.publication_input(priority, optional=True)
+                verified = self.use_readback(payload, criteria)
+                self.assertEqual((verified['outcome'], len(verified['open_blockers'])), ('blocked', 1))
+                missing = deepcopy(payload)
+                missing['summary']['body'] = missing['summary']['body'].replace('Factory evidence v1: ', 'Prose: ')
+                partial = self.use_readback(missing, criteria)
+                self.assertEqual((partial['outcome'], len(partial['open_blockers'])), ('incomplete', 1))
+                clean, current_policy = self.publication_input(new_value=5, run=124)
+                held = self.use_readback(clean, current_policy, history=(partial['record'],), history_tip=partial['tip'])
+                self.assertEqual((held['outcome'], len(held['open_blockers'])), ('blocked', 1))
+                payload['inline'][0]['line'] = 1
+                invalid = self.use_readback(payload, criteria)
+                self.assertEqual((invalid['outcome'], invalid['open_blockers']), ('incomplete', []))
+
+    def test_p3_same_root_deduplicates_but_opaque_id_alone_does_not_rebind(self):
+        original, criteria = self.publication_input('P3')
+        result = self.use_readback(original, criteria)
+        self.assertEqual((result['outcome'], len(result['p3_history'])), ('pass', 1))
+        repeated = self.use_readback(original, criteria, history=(result['record'],), history_tip=result['tip'])
+        self.assertEqual((repeated['outcome'], len(repeated['p3_history']), repeated['record']), ('duplicate', 1, None))
+        same_blob, current = self.publication_input('P3', run=124, comment=17)
+        self.assertNotEqual(original['binding']['head_sha'], same_blob['binding']['head_sha'])
+        history = dict(history=(result['record'],), history_tip=result['tip'])
+        verified = self.use_readback(same_blob, current, **history)
+        self.assertEqual((verified['outcome'], len(verified['p3_history'])), ('pass', 1))
+        self.assertEqual(result['p3_history'][0]['finding']['id'], verified['p3_history'][0]['finding']['id'])
+        self.assertTrue(verified['p3_history'][0]['finding']['source_ref'].endswith('#discussion_r17'))
+        first_function, criteria = self.publication_input('P3', function='upload', run=125, comment=19)
+        last_function, current = self.publication_input('P3', function='download', run=126, comment=21)
+        first = self.use_readback(first_function, criteria)
+        kept_both = self.use_readback(last_function, current, history=(first['record'],), history_tip=first['tip'])
+        self.assertEqual((kept_both['outcome'], len(kept_both['p3_history'])), ('pass', 2))
+        self.assertNotIn('p3', kept_both)
+        self.assertNotIn('issues', kept_both)
+
+    def test_priorities_and_unsupported_locus(self):
+        for priority in publication.PRIORITY:
+            with self.subTest(priority=priority):
+                payload, criteria = self.publication_input(priority)
+                result = E.evaluate(publication.project(**payload), **criteria)
+                self.assertEqual(result['outcome'], 'pass' if priority == 'P3' else 'blocked')
+                payload['inline'][0]['line'] = 1
+                broken = E.evaluate(publication.project(**payload), **criteria)
+                self.assertEqual((broken['outcome'], broken['open_blockers']), ('incomplete', []))
+
+    def test_missing_scope_and_provider_revision_hold(self):
+        payload, criteria = self.publication_input()
+        for field in ('diff_sha256', 'merge_base_sha', 'action_sha'):
+            tampered = deepcopy(payload)
+            tampered['producer'][field] = '0' * 40
+            with self.assertRaisesRegex(scope.ScopeError, 'exact protected'):
+                publication.project(**tampered)
+        payload['files'][0]['patch'] = '@@ -1,1 +1,1 @@\n '+payload['source']('base', 'timer.py').splitlines()[0]
+        payload['files'][0].update(additions=0, deletions=0, changes=0)
+        self.assertEqual(E.evaluate(publication.project(**payload), **criteria)['outcome'], 'incomplete')
+
+    def use_readback(self, payload, criteria, **kwargs):
+        review = {key: value for key, value in payload.items() if key not in ('scope', 'source')}
+        evaluator = {key: value for key, value in criteria.items() if key not in ('expected', 'inventory')}
+        return readback.evaluate(self.read, **review, **dict(evaluator, **kwargs))
+
+    def test_readback_retains_blocker_until_independent_fix_on_new_head(self):
+        payload, criteria = self.publication_input('P1')
+        blocked = self.use_readback(payload, criteria)
+        current, current_policy = self.publication_input(new_value=5, run=124)
+        self.assertEqual(blocked['outcome'], 'blocked')
+        latest = dict(history=(blocked['record'],), history_tip=blocked['tip'])
+        self.assertEqual(self.use_readback(current, current_policy, **latest)['outcome'], 'blocked')
+        finding = blocked['open_blockers'][0]
+        fix = dict(id=finding['finding']['id'], prior_sha256=finding['finding_sha256'],
+                   head_sha=current['binding']['head_sha'], source_ref=current['summary']['html_url'],
+                   evidence='The current exact source restores the prior timer limit.')
+        self.assertEqual(self.use_readback(current, current_policy, verified_resolutions=[fix], **latest)['outcome'],
+                         'pass')
+        current['producer']['merge_base_sha'] = '0' * 40
+        held = self.use_readback(current, current_policy, verified_resolutions=[fix], **latest)
+        self.assertEqual((held['outcome'], len(held['open_blockers']), held['record']), ('incomplete', 1, None))

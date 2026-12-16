@@ -303,7 +303,7 @@ class SourceChecks(unittest.TestCase):
         self.assertEqual(measured,expected)
         # Keep an independent floor when the membership and measurements
         # are generated from the same contract.
-        self.assertEqual(sum(len(tests) for tests in measured.values()),109)
+        self.assertEqual(sum(len(tests) for tests in measured.values()),110)
         self.assertNotIn('\"identity\":',b.canonical(checks))
     def test_nominal_marker_missing_extra_stale_or_duplicate_shards_refuse(self):
         frozen,original=self.inputs()
