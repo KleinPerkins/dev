@@ -269,6 +269,7 @@ def publish_pinned_main(checkout, selected, expected_origin, *, verify_creation)
     phase = journal.get("phase")
     intent = journal["replay_intent"]
     if (not re.fullmatch("[0-9a-f]{40}", selected)
+            or journal.get("publication_head") != selected
             or not isinstance(intent.get("review_package"), dict)
             or intent["origin"] != expected_origin
             or (phase, attempted) not in (("second-committed", None), ("publication-attempted", selected))):
@@ -290,8 +291,6 @@ def publish_pinned_main(checkout, selected, expected_origin, *, verify_creation)
 
     def check_origin():
         origin = (expected_origin + "\n").encode()
-        # The literal destination must have the same transport as the single plain origin,
-        # but no named-remote fetch mapping for Git to refresh as a side effect of push.
         keys = git("config", "--null", "--name-only", "--get-regexp", r"^remote\.").stdout
         if (set(keys.rstrip(b"\0").split(b"\0")) != {b"remote.origin.url", b"remote.origin.fetch"}
                 or config("remote.origin.url") != expected_origin.encode() + b"\0"
@@ -327,12 +326,18 @@ def publish_pinned_main(checkout, selected, expected_origin, *, verify_creation)
     if not observed and attempted is None:
         check_main_and_origin()
         check_local_tracking()
+        # Some Git builds associate a literal destination with origin. Give push
+        # its own explicit remote with no fetch mapping, for this command only.
+        name = "doc-warden-publish"
+        push_config = ("-c", f"remote.{name}.url={expected_origin}")
+        if git(*push_config, "ls-remote", "--get-url", "--", name).stdout != (expected_origin + "\n").encode():
+            raise ValueError("push-only remote differs from the pinned destination")
         # An ambiguous transfer can be observed again, but never retried blindly.
         journal.update(phase="publication-attempted", publication_commit=selected)
         atomic_write(checkout, journal_path, canonical_json(journal))
         try:
-            result = git("push", "--no-follow-tags", f"--force-with-lease={main}:",
-                         "--", expected_origin, f"{selected}:{main}", check=False)
+            result = git(*push_config, "push", "--no-follow-tags", f"--force-with-lease={main}:",
+                         "--", name, f"{selected}:{main}", check=False)
             if result.returncode:
                 print("dev-new-repo: push reported an error; verifying destination", file=sys.stderr)
         except subprocess.TimeoutExpired:

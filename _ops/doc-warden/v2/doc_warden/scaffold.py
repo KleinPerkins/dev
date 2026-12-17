@@ -272,6 +272,7 @@ def greenfield_v2(
     authority_root: Path,
     operation_id: str,
     review_package: str = "",
+    recovery_action_digest: str = "",
 ) -> TransactionPreview:
     """Build one replayable transaction for the first guarded commit."""
 
@@ -279,6 +280,8 @@ def greenfield_v2(
     authority = authority_root.resolve(strict=True)
     uuid.UUID(repository_key)
     uuid.UUID(operation_id)
+    if recovery_action_digest and not review_package:
+        raise ValueError("greenfield_review_package_recovery_mismatch")
     if _git(repo, "rev-parse", "--show-toplevel") != str(repo):
         raise ValueError("greenfield_root_mismatch")
     if _git(repo, "symbolic-ref", "--quiet", "--short", "HEAD") != "main":
@@ -408,11 +411,12 @@ def greenfield_v2(
         for path, content in files.items():
             destination = contained_path(repo, path)
             if destination.exists() and (
-                not receipt_path.is_file() or destination.stat().st_mode & 0o111
+                (not recovery_action_digest and not receipt_path.is_file())
+                or destination.stat().st_mode & 0o111
             ):
                 raise ValueError("greenfield_review_package_destination_conflict")
             actions += (MutationAction(path, content, "create"),)
-    return preview_transaction(
+    preview = preview_transaction(
         MutationRequest(
             repo=repo,
             repository_key=repository_key,
@@ -425,6 +429,9 @@ def greenfield_v2(
         ),
         recovery_preimages=_recovery_preimages(repo, actions),
     )
+    if recovery_action_digest and preview.action_digest != recovery_action_digest:
+        raise ValueError("greenfield_review_package_recovery_mismatch")
+    return preview
 
 
 def verify_born_v2(

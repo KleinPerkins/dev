@@ -474,6 +474,10 @@ def apply_transaction(
 
     receipt = _receipt_for(preview, confirmation_digest)
     receipt_file = contained_path(preview.repo, _receipt_path(preview))
+    preserve_unowned = (
+        preview.transition == "creation_snapshot"
+        and "native-review-package" in preview.bindings.get("template_digests", {})
+    )
     if receipt_file.exists():
         from .canonical import parse_json_object
 
@@ -486,7 +490,8 @@ def apply_transaction(
         existing = _validate_or_normalize_replay_receipt(
             preview, receipt_file, existing, receipt
         )
-        _cleanup_staged_duplicates(preview)
+        if not preserve_unowned:
+            _cleanup_staged_duplicates(preview)
         return existing
     delivery = preview.bindings.get("release_delivery")
     if delivery is not None:
@@ -498,13 +503,19 @@ def apply_transaction(
 
     event = _event_for(preview)
     validate_egress("event", event)
+    if preserve_unowned:
+        event_file = contained_path(preview.repo, _event_path(preview))
+        if event_file.exists() and event_file.read_bytes() != canonical_json(event):
+            raise ValueError("partial_operation_event_mismatch")
     observed_postimages = True
     operation_started = False
+    pending = []
     for action in preview.actions:
         destination = contained_path(preview.repo, action.path)
         observed = digest_ref(destination.read_bytes()) if destination.exists() else None
         if observed != preview.postimages[action.path]:
             observed_postimages = False
+            pending.append(action)
         elif observed != preview.preimages[action.path]:
             operation_started = True
         if observed not in {preview.preimages[action.path], preview.postimages[action.path]}:
@@ -540,11 +551,13 @@ def apply_transaction(
         if not event_file.exists():
             atomic_write(preview.repo, _event_path(preview), canonical_json(event))
     else:
-        for action in preview.actions:
+        for action in pending if preserve_unowned else preview.actions:
             atomic_write(preview.repo, action.path, action.content)
-        atomic_write(preview.repo, _event_path(preview), canonical_json(event))
+        if not preserve_unowned or not event_file.exists():
+            atomic_write(preview.repo, _event_path(preview), canonical_json(event))
     atomic_write(preview.repo, _receipt_path(preview), canonical_json(receipt))
-    _cleanup_staged_duplicates(preview)
+    if not preserve_unowned:
+        _cleanup_staged_duplicates(preview)
     return receipt
 
 

@@ -652,6 +652,7 @@ def build_parser() -> argparse.ArgumentParser:
     scaffold.add_argument("--repository-key", required=True)
     scaffold.add_argument("--operation-id", required=True)
     scaffold.add_argument("--review-package", default="")
+    scaffold.add_argument("--recovery-action-digest", default="")
     scaffold.add_argument("--preview", action="store_true")
 
     observe_remote = greenfield_sub.add_parser("observe-remote")
@@ -846,6 +847,7 @@ def _run(argv: list[str] | None = None) -> int:
                 authority_root=args.authority_root,
                 operation_id=args.operation_id,
                 review_package=args.review_package,
+                recovery_action_digest=args.recovery_action_digest,
             )
             value = _transaction_json(preview)
             value.update(

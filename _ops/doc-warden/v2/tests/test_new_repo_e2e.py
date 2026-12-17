@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 
 from doc_warden.canonical import canonical_json, digest_ref, parse_artifact
-from doc_warden.scaffold import REVIEW_MANIFEST, REVIEW_PATHS
+from doc_warden.scaffold import REVIEW_MANIFEST, REVIEW_PATHS, verify_publication_package
 from fixture_factory import ROOT
 
 
@@ -438,11 +438,18 @@ exit 42
             journal.write_bytes(journal_bytes)
             receipt_bytes = receipt.read_bytes()
             receipt.unlink()
+            operation = json.loads(journal_bytes)
+            operation.pop("scaffold_action_digest")
+            journal.write_bytes(canonical_json(operation))
             occupied = self.run_scaffold(root, "inherit", *args, "--resume", check=False, script=script)
             self.assertNotEqual(occupied.returncode, 0)
             self.assertIn("greenfield_review_package_destination_conflict", occupied.stderr)
             self.assertEqual(target.read_bytes(), files[REVIEW_PATHS[0]])
-            receipt.write_bytes(receipt_bytes)
+            journal.write_bytes(journal_bytes)
+            event = repo / "_ops/doc-warden/state/v2/events" / (proof["event_id"] + ".json")
+            event.unlink()
+            for path in REVIEW_PATHS[1:]:
+                (repo / path).unlink()
             target.write_bytes(b"repository preference\n")
             conflict = self.run_scaffold(root, "inherit", *args, "--resume", check=False, script=script)
             self.assertNotEqual(conflict.returncode, 0)
@@ -450,6 +457,7 @@ exit 42
             target.write_bytes(files[REVIEW_PATHS[0]])
             resumed = self.result(self.run_scaffold(root, "inherit", *args, "--resume", script=script))
             self.assertEqual(resumed["commit_count"], 1)
+            self.assertEqual(receipt.read_bytes(), receipt_bytes)
             for path, content in files.items():
                 self.assertEqual(subprocess.check_output(["git", "-C", str(repo), "show", "HEAD:" + path]), content)
                 self.assertTrue(self.git(repo, "ls-tree", "HEAD", "--", path).startswith("100644 blob "))
@@ -493,15 +501,30 @@ exit 42
             operation["phase"] = "second-committed"
             journal.write_bytes(canonical_json(operation))
             original = self.git(repo, "rev-parse", "HEAD")
+            self.assertEqual(operation["publication_head"], original)
             saved_pin = operation["replay_intent"].pop("review_package")
             journal.write_bytes(canonical_json(operation))
             lost = self.run_scaffold(root, "inherit", *args, "--resume", check=False, script=script)
             self.assertNotEqual(lost.returncode, 0)
-            self.assertIn("greenfield_publication_review_selection_mismatch", lost.stderr)
+            self.assertIn("operation state is invalid", lost.stderr)
             self.assertEqual(self.git(repo, "rev-parse", "HEAD"), original)
             self.assertEqual(json.loads(journal.read_bytes())["phase"], "second-committed")
             operation["replay_intent"]["review_package"] = saved_pin
             journal.write_bytes(canonical_json(operation))
+            unrelated = repo / "local-notes.md"
+            unrelated.write_text("local notes\n")
+            self.git(repo, "add", "--", unrelated.name)
+            unrelated_head = self.fixture_commit_object(repo, original)
+            self.git(repo, "update-ref", "refs/heads/main", unrelated_head, original)
+            refused = self.run_scaffold(root, "inherit", *args, "--resume", check=False, script=script)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("pinned publication head does not match", refused.stderr)
+            self.assertEqual(self.git(repo, "rev-parse", "HEAD"), unrelated_head)
+            self.assertEqual(unrelated.read_text(), "local notes\n")
+            self.assertNotIn("publication_commit", json.loads(journal.read_bytes()))
+            self.git(repo, "update-ref", "refs/heads/main", original, unrelated_head)
+            self.git(repo, "read-tree", original)
+            unrelated.unlink()
             path = REVIEW_PATHS[0]
             target = repo / path
             target.write_bytes(b"local committed guidance\n")
@@ -512,8 +535,13 @@ exit 42
             target.write_bytes(files[path])
             refused = self.run_scaffold(root, "inherit", *args, "--resume", check=False, script=script)
             self.assertNotEqual(refused.returncode, 0)
-            self.assertIn("greenfield_review_package_publication_drift", refused.stderr)
+            self.assertIn("pinned publication head does not match", refused.stderr)
             self.assertEqual(self.git(repo, "rev-parse", "HEAD"), edited)
+            with self.assertRaisesRegex(ValueError, "greenfield_review_package_publication_drift"):
+                verify_publication_package(
+                    repo, script.parents[2], "inherit", canonical_json(saved_pin).decode(), edited,
+                    operation["repository_key"], operation["greenfield_operation_id"],
+                )
             self.assertEqual(target.read_bytes(), files[path])
             self.assertEqual(json.loads(journal.read_bytes())["phase"], "second-committed")
 
@@ -524,13 +552,18 @@ exit 42
             self.assertTrue(self.git(repo, "ls-tree", "HEAD", "--", path).startswith("100755 blob "))
             refused = self.run_scaffold(root, "inherit", *args, "--resume", check=False, script=script)
             self.assertNotEqual(refused.returncode, 0)
-            self.assertIn("greenfield_review_package_publication_drift", refused.stderr)
+            self.assertIn("pinned publication head does not match", refused.stderr)
             self.assertEqual(self.git(repo, "rev-parse", "HEAD"), executable)
+            with self.assertRaisesRegex(ValueError, "greenfield_review_package_publication_drift"):
+                verify_publication_package(
+                    repo, script.parents[2], "inherit", canonical_json(saved_pin).decode(), executable,
+                    operation["repository_key"], operation["greenfield_operation_id"],
+                )
 
     def test_pinned_tracking_after_exact_local_bare_readback(self):
         real_git = shutil.which("git")
         helper = ROOT / "_ops/portability/personal_scaffold.py"
-        refused = {"conflict", "stale-tracking", "custom-fetch", "multiple-origin", "remapped-origin"}
+        refused = {"conflict", "stale-tracking", "custom-fetch", "multiple-origin", "remapped-origin", "unbound-head"}
         successful = {"success", "matching-tracking", "landed-ambiguous"}
         for case in sorted(refused | successful | {"local-drift", "empty-ambiguous", "readback-failed"}):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
@@ -546,6 +579,7 @@ exit 42
                 journal = repo / ".git/doc-warden-new-repo.json"
                 journal.write_bytes(canonical_json({
                     "phase": "second-committed",
+                    "publication_head": other if case == "unbound-head" else selected,
                     "replay_intent": {"origin": str(origin), "review_package": {"fixture": True}},
                 }))
                 if case == "conflict":
@@ -575,9 +609,10 @@ exit 42
                     "import json, os, subprocess, sys\n"
                     f"real_git, logs, failed, mode = {real_git!r}, Path({str(calls)!r}), Path({str(failed_read)!r}), {case!r}\n"
                     "args = sys.argv[1:]\n"
-                    "if args[2] == 'push':\n"
+                    "command_at = 4 if args[2] == '-c' else 2\n"
+                    "if args[command_at] == 'push':\n"
                     "    with logs.open('a') as handle:\n"
-                    "        handle.write(json.dumps(args[3:]) + '\\n')\n"
+                    "        handle.write(json.dumps(args[2:]) + '\\n')\n"
                     "    if mode == 'empty-ambiguous':\n"
                     "        raise SystemExit(75)\n"
                     "    result = subprocess.run([real_git, *args])\n"
@@ -632,8 +667,11 @@ exit 42
                         self.assertEqual(self.git(repo, "rev-parse", "main@{upstream}"), selected)
                 destinations = calls.read_text().splitlines()
                 self.assertEqual(len(destinations), 1)
-                self.assertEqual(json.loads(destinations[0])[-2:], [str(origin), f"{selected}:refs/heads/main"])
-                self.assertNotIn("-u", json.loads(destinations[0]))
+                push = json.loads(destinations[0])
+                self.assertEqual(push[:3], ["-c", f"remote.doc-warden-publish.url={origin}", "push"])
+                self.assertEqual(push[-2:], ["doc-warden-publish", f"{selected}:refs/heads/main"])
+                self.assertNotIn("-u", push)
+                self.assertEqual(self.git(repo, "remote"), "origin")
 
     def test_personal_create_requires_the_selected_parent_as_cwd(self):
         helper = ROOT / "_ops/portability/personal_scaffold.py"
