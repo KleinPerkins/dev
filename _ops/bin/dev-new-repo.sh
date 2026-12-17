@@ -496,7 +496,12 @@ if metadata is None and not sys.argv[12]:
     raise SystemExit(0)
 if (
     not isinstance(metadata, dict)
-    or (sys.argv[12] and not sys.argv[9])
+    or (sys.argv[12] and (
+        type(state.get("github_repository_id")) is not int
+        or str(state["github_repository_id"]) != sys.argv[9]
+        or any(metadata.get(key) is not None and not isinstance(metadata[key], str)
+               for key in ("description", "homepage"))
+    ))
     or not isinstance(metadata.get("full_name"), str)
     or metadata["full_name"].casefold() != sys.argv[3].casefold()
     or metadata.get("visibility") != sys.argv[4]
@@ -511,7 +516,7 @@ print(metadata["id"])
 PY
 }
 
-require_pinned_repository_identity() {
+require_repository_identity() {
   local metadata
   metadata="$(github_repository_metadata)" || return
   validate_remote_creation_metadata "$metadata" "" "$GITHUB_REPOSITORY_ID" required >/dev/null
@@ -1282,7 +1287,7 @@ PY
     if [ "$PERSONAL_CODEX" -eq 1 ]; then
       check_checkout_location
       if [ -n "$REVIEW_PACKAGE" ]; then
-        require_pinned_repository_identity || return
+        require_repository_identity || return
       else
         validate_remote_creation_metadata "$(github_repository_metadata)" "" "$GITHUB_REPOSITORY_ID" >/dev/null
       fi
@@ -1365,17 +1370,12 @@ PY
         [ "$(git -C "$TARGET" remote get-url --push --all origin)" = "$SSH_URL" ] ||
         { printf 'dev-new-repo: native push destination changed; refusing publication\n' >&2; return 1; }
     fi
-    if [ "$PERSONAL_CODEX" -eq 1 ]; then
-      if [ -n "$REVIEW_PACKAGE" ]; then
-        require_pinned_repository_identity || return
-      else
-        validate_remote_creation_metadata "$(github_repository_metadata)" "" "$GITHUB_REPOSITORY_ID" >/dev/null
-      fi
-    fi
     check_checkout_location
     if [ -n "$REVIEW_PACKAGE" ]; then
+      validate_remote_creation_metadata "" "" || return
       python3 -I -B "$PERSONAL_TARGET" publish-pinned "$TARGET" "$selected_main" "$SSH_URL"
     else
+      [ "$PERSONAL_CODEX" -ne 1 ] || require_repository_identity || return
       selected_main="$(git -C "$TARGET" rev-parse --verify "$main_ref")" || return 1
       if [ "$(git -C "$TARGET" rev-parse --verify HEAD)" != "$selected_main" ]; then
         printf 'dev-new-repo: local HEAD does not match main; refusing publication\n' >&2

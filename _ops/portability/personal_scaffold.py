@@ -268,10 +268,21 @@ def publish_pinned_main(checkout, selected, expected_origin, *, verify_creation)
     attempted = journal.get("publication_commit")
     phase = journal.get("phase")
     intent = journal["replay_intent"]
+    name = intent.get("name")
+    repository = f"KleinPerkins/{name}"
+    recorded = journal.get("github_repository_id")
+    operation = journal.get("remote_operation_id")
     if (not re.fullmatch("[0-9a-f]{40}", selected)
             or journal.get("publication_head") != selected
             or not isinstance(intent.get("review_package"), dict)
             or intent["origin"] != expected_origin
+            or not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", name)
+            or journal.get("repository") != repository or intent.get("repository") != repository
+            or intent.get("visibility") not in ("private", "public")
+            or not isinstance(intent.get("description"), str)
+            or not operation or intent.get("marker") != f"https://doc-warden.invalid/operations/{operation}"
+            or intent.get("initial_commit_message") != f"init: scaffold {repository} (born v2)"
+            or type(recorded) is not int or recorded <= 0
             or (phase, attempted) not in (("second-committed", None), ("publication-attempted", selected))):
         raise ValueError("pinned publication does not match the creation journal")
     verify_creation(checkout, selected, journal)
@@ -322,12 +333,22 @@ def publish_pinned_main(checkout, selected, expected_origin, *, verify_creation)
 
     check_main_and_origin()
     check_local_tracking()
+    metadata = json.loads(subprocess.check_output(
+        ["gh", "api", "--hostname", "github.com", f"repos/{repository}"], stderr=subprocess.DEVNULL, timeout=60,
+    ))
+    if (not isinstance(metadata, dict)
+            or type(metadata.get("id")) is not int or metadata["id"] != recorded
+            or not isinstance(metadata.get("full_name"), str)
+            or metadata["full_name"].casefold() != repository.casefold()
+            or metadata.get("visibility") != intent["visibility"]
+            or ("" if metadata.get("description") is None else metadata["description"]) != intent["description"]
+            or metadata.get("homepage") not in (None, "")):
+        raise ValueError("remote creation identity is inconsistent")
     observed = git("ls-remote", "--quiet", "--refs", "--", expected_origin, main).stdout
     if not observed and attempted is None:
         check_main_and_origin()
         check_local_tracking()
-        # Some Git builds associate a literal destination with origin. Give push
-        # its own explicit remote with no fetch mapping, for this command only.
+        # Use a push-only remote: Git may apply origin's fetch mapping to a literal URL.
         name = "doc-warden-publish"
         push_config = ("-c", f"remote.{name}.url={expected_origin}")
         if git(*push_config, "ls-remote", "--get-url", "--", name).stdout != (expected_origin + "\n").encode():
@@ -381,6 +402,8 @@ if __name__ == "__main__":
 
             def verify_creation(checkout, commit, journal):
                 intent = journal["replay_intent"]
+                if intent["origin"] != f"git@github.com:{journal.get('repository')}.git":
+                    raise ValueError("pinned publication origin mismatch")
                 verify_publication_package(
                     checkout, authority, intent["name"], canonical_json(intent["review_package"]).decode(),
                     commit, journal["repository_key"], journal["greenfield_operation_id"],

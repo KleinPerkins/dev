@@ -577,10 +577,17 @@ exit 42
                 other = self.fixture_commit_object(repo, selected)
                 self.git(repo, "update-ref", "refs/heads/main", selected)
                 journal = repo / ".git/doc-warden-new-repo.json"
+                repository = "KleinPerkins/fixture"
                 journal.write_bytes(canonical_json({
                     "phase": "second-committed",
+                    "repository": repository, "github_repository_id": 101, "remote_operation_id": "example",
                     "publication_head": other if case == "unbound-head" else selected,
-                    "replay_intent": {"origin": str(origin), "review_package": {"fixture": True}},
+                    "replay_intent": {
+                        "origin": str(origin), "review_package": {"fixture": True},
+                        "repository": repository, "name": "fixture", "visibility": "private", "description": "",
+                        "marker": "https://doc-warden.invalid/operations/example",
+                        "initial_commit_message": f"init: scaffold {repository} (born v2)",
+                    },
                 }))
                 if case == "conflict":
                     self.git(repo, "config", "--local", "branch.main.remote", "other")
@@ -631,10 +638,12 @@ exit 42
                 )
                 spy.chmod(0o700)
                 env = {**os.environ, "PATH": f"{spy_bin}:{os.environ['PATH']}", "GIT_ALLOW_PROTOCOL": "file"}
+                metadata = canonical_json(dict(id=101, full_name=repository, visibility="private"))
                 args = ["python3", "-I", "-B", "-c", (
-                    "import runpy, sys; from pathlib import Path; "
-                    "runpy.run_path(sys.argv[1])['publish_pinned_main']("
-                    "Path(sys.argv[2]), sys.argv[3], sys.argv[4], verify_creation=lambda *args: None)"
+                    "import runpy, sys\nfrom pathlib import Path\nfrom unittest.mock import patch\n"
+                    f"with patch('subprocess.check_output', return_value={metadata!r}):\n"
+                    "    runpy.run_path(sys.argv[1])['publish_pinned_main']("
+                    "Path(sys.argv[2]), sys.argv[3], sys.argv[4], verify_creation=lambda *args: None)\n"
                 ), str(helper), str(repo), selected, str(origin)]
                 result = subprocess.run(args, env=env, capture_output=True, text=True)
                 self.assertEqual(result.returncode == 0, case in successful, result.stderr)
