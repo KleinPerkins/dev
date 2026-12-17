@@ -1471,21 +1471,21 @@ PY
 # Trigger catalog lookup helpers
 # ---------------------------------------------------------------------------
 
-# dwl_trigger_ids_in_catalog — prints one trigger id per line from triggers.yml
-# Returns non-zero if triggers.yml is missing or invalid YAML.
+# dwl_trigger_ids_in_catalog — prints one trigger id per line from a completed parser.
 dwl_trigger_ids_in_catalog() {
-  local py triggers_py
-  if py="$(dwl_python 2>/dev/null)"; then
-    "$py" -c "
+  local py ids
+  if py="$(dwl_python 2>/dev/null)" && ids="$("$py" -c "
 import yaml, sys
 d = yaml.safe_load(open('$DWL_TRIGGERS_FILE'))
 for t in d.get('triggers', []):
     print(t['id'])
-" 2>/dev/null && return 0
+" 2>/dev/null)"; then
+    [ -z "$ids" ] || printf '%s\n' "$ids"
+    return
   fi
-  triggers_py="$(dwl_trigger_ids_grep)"
-  [ -n "$triggers_py" ] || return 1
-  printf '%s\n' "$triggers_py"
+  ids="$(dwl_trigger_ids_grep)" || return
+  [ -n "$ids" ] || return 1
+  printf '%s\n' "$ids"
 }
 
 # dwl_triggers_catalog_ok — true when triggers.yml loads successfully
@@ -1497,7 +1497,8 @@ dwl_triggers_catalog_ok() {
 dwl_trigger_in_catalog() {
   local tid="$1"
   dwl_triggers_catalog_ok || return 1
-  dwl_trigger_ids_in_catalog | grep -qxF "$tid"
+  # Drain the producer so pipefail reports its real status, not grep's early close.
+  dwl_trigger_ids_in_catalog | grep -xF -- "$tid" >/dev/null
 }
 
 # ---------------------------------------------------------------------------
