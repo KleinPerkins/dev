@@ -405,10 +405,10 @@ def _validate_or_normalize_replay_receipt(
     preview: TransactionPreview,
     receipt_file: Path,
     existing: dict[str, Any],
+    expected: dict[str, Any],
 ) -> dict[str, Any]:
     try:
         validate_egress("receipt", existing)
-        return existing
     except ValueError as current_error:
         prior_root = existing.get("canonical_root")
         if (
@@ -417,14 +417,42 @@ def _validate_or_normalize_replay_receipt(
             or not Path(str(prior_root)).is_absolute()
         ):
             raise current_error
-    normalized = {**existing, "canonical_root": SOURCE_TRACKED_CANONICAL_ROOT}
-    validate_egress("receipt", normalized)
-    atomic_write(
-        preview.repo,
-        str(receipt_file.relative_to(preview.repo)),
-        canonical_json(normalized),
-    )
-    return normalized
+        normalized = {**existing, "canonical_root": SOURCE_TRACKED_CANONICAL_ROOT}
+        validate_egress("receipt", normalized)
+        if canonical_json(normalized) != canonical_json(expected):
+            raise ValueError("receipt_preview_mismatch")
+        atomic_write(preview.repo, str(receipt_file.relative_to(preview.repo)), canonical_json(expected))
+        return expected
+    if canonical_json(existing) != canonical_json(expected):
+        raise ValueError("receipt_preview_mismatch")
+    return expected
+
+
+def _check_applied_outputs(preview: TransactionPreview) -> None:
+    from .canonical import contained_path
+
+    for path, digest in preview.postimages.items():
+        destination = contained_path(preview.repo, path)
+        if not destination.is_file() or digest_ref(destination.read_bytes()) != digest:
+            raise ValueError("receipt_postimage_mismatch")
+    event_file = contained_path(preview.repo, _event_path(preview))
+    if not event_file.is_file():
+        raise ValueError("receipt_event_missing")
+    if event_file.read_bytes() != canonical_json(_event_for(preview)):
+        raise ValueError("receipt_event_mismatch")
+
+
+def verified_applied_paths(preview: TransactionPreview) -> set[str]:
+    """Return the staged paths from authority, never from the persisted receipt."""
+    from .canonical import contained_path
+
+    confirmation = confirmation_for(preview) if preview.consequential else None
+    expected = _receipt_for(preview, _validate_confirmation(preview, confirmation))
+    receipt = contained_path(preview.repo, _receipt_path(preview))
+    if not receipt.is_file() or receipt.read_bytes() != canonical_json(expected):
+        raise ValueError("receipt_preview_mismatch")
+    _check_applied_outputs(preview)
+    return {_receipt_path(preview), _event_path(preview), *preview.postimages}
 
 
 def apply_transaction(
@@ -442,7 +470,10 @@ def apply_transaction(
         validate_design_authority_binding(preview.repo, design_authority)
     _validated_observed_inputs(preview.observed_inputs, preview=preview)
     confirmation_digest = _validate_confirmation(preview, confirmation)
-    receipt_file = preview.repo / _receipt_path(preview)
+    from .canonical import contained_path
+
+    receipt = _receipt_for(preview, confirmation_digest)
+    receipt_file = contained_path(preview.repo, _receipt_path(preview))
     if receipt_file.exists():
         from .canonical import parse_json_object
 
@@ -451,35 +482,9 @@ def apply_transaction(
             raise ValueError("receipt_not_canonical")
         if existing.get("action_digest") != preview.action_digest:
             raise ValueError("operation_replay_mismatch")
-        from .canonical import contained_path
-
-        for action in preview.actions:
-            destination = contained_path(preview.repo, action.path)
-            if not destination.is_file() or digest_ref(destination.read_bytes()) != preview.postimages[action.path]:
-                raise ValueError("receipt_postimage_mismatch")
-        event_file = preview.repo / _event_path(preview)
-        if not event_file.is_file():
-            raise ValueError("receipt_event_missing")
-        event = parse_json_object(event_file.read_bytes())
-        validate_egress("event", event)
-        if event_file.read_bytes() != canonical_json(event) or (
-            event["event_id"],
-            event["operation_id"],
-            event["action_digest"],
-            event["transition"],
-            event["source_revision"],
-            event["details"],
-        ) != (
-            preview.event_id,
-            preview.operation_id,
-            preview.action_digest,
-            preview.transition,
-            preview.source_revision,
-            {"postimages": preview.postimages},
-        ):
-            raise ValueError("receipt_event_mismatch")
+        _check_applied_outputs(preview)
         existing = _validate_or_normalize_replay_receipt(
-            preview, receipt_file, existing
+            preview, receipt_file, existing, receipt
         )
         _cleanup_staged_duplicates(preview)
         return existing
@@ -489,9 +494,7 @@ def apply_transaction(
 
         if observe_merged_delivery(preview.repo, delivery["canonical_url"], delivery["merge_commit"]) != delivery:
             raise ValueError("release_delivery_changed")
-    receipt = _receipt_for(preview, confirmation_digest)
     validate_egress("receipt", receipt)
-    from .canonical import contained_path
 
     event = _event_for(preview)
     validate_egress("event", event)

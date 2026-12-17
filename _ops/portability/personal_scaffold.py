@@ -9,7 +9,6 @@ import re
 import stat
 import subprocess
 import sys
-import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from personal_scope import absolute_directory, child_directory, operator_home, read_regular
@@ -235,18 +234,17 @@ def open_created_checkout(name, fixture=None, supplied_id=None):
             raise ScaffoldMismatch(changed)
 
 
-def stage(checkout, operation, phase):
-    # Share the owner's baseline inventory and the applied transaction's exact write set.
+def stage(checkout, operation, phase, action_digest):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "doc-warden/v2"))
+    from doc_warden.operation_store import load_preview
     from doc_warden.scaffold import REQUIRED_BASELINE
+    from doc_warden.transactions import verified_applied_paths
 
-    state = Path("_ops/doc-warden/state/v2")
-    receipt_path = state / "receipts" / f"{uuid.UUID(operation)}.json"
-    receipt = json.loads((checkout / receipt_path).read_bytes())
-    if receipt["operation_id"] != operation or phase not in {"initial", "remote"}:
+    transitions = {"initial": "creation_snapshot", "remote": "projection_update"}
+    preview = load_preview(operation, action_digest)
+    if preview.repo != checkout.resolve(strict=True) or preview.transition != transitions.get(phase):
         raise ValueError("scaffold operation identity changed")
-    event_path = state / "events" / f"{uuid.UUID(receipt['event_id'])}.json"
-    owned = {str(receipt_path), str(event_path), *receipt["postimages"]}
+    owned = verified_applied_paths(preview)
     if phase == "initial":
         owned.update((*REQUIRED_BASELINE, ".github/test-sharding-required.json", ".github/test-shards.json"))
     git = ["git", "-C", str(checkout)]
@@ -254,17 +252,112 @@ def stage(checkout, operation, phase):
     paths += subprocess.check_output([*git, "diff", "--cached", "--name-only", "--no-renames", "-z"])
     if {os.fsdecode(p) for p in paths.split(b"\0") if p} - owned:
         raise ValueError("checkout contains unrelated work; preserve it before resuming")
-    for path, expected in receipt["postimages"].items():
-        location = checkout / path
-        if (not location.is_file() or location.is_symlink()
-                or "sha256:" + hashlib.sha256(location.read_bytes()).hexdigest() != expected):
-            raise ValueError("scaffold transaction content changed")
     subprocess.run([*git, "--literal-pathspecs", "add", "--", *sorted(owned)], check=True)
 
 
+def publish_pinned_main(checkout, selected, expected_origin, *, verify_creation):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "doc-warden/v2"))
+    from doc_warden.canonical import atomic_write, canonical_json, contained_path, parse_json_object
+
+    checkout = checkout.resolve(strict=True)
+    main = "refs/heads/main"
+    tracking = "refs/remotes/origin/main"
+    expected = f"{selected}\t{main}\n".encode()
+    journal_path = ".git/doc-warden-new-repo.json"
+    journal = parse_json_object(contained_path(checkout, journal_path).read_bytes())
+    attempted = journal.get("publication_commit")
+    phase = journal.get("phase")
+    intent = journal["replay_intent"]
+    if (not re.fullmatch("[0-9a-f]{40}", selected)
+            or not isinstance(intent.get("review_package"), dict)
+            or intent["origin"] != expected_origin
+            or (phase, attempted) not in (("second-committed", None), ("publication-attempted", selected))):
+        raise ValueError("pinned publication does not match the creation journal")
+    verify_creation(checkout, selected, journal)
+
+    def git(*args, check=True):
+        return subprocess.run(
+            ["git", "-C", str(checkout), *args], check=check, capture_output=True, timeout=60,
+            env={**os.environ, "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1"},
+        )
+
+    def config(key):
+        result = git("config", "--null", "--get-all", key, check=False)
+        if result.returncode == 1 and not result.stdout:
+            return b""
+        result.check_returncode()
+        return result.stdout
+
+    def check_origin():
+        origin = (expected_origin + "\n").encode()
+        # The literal destination must have the same transport as the single plain origin,
+        # but no named-remote fetch mapping for Git to refresh as a side effect of push.
+        keys = git("config", "--null", "--name-only", "--get-regexp", r"^remote\.").stdout
+        if (set(keys.rstrip(b"\0").split(b"\0")) != {b"remote.origin.url", b"remote.origin.fetch"}
+                or config("remote.origin.url") != expected_origin.encode() + b"\0"
+                or config("remote.origin.fetch") != b"+refs/heads/*:refs/remotes/origin/*\0"
+                or git("remote", "get-url", "--all", "origin").stdout != origin
+                or git("remote", "get-url", "--push", "--all", "origin").stdout != origin
+                or git("ls-remote", "--get-url", "--", expected_origin).stdout != origin
+                or git("remote", "get-url", "--all", expected_origin, check=False).returncode != 2):
+            raise ValueError("origin transport or fetch mapping differs; refusing pinned publication or tracking")
+
+    def check_main_and_origin():
+        if (git("symbolic-ref", "HEAD").stdout != (main + "\n").encode()
+                or git("rev-parse", "--verify", main).stdout != (selected + "\n").encode()):
+            raise ValueError("local main changed; refusing pinned publication or tracking")
+        check_origin()
+
+    def check_local_tracking():
+        remote, merge = config("branch.main.remote"), config("branch.main.merge")
+        if (remote, merge) not in {(b"", b""), (b"origin\0", (main + "\0").encode())}:
+            raise ValueError("existing local main tracking differs; refusing pinned publication or tracking")
+        if git("symbolic-ref", "--quiet", tracking, check=False).returncode != 1:
+            raise ValueError("local tracking ref is not a direct ref; refusing pinned publication or tracking")
+        existing = git("rev-parse", "--verify", "--quiet", tracking, check=False)
+        if existing.returncode == 0 and existing.stdout == (selected + "\n").encode():
+            return remote, True
+        if existing.returncode == 1 and not existing.stdout:
+            return remote, False
+        raise ValueError("existing local tracking ref differs; refusing pinned publication or tracking")
+
+    check_main_and_origin()
+    check_local_tracking()
+    observed = git("ls-remote", "--quiet", "--refs", "--", expected_origin, main).stdout
+    if not observed and attempted is None:
+        check_main_and_origin()
+        check_local_tracking()
+        # An ambiguous transfer can be observed again, but never retried blindly.
+        journal.update(phase="publication-attempted", publication_commit=selected)
+        atomic_write(checkout, journal_path, canonical_json(journal))
+        try:
+            result = git("push", "--no-follow-tags", f"--force-with-lease={main}:",
+                         "--", expected_origin, f"{selected}:{main}", check=False)
+            if result.returncode:
+                print("dev-new-repo: push reported an error; verifying destination", file=sys.stderr)
+        except subprocess.TimeoutExpired:
+            print("dev-new-repo: push timed out; verifying destination", file=sys.stderr)
+        check_origin()
+        observed = git("ls-remote", "--quiet", "--refs", "--", expected_origin, main).stdout
+    if observed != expected:
+        raise ValueError("pinned publication remains pending; resume only verifies the attempted destination"
+                         if not observed else "destination main differs from the verified commit")
+    check_main_and_origin()
+    remote, tracking_exists = check_local_tracking()
+    if not tracking_exists:
+        git("update-ref", "--no-deref", tracking, selected, "")
+    if not remote:
+        check_main_and_origin()
+        if config("branch.main.remote") or config("branch.main.merge"):
+            raise ValueError("verified publication; preserved newly configured local main tracking")
+        git("branch", f"--set-upstream-to={tracking}", "main")
+
+
 if __name__ == "__main__":
-    action, name, fixture, option = sys.argv[1:]
     try:
+        action, name, fixture, option, *extra = sys.argv[1:]
+        if len(extra) != (1 if action == "stage" else 0):
+            raise ValueError("invalid personal scaffold arguments")
         if action in {"target", "acquire", "capability-target", "capability-acquire", "capability-foundation"}:
             foundation = action == "capability-foundation"
             print(target(name, fixture, option == "1", acquire=foundation or action.endswith("acquire"),
@@ -274,8 +367,22 @@ if __name__ == "__main__":
         elif action == "binding":
             print(binding(Path(name), fixture, option))
         elif action == "stage":
-            stage(Path(name), fixture, option)
+            stage(Path(name), fixture, option, extra[0])
+        elif action == "publish-pinned":
+            authority = Path(__file__).resolve().parents[2]
+            sys.path.insert(0, str(authority / "_ops/doc-warden/v2"))
+            from doc_warden.canonical import canonical_json
+            from doc_warden.scaffold import verify_publication_package
+
+            def verify_creation(checkout, commit, journal):
+                intent = journal["replay_intent"]
+                verify_publication_package(
+                    checkout, authority, intent["name"], canonical_json(intent["review_package"]).decode(),
+                    commit, journal["repository_key"], journal["greenfield_operation_id"],
+                )
+
+            publish_pinned_main(Path(name), fixture, option, verify_creation=verify_creation)
         else:
             raise ValueError("unknown personal scaffold action")
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         sys.exit(f"dev-new-repo: {error}")
