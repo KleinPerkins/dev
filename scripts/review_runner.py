@@ -257,6 +257,9 @@ def page_comments(api, prefix, number):
 
 def freeze(repo, name, pr, base, context, *, shared=False):
     git = lambda *args: legacy.git(repo, *args)
+    if shared:
+        top = Path(os.fsdecode(git('rev-parse', '--show-toplevel').removesuffix(b'\n')))
+        require(Path(repo).resolve() == top.resolve(), 'shared context requires the repository top level')
     head = pr['head']['sha']
     raw_policy = git('show', base + ':.github/review-enrollments.json')
     policy = contract.parse(raw_policy)

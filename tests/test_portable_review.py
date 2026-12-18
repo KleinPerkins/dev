@@ -208,6 +208,8 @@ class ReviewRunnerTests(unittest.TestCase):
 
 class SharedContextCaptureTests(unittest.TestCase):
     paths = ('same', 'equal-elsewhere', 'empty', 'changed', 'mode', 'removed', 'added')
+    ordinary_enrollment = dict(repository_id=1459458379, repository_names=['KleinPerkins/dev'],
+                               enabled=True, portable_review='v2')
 
     def setUp(self):
         work = tempfile.TemporaryDirectory()
@@ -217,7 +219,6 @@ class SharedContextCaptureTests(unittest.TestCase):
         self.repo.mkdir()
         self.git('init', '-q')
         self.git('remote', 'add', 'origin', 'https://github.com/KleinPerkins/dev.git')
-        self.enrollment = (SCRIPTS.parent / '.github/review-enrollments.json').read_bytes()
         self.sink = self.root / 'fixture-sink'
         self.sink.write_text('#!'+sys.executable+' -I\n'+'''import hashlib,json,os,pathlib,stat,sys
 args=sys.argv
@@ -276,8 +277,9 @@ for event in (dict(type='thread.started',thread_id='fixture'),dict(type='turn.st
         return self.obj('commit', (f'tree {self.tree(files)}\n{parent_row}author {identity}'
                                    f'committer {identity}\nFixture only\n').encode())
 
-    def source(self, value, policy='fixture policy'):
-        stable = {'.github': {'review-enrollments.json': self.enrollment}, '_ops': {'POLICY.md': policy.encode()},
+    def source(self, value, policy='fixture policy', *, enrollment=None):
+        raw_enrollment = contract.canonical(self.ordinary_enrollment if enrollment is None else enrollment)
+        stable = {'.github': {'review-enrollments.json': raw_enrollment}, '_ops': {'POLICY.md': policy.encode()},
                   'same': value.encode(), 'equal-elsewhere': value.encode(), 'empty': b''}
         base = self.commit_object(dict(stable, changed=b'before\n', mode=b'equal\n', removed=b''))
         head = self.commit_object(dict(stable, changed=b'after\n', mode=('100755', b'equal\n'), added=b''), base)
@@ -285,6 +287,8 @@ for event in (dict(type='thread.started',thread_id='fixture'),dict(type='turn.st
         pr = dict(number=2, node_id='PR_fixture', state='open', draft=True, merged=False, user=self.owner,
                   head=dict(sha=head,repo=dict(id=self.route['repository_id'])),
                   base=dict(sha=base,ref='main',repo=dict(id=self.route['repository_id'])))
+        if enrollment is not None:
+            return pr
         explicit = runner.freeze(self.repo, 'KleinPerkins/dev', pr, base, self.paths)
         self.assertIn('old mode 100644\nnew mode 100755', explicit['untrusted_candidate_diff'])
         self.assertEqual(explicit['context'], {
@@ -305,10 +309,12 @@ for event in (dict(type='thread.started',thread_id='fixture'),dict(type='turn.st
                                        response_schema=contract.REPORT_SCHEMA))
 
     def capture_case(self, source, result, *, refusal=None, expected='pass', attestation='exact', drift=False,
-                     routes=None, paths=None):
+                     routes=None, paths=None, repo=None, preflight_only=False):
         pr, explicit, compact, prior = source
         pr = dict(pr)
-        history = [dict(body='unrelated', id=i, user={'id': 1, 'type': 'User'}) for i in range(1,101)]+[dict(prior)]
+        history = [dict(body='unrelated', id=i, user={'id': 1, 'type': 'User'}) for i in range(1,101)]
+        if prior is not None:
+            history.append(dict(prior))
         reads, posts, proofs, checked = [], [], [], []
         namespace = '/repos/KleinPerkins/dev'
 
@@ -360,18 +366,51 @@ for event in (dict(type='thread.started',thread_id='fixture'),dict(type='turn.st
                 observed[attestation] = 'unattributed'
             return observed == [attempt, route, frame, raw]
 
-        with tempfile.TemporaryDirectory(dir=self.root) as state, patch.object(runner,'run_child',side_effect=observe):
-            args = (api, Path(state), self.repo, 'KleinPerkins/dev', 2, routes or [self.route], paths or self.paths)
+        with tempfile.TemporaryDirectory(dir=self.root) as state, patch.object(
+                runner, 'run_child', side_effect=observe) as child:
+            args = (api, Path(state), repo or self.repo, 'KleinPerkins/dev', 2,
+                    routes or [self.route], paths or self.paths)
             if refusal:
                 with self.assertRaisesRegex(contract.Invalid, refusal):
                     runner.capture(*args, _shared=(self.pin,attest))
             else:
                 self.assertEqual(runner.capture(*args, _shared=(self.pin,attest)), expected)
-            self.assertNotIn('trying_fallback', (Path(state)/'progress.jsonl').read_text())
+            events = [contract.parse(line) for line in (Path(state)/'progress.jsonl').read_bytes().splitlines()]
+            self.assertNotIn('trying_fallback', [row['stage'] for row in events])
+            if preflight_only:
+                self.assertEqual([row['stage'] for row in events], ['preflight_started', 'preflight_rejected'])
+                self.assertTrue(all('attempt' not in row for row in events))
+                child.assert_not_called()
+                self.assertEqual((reads, posts, proofs, checked), ([], [], [], []))
         if posts:
             self.assertEqual(reads, [1,2,1,2])
             self.assertEqual(contract.parse(posts[0]['body'].removeprefix(contract.MARKER))['id'], checked[0])
         return api, history, posts, proofs, checked
+
+    def test_shared_context_requires_repository_top_level(self):
+        source = self.source('same blob')
+        pr = source[0]
+        compact = runner.freeze(self.repo, 'KleinPerkins/dev', pr, pr['base']['sha'], self.paths, shared=True)
+        self.assertEqual(compact['context']['mode'], {'base': 'equal\n', 'head': 'equal\n'})
+        self.assertEqual(runner.expand_context(compact['context']), source[1]['context'])
+        nested = self.repo / '_ops'
+        with patch.object(runner.legacy, 'git', wraps=runner.legacy.git) as git:
+            self.capture_case(source, report(), repo=nested, preflight_only=True,
+                              refusal='shared context requires the repository top level')
+        git.assert_called_once_with(nested, 'rev-parse', '--show-toplevel')
+
+    def test_staged_enrollment_refuses_before_dispatch(self):
+        pr = self.source('same blob', enrollment=dict(self.ordinary_enrollment, portable_review='staged'))
+        self.capture_case((pr, None, None, None), report(), preflight_only=True,
+                          refusal='portable review policy is not active on the base')
+
+    def test_signed_enrollment_refuses_before_dispatch(self):
+        for signing in ({'required': True}, None):
+            with self.subTest(signing=signing):
+                pr = self.source('same blob', enrollment=dict(self.ordinary_enrollment,
+                                                              portable_review_signing=signing))
+                self.capture_case((pr, None, None, None), report(), preflight_only=True,
+                                  refusal='shared context requires ordinary Dev v2')
 
     def test_real_git_transport_and_inclusive_boundary(self):
         overhead = len(self.frame(self.source('tail')[2]))
