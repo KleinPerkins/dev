@@ -220,7 +220,7 @@ state_file_for_target() {
 create_operation_state() {
   local state_file="$1" repository_key="$2" greenfield_id="$3" remote_id="$4"
   python3 - "$state_file" "$OM_GH_USER/$NAME" "$repository_key" "$greenfield_id" \
-    "$remote_id" "$NAME" "$VIS" "$DESC" "$SSH_URL" "$INITIAL_COMMIT_MESSAGE" "$PERSONAL_BINDING" <<'PY'
+    "$remote_id" "$NAME" "$VIS" "$DESC" "$SSH_URL" "$INITIAL_COMMIT_MESSAGE" "$PERSONAL_BINDING" "$REVIEW_PACKAGE" <<'PY'
 import json
 import os
 import sys
@@ -248,6 +248,8 @@ payload = {
 }
 if sys.argv[11]:
     payload["personal_checkout"] = sys.argv[11]
+if sys.argv[12]:
+    payload["replay_intent"]["review_package"] = json.loads(sys.argv[12])
 path.parent.mkdir(parents=True, exist_ok=True)
 temporary = path.with_name(f".{path.name}.tmp")
 temporary.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -257,7 +259,7 @@ PY
 
 update_operation_state() {
   local state_file="$1" phase="$2" repository_id="${3:-}"
-  python3 - "$state_file" "$phase" "$repository_id" <<'PY'
+  python3 - "$state_file" "$phase" "$repository_id" "${4:-}" "${5:-}" <<'PY'
 import json
 import os
 import sys
@@ -270,6 +272,11 @@ if payload.get("schema") != "dev-new-repo-operation/v2":
 payload["phase"] = sys.argv[2]
 if sys.argv[3]:
     payload["github_repository_id"] = int(sys.argv[3])
+if sys.argv[4]:
+    field, value = sys.argv[4:6]
+    if payload.get(field, value) != value:
+        raise SystemExit("dev-new-repo: scaffold operation evidence changed")
+    payload[field] = value
 temporary = path.with_name(f".{path.name}.tmp")
 temporary.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 os.replace(temporary, path)
@@ -311,6 +318,7 @@ phases = {
     "remote-created-marked",
     "remote-created",
     "second-committed",
+    "publication-attempted",
     "settings-applied",
     "waiting-external",
 }
@@ -324,6 +332,13 @@ except (KeyError, TypeError, ValueError, AttributeError) as exc:
     raise SystemExit("dev-new-repo: operation state is invalid") from exc
 repository_id = payload.get("github_repository_id")
 intent = payload.get("replay_intent")
+pin = intent.get("review_package") if isinstance(intent, dict) else None
+publication_commit = payload.get("publication_commit")
+if "publication_commit" in payload:
+    required.add("publication_commit")
+evidence_fields = {"scaffold_action_digest", "initial_tree", "initial_head",
+                   "observation_tree", "publication_head"} & payload.keys()
+required.update(evidence_fields)
 if (
     set(payload) not in (required, required | {"test_sharding_required"})
     or payload.get("schema") != "dev-new-repo-operation/v2"
@@ -342,6 +357,18 @@ if (
         ),
     ))
     or payload.get("phase") not in phases
+    or ("publication_commit" in payload and (
+        not pin or payload["phase"] not in {"publication-attempted", "waiting-external"}
+        or not isinstance(publication_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", publication_commit)
+    ))
+    or (payload["phase"] == "publication-attempted" and publication_commit is None)
+    or any(
+        not pin or not isinstance(payload[field], str) or not re.fullmatch(
+            r"sha256:[0-9a-f]{64}" if field == "scaffold_action_digest" else r"[0-9a-f]{40}",
+            payload[field],
+        )
+        for field in evidence_fields
+    )
     or (
         repository_id is not None
         and (type(repository_id) is not int or repository_id <= 0)
@@ -353,7 +380,7 @@ if (
         and repository_id is None
     )
     or not isinstance(intent, dict)
-    or set(intent) != {
+    or set(intent) - {"review_package"} != {
         "repository",
         "name",
         "visibility",
@@ -362,6 +389,14 @@ if (
         "marker",
         "initial_commit_message",
     }
+    or ("review_package" in intent and (
+        not sys.argv[3] or not isinstance(pin, dict)
+        or set(pin) != {"repository_id", "commit", "manifest_sha256"}
+        or type(pin["repository_id"]) is not int or pin["repository_id"] != 1459458379
+        or not isinstance(pin["commit"], str) or not re.fullmatch(r"[0-9a-f]{40}", pin["commit"])
+        or not isinstance(pin["manifest_sha256"], str)
+        or not re.fullmatch(r"[0-9a-f]{64}", pin["manifest_sha256"])
+    ))
     or intent.get("repository") != payload.get("repository")
     or intent.get("name") != payload.get("repository", "").split("/", 1)[-1]
     or intent.get("visibility") not in {"private", "public"}
@@ -381,7 +416,9 @@ value = (
     if sys.argv[2].startswith("intent.")
     else payload.get(sys.argv[2])
 )
-print("" if value is None else value)
+print(json.dumps(value, sort_keys=True, separators=(",", ":"))
+      if sys.argv[2] == "intent.review_package" and value is not None else
+      "" if value is None else value)
 PY
 }
 
@@ -427,11 +464,11 @@ PY
 }
 
 validate_remote_creation_metadata() {
-  local metadata="$1" expected_homepage="$2" expected_id="${3:-}"
+  local metadata="$1" expected_homepage="$2" expected_id="${3:-}" require_identity="${4:-}"
   python3 - "$state_file" \
     "$REMOTE_OPERATION_ID" "$OM_GH_USER/$NAME" "$VIS" \
     "$(git -C "$TARGET" remote get-url origin)" "$DESC" "$REMOTE_MARKER" \
-    "$expected_homepage" "$expected_id" "$metadata" <<'PY'
+    "$expected_homepage" "$expected_id" "$metadata" "$REVIEW_PACKAGE" "$require_identity" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -448,15 +485,25 @@ expected_intent = {
     "marker": sys.argv[7],
     "initial_commit_message": f"init: scaffold {sys.argv[3]} (born v2)",
 }
+if sys.argv[11]:
+    expected_intent["review_package"] = json.loads(sys.argv[11])
 if (
     state.get("remote_operation_id") != sys.argv[2]
     or intent != expected_intent
 ):
     raise SystemExit("dev-new-repo: persisted_replay_intent_mismatch")
-if metadata is None:
+if metadata is None and not sys.argv[12]:
     raise SystemExit(0)
 if (
-    metadata.get("full_name", "").casefold() != sys.argv[3].casefold()
+    not isinstance(metadata, dict)
+    or (sys.argv[12] and (
+        type(state.get("github_repository_id")) is not int
+        or str(state["github_repository_id"]) != sys.argv[9]
+        or any(metadata.get(key) is not None and not isinstance(metadata[key], str)
+               for key in ("description", "homepage"))
+    ))
+    or not isinstance(metadata.get("full_name"), str)
+    or metadata["full_name"].casefold() != sys.argv[3].casefold()
     or metadata.get("visibility") != sys.argv[4]
     or (metadata.get("description") or "") != sys.argv[6]
     or (metadata.get("homepage") or "") != sys.argv[8]
@@ -467,6 +514,23 @@ if (
     raise SystemExit("dev-new-repo: remote creation identity is inconsistent")
 print(metadata["id"])
 PY
+}
+
+require_repository_identity() {
+  local metadata
+  metadata="$(github_repository_metadata)" || return
+  validate_remote_creation_metadata "$metadata" "" "$GITHUB_REPOSITORY_ID" required >/dev/null
+}
+
+verify_operation_commit() {
+  local head="$1" tree="$2" parent="$3" subject="$4"
+  local observed
+  observed="$(GIT_NO_REPLACE_OBJECTS=1 git -C "$TARGET" show -s --format=%T%n%P%n%s "$head")" || return
+  [ -n "$tree" ] &&
+    [ "$observed" = "$tree"$'\n'"$parent"$'\n'"$subject" ] || {
+    printf 'dev-new-repo: head does not match the scaffold operation; preserving local work\n' >&2
+    return 1
+  }
 }
 
 clear_remote_creation_marker() {
@@ -480,10 +544,7 @@ verify_initial_commit_recovery() {
     [ "$(git -C "$TARGET" show -s --format=%s HEAD)" = "$INITIAL_COMMIT_MESSAGE" ] &&
     [ "$(git -C "$TARGET" rev-list --parents -n 1 HEAD | wc -w | tr -d ' ')" = 1 ] &&
     [ "$(git -C "$TARGET" remote get-url origin)" = "$SSH_URL" ] &&
-    run_doc_warden_v2 greenfield verify \
-      --repo "$TARGET" \
-      --authority-root "$DEV_ROOT" \
-      --repository-key "$REPOSITORY_KEY" >/dev/null &&
+    verify_greenfield >/dev/null &&
     python3 - "$TARGET" "$GREENFIELD_OPERATION_ID" "$REPOSITORY_KEY" <<'PY'
 import json
 import sys
@@ -507,9 +568,8 @@ PY
 
 apply_stored_preview() {
   local operation_id="$1" action_digest="$2" consequence="$3"
-  local consent_path operation_path apply_output apply_rc=0
+  local consent_path apply_output apply_rc=0
   consent_path="$(dirname "$state_file")/consent-$operation_id.json"
-  operation_path="$XDG_STATE_HOME/doc-warden/operations/$operation_id.json"
   PYTHONPATH="$DEV_ROOT/_ops/doc-warden/v2${PYTHONPATH:+:$PYTHONPATH}" \
     python3 - "$operation_id" "$action_digest" "$consequence" "$consent_path" <<'PY'
 import sys
@@ -530,19 +590,31 @@ PY
       --action-digest "$action_digest" \
       --consent-envelope "$consent_path"
   )" || apply_rc=$?
-  rm -f "$consent_path" "$operation_path"
-  rmdir \
-    "$XDG_STATE_HOME/doc-warden/operations" \
-    "$XDG_STATE_HOME/doc-warden" \
-    "$XDG_STATE_HOME" 2>/dev/null || true
+  rm -f "$consent_path"
   if [ "$apply_rc" -ne 0 ]; then
+    cleanup_scaffold_preview "$operation_id"
     printf 'dev-new-repo: guarded transaction failed: %s\n' "$apply_output" >&2
     return "$apply_rc"
   fi
+  SCAFFOLD_ACTION_DIGEST="$action_digest"
+  if [ "$PERSONAL_CODEX" -ne 1 ]; then
+    cleanup_scaffold_preview "$operation_id"
+  fi
+}
+
+cleanup_scaffold_preview() {
+  rm -f "$BORN_V2_TEMP_STATE_PATH/doc-warden/operations/$1.json"
+  rmdir \
+    "$BORN_V2_TEMP_STATE_PATH/doc-warden/operations" \
+    "$BORN_V2_TEMP_STATE_PATH/doc-warden" \
+    "$BORN_V2_TEMP_STATE_PATH" 2>/dev/null || true
 }
 
 exact_greenfield_apply() {
-  local preview action_digest
+  local preview action_digest recovery_digest="" preview_rc=0
+  if [ -n "$REVIEW_PACKAGE" ]; then
+    recovery_digest="$(read_operation_state "$state_file" scaffold_action_digest)" || return
+  fi
   preview="$(
     run_doc_warden_v2 greenfield scaffold \
       --repo "$TARGET" \
@@ -550,13 +622,32 @@ exact_greenfield_apply() {
       --name "$NAME" \
       --repository-key "$REPOSITORY_KEY" \
       --operation-id "$GREENFIELD_OPERATION_ID" \
+      --review-package "$REVIEW_PACKAGE" \
+      --recovery-action-digest "$recovery_digest" \
       --preview
-  )"
+  )" || preview_rc=$?
+  if [ "$preview_rc" -ne 0 ]; then
+    printf 'dev-new-repo: guarded scaffold preview failed: %s\n' "$preview" >&2
+    return "$preview_rc"
+  fi
   action_digest="$(printf '%s' "$preview" | json_field action_digest)"
+  if [ -n "$REVIEW_PACKAGE" ]; then
+    # The temporary consent and preview may be removed after an interrupted apply.
+    update_operation_state "$state_file" baseline-ready "" scaffold_action_digest "$action_digest" || return
+  fi
   apply_stored_preview \
     "$GREENFIELD_OPERATION_ID" \
     "$action_digest" \
     structural
+}
+
+verify_greenfield() {
+  run_doc_warden_v2 greenfield verify \
+    --repo "$TARGET" \
+    --authority-root "$DEV_ROOT" \
+    --repository-key "$REPOSITORY_KEY" \
+    --review-package "$REVIEW_PACKAGE" \
+    --package-repository "$NAME" "$@"
 }
 
 exact_remote_observation_apply() {
@@ -693,7 +784,8 @@ check_checkout_location() {
 
 stage_scaffold() {
   if [ "$PERSONAL_CODEX" -eq 1 ]; then
-    python3 -I -B "$PERSONAL_TARGET" stage "$TARGET" "$1" "$2"
+    python3 -I -B "$PERSONAL_TARGET" stage "$TARGET" "$1" "$2" "$SCAFFOLD_ACTION_DIGEST"
+    cleanup_scaffold_preview "$1"
   else
     git -C "$TARGET" add .
   fi
@@ -710,8 +802,14 @@ acquire_personal_writer() {
 
 run_born_v2() {
   local resumed=0 state_file phase delivery_json doctor_json baseline_output
+  local initial_tree initial_head
   local GITHUB_CLI=gh REMOTE_MARKER=""
+  local REVIEW_PACKAGE=""
+  local SCAFFOLD_ACTION_DIGEST=""
   GITHUB_REPOSITORY_ID=""
+  if [ "$PERSONAL_CODEX" -eq 1 ] && [ "$CAPABILITY" -eq 0 ] && [ "$RESUME" -eq 0 ]; then
+    REVIEW_PACKAGE="$(python3 "$BL_BASELINE_DIR/delivery-policy.py" scaffold-review-package "$OM_GH_USER/$NAME")"
+  fi
   # Fixture-mode baseline override: lets the test harness inject a stub that exits 1.
   # Only active when FIXTURE_ROOT is set (test/fixture runs only; no production effect).
   [ -z "${DOC_WARDEN_FIXTURE_REPO_BASELINE:-}" ] || [ -z "${FIXTURE_ROOT:-}" ] || \
@@ -719,6 +817,9 @@ run_born_v2() {
 
   if [ "$DRYRUN" -eq 1 ]; then
     delivery_json="$(delivery_preview)"
+    if [ -n "$REVIEW_PACKAGE" ]; then
+      printf '[dry-run] inactive review package (verified at scaffold preview): %s\n' "$REVIEW_PACKAGE"
+    fi
     local workflow_note="none during bootstrap"
     local qualification_note="repository-owned delivery admission remains pending"
     local forbidden_note="no Actions workflow, no hosted/self-hosted runner, no auto-merge arm, no controller assignment/qualification mutation"
@@ -826,6 +927,15 @@ EOF
     REMOTE_OPERATION_ID="$(read_operation_state "$state_file" remote_operation_id)"
     GITHUB_REPOSITORY_ID="$(read_operation_state "$state_file" github_repository_id)"
     phase="$(read_operation_state "$state_file" phase)"
+    REVIEW_PACKAGE="$(read_operation_state "$state_file" intent.review_package)"
+    if [ -n "$REVIEW_PACKAGE" ]; then
+      local current_review_package
+      current_review_package="$(python3 "$BL_BASELINE_DIR/delivery-policy.py" scaffold-review-package "$OM_GH_USER/$NAME")"
+      [ "$current_review_package" = "$REVIEW_PACKAGE" ] || {
+        printf 'dev-new-repo: persisted_replay_intent_mismatch: review_package\n' >&2
+        return 1
+      }
+    fi
     if [ "$PREPARE_FOUNDATION" -eq 1 ]; then
       case "$phase" in
         initialized|baseline-ready|initial-committed) ;;
@@ -908,13 +1018,19 @@ EOF
   if [ "$PREPARE_FOUNDATION" -eq 0 ] && [ -n "$FIXTURE_ROOT" ] && [ -n "$FIXTURE_REPOSITORY_ID" ]; then
     install_fixture_github_cli
   fi
-  XDG_STATE_HOME="$(dirname "$state_file")/doc-warden-operation-state"
+  BORN_V2_TEMP_STATE_PATH="$(dirname "$state_file")/doc-warden-operation-state"
+  XDG_STATE_HOME="$BORN_V2_TEMP_STATE_PATH"
+  if [ "$PERSONAL_CODEX" -eq 1 ]; then
+    check_checkout_location || return 1
+    # Child tools may change cwd; shell cleanup still uses the pinned cwd.
+    XDG_STATE_HOME="$PERSONAL_PATH/${BORN_V2_TEMP_STATE_PATH#./}"
+  fi
   BORN_V2_TEMP_STATE="$XDG_STATE_HOME"
   export XDG_STATE_HOME
   cleanup_born_v2_temp_state() {
     [ "${XDG_STATE_HOME:-}" = "${BORN_V2_TEMP_STATE:-}" ] || return
-    [ ! -L "$BORN_V2_TEMP_STATE" ] || return
-    rm -rf -- "$BORN_V2_TEMP_STATE"
+    [ ! -L "$BORN_V2_TEMP_STATE_PATH" ] || return
+    rm -rf -- "$BORN_V2_TEMP_STATE_PATH"
   }
   trap cleanup_born_v2_temp_state EXIT
 
@@ -961,8 +1077,6 @@ EOF
           printf 'dev-new-repo: initial_commit_recovery_inconsistent\n' >&2
           return 1
         }
-      update_operation_state "$state_file" initial-committed
-      phase="initial-committed"
     else
       exact_greenfield_apply
       if [ "$TEST_SHARDING_REQUIRED" -eq 1 ]; then
@@ -970,23 +1084,31 @@ EOF
         check_checkout_location
         python3 "$TEST_SHARDING" bootstrap --repo "$TARGET" --aggregate "$aggregate_gate" >/dev/null
       fi
-      run_doc_warden_v2 greenfield verify \
-        --repo "$TARGET" \
-        --authority-root "$DEV_ROOT" \
-        --repository-key "$REPOSITORY_KEY" >/dev/null
+      verify_greenfield >/dev/null
       if [ "$FIXTURE_INTERRUPT_AFTER" = "scaffold-verified" ]; then
         printf 'dev-new-repo: interrupted after verified scaffold transaction; exact --resume replay is available and no remote was created\n' >&2
         return 75
       fi
       stage_scaffold "$GREENFIELD_OPERATION_ID" initial
+      if [ -n "$REVIEW_PACKAGE" ]; then
+        initial_tree="$(git -C "$TARGET" write-tree)" || return
+        update_operation_state "$state_file" baseline-ready "" initial_tree "$initial_tree" || return
+      fi
       git -C "$TARGET" commit -m "$INITIAL_COMMIT_MESSAGE" >/dev/null
       if [ "$FIXTURE_INTERRUPT_AFTER" = "initial-commit-landed" ]; then
         printf 'dev-new-repo: interrupted after the initial commit landed; --resume will verify it before advancing operation state\n' >&2
         return 75
       fi
-      update_operation_state "$state_file" initial-committed
-      phase="initial-committed"
     fi
+    if [ -n "$REVIEW_PACKAGE" ]; then
+      initial_head="$(git -C "$TARGET" rev-parse --verify HEAD)" || return
+      initial_tree="$(read_operation_state "$state_file" initial_tree)" || return
+      verify_operation_commit "$initial_head" "$initial_tree" "" "$INITIAL_COMMIT_MESSAGE" || return
+      update_operation_state "$state_file" initial-committed "" initial_head "$initial_head" || return
+    else
+      update_operation_state "$state_file" initial-committed
+    fi
+    phase="initial-committed"
   fi
 
   if [ "$FIXTURE_INTERRUPT_AFTER" = "initial-committed" ] && [ "$phase" = "initial-committed" ]; then
@@ -1039,6 +1161,13 @@ PY
         printf 'dev-new-repo: initial_commit_recovery_inconsistent\n' >&2
         return 1
       }
+    if [ -n "$REVIEW_PACKAGE" ]; then
+      initial_head="$(read_operation_state "$state_file" initial_head)" || return
+      [ "$(git -C "$TARGET" rev-parse --verify HEAD)" = "$initial_head" ] || {
+        printf 'dev-new-repo: pinned initial head does not match the scaffold operation\n' >&2
+        return 1
+      }
+    fi
   fi
 
   if [ "$phase" = "initial-committed" ]; then
@@ -1157,22 +1286,48 @@ PY
     fi
     if [ "$PERSONAL_CODEX" -eq 1 ]; then
       check_checkout_location
-      validate_remote_creation_metadata "$(github_repository_metadata)" "" "$GITHUB_REPOSITORY_ID" >/dev/null
+      if [ -n "$REVIEW_PACKAGE" ]; then
+        require_repository_identity || return
+      else
+        validate_remote_creation_metadata "$(github_repository_metadata)" "" "$GITHUB_REPOSITORY_ID" >/dev/null
+      fi
     fi
-    exact_remote_observation_apply
-
-    delivery_json="$(delivery_preview)"
-
-    run_doc_warden_v2 greenfield verify \
-      --repo "$TARGET" \
-      --authority-root "$DEV_ROOT" \
-      --repository-key "$REPOSITORY_KEY" \
-      --repository-id "$GITHUB_REPOSITORY_ID" >/dev/null
-    stage_scaffold "$REMOTE_OPERATION_ID" remote
-    if ! git -C "$TARGET" diff --cached --quiet; then
-      git -C "$TARGET" commit -m "chore: observe GitHub repository identity" >/dev/null
+    local observation_subject="chore: observe GitHub repository identity"
+    local observation_tree actual_head recovered_observation=0
+    if [ -n "$REVIEW_PACKAGE" ]; then
+      initial_head="$(read_operation_state "$state_file" initial_head)" || return
+      [ -n "$initial_head" ] || {
+        printf 'dev-new-repo: scaffold initial head is not recorded\n' >&2
+        return 1
+      }
+      observation_tree="$(read_operation_state "$state_file" observation_tree)" || return
+      actual_head="$(git -C "$TARGET" rev-parse --verify HEAD)" || return
+      if [ "$actual_head" != "$initial_head" ]; then
+        verify_operation_commit "$actual_head" "$observation_tree" "$initial_head" "$observation_subject" || return
+        [ -z "$(git -C "$TARGET" status --porcelain)" ] || return 1
+        recovered_observation=1
+      fi
     fi
-    update_operation_state "$state_file" second-committed "$GITHUB_REPOSITORY_ID"
+    if [ "$recovered_observation" -eq 0 ]; then
+      exact_remote_observation_apply
+      delivery_json="$(delivery_preview)"
+      verify_greenfield --repository-id "$GITHUB_REPOSITORY_ID" >/dev/null
+      stage_scaffold "$REMOTE_OPERATION_ID" remote
+      if [ -n "$REVIEW_PACKAGE" ]; then
+        observation_tree="$(git -C "$TARGET" write-tree)" || return
+        update_operation_state "$state_file" remote-created "$GITHUB_REPOSITORY_ID" observation_tree "$observation_tree" || return
+      fi
+      if ! git -C "$TARGET" diff --cached --quiet; then
+        git -C "$TARGET" commit -m "$observation_subject" >/dev/null
+      fi
+    fi
+    if [ -n "$REVIEW_PACKAGE" ]; then
+      actual_head="$(git -C "$TARGET" rev-parse --verify HEAD)" || return
+      verify_operation_commit "$actual_head" "$observation_tree" "$initial_head" "$observation_subject" || return
+      update_operation_state "$state_file" second-committed "$GITHUB_REPOSITORY_ID" publication_head "$actual_head" || return
+    else
+      update_operation_state "$state_file" second-committed "$GITHUB_REPOSITORY_ID"
+    fi
     phase="second-committed"
   fi
 
@@ -1183,11 +1338,30 @@ PY
     validate_remote_creation_metadata "$(github_repository_metadata)" "" "$GITHUB_REPOSITORY_ID" >/dev/null
   fi
 
+  local main_ref=refs/heads/main selected_main="" expected_main observed_main
+  if [ "$PERSONAL_CODEX" -eq 1 ] &&
+    { [ "$phase" = "second-committed" ] || [ "$phase" = "publication-attempted" ]; }; then
+    check_checkout_location
+    selected_main="$(git -C "$TARGET" rev-parse --verify "$main_ref")" || return 1
+    if [ -n "$REVIEW_PACKAGE" ] &&
+      [ "$selected_main" != "$(read_operation_state "$state_file" publication_head)" ]; then
+      printf 'dev-new-repo: pinned publication head does not match the scaffold operation\n' >&2
+      return 1
+    fi
+    local package_verification
+    package_verification="$(verify_greenfield --publication-commit "$selected_main" \
+      --creation-operation-id "$GREENFIELD_OPERATION_ID")" || {
+      printf 'dev-new-repo: pinned package publication refused: %s\n' "$package_verification" >&2
+      return 1
+    }
+  fi
+
   # DOC_WARDEN_FIXTURE_PUSH_REMOTE is fixture-mode-only: exercising this block without
   # a real SSH remote by pointing origin at a local bare repo.  The origin rewrite is
   # gated on FIXTURE_ROOT so it never fires in production (low-finding safety gate).
   if { [ -z "$FIXTURE_ROOT" ] || [ -n "${DOC_WARDEN_FIXTURE_PUSH_REMOTE:-}" ]; } && \
-      [ "$phase" = "second-committed" ] && [ "$PUSH" -eq 1 ]; then
+      { [ "$phase" = "second-committed" ] || [ "$phase" = "publication-attempted" ]; } &&
+      [ "$PUSH" -eq 1 ]; then
     if [ -n "${FIXTURE_ROOT:-}" ] && [ -n "${DOC_WARDEN_FIXTURE_PUSH_REMOTE:-}" ]; then
       git -C "$TARGET" remote set-url origin "${DOC_WARDEN_FIXTURE_PUSH_REMOTE}"
     fi
@@ -1196,38 +1370,43 @@ PY
         [ "$(git -C "$TARGET" remote get-url --push --all origin)" = "$SSH_URL" ] ||
         { printf 'dev-new-repo: native push destination changed; refusing publication\n' >&2; return 1; }
     fi
-    if [ "$PERSONAL_CODEX" -eq 1 ]; then
-      validate_remote_creation_metadata "$(github_repository_metadata)" "" "$GITHUB_REPOSITORY_ID" >/dev/null
-    fi
     check_checkout_location
-    local main_ref=refs/heads/main selected_main expected_main observed_main
-    selected_main="$(git -C "$TARGET" rev-parse --verify "$main_ref")" || return 1
-    if [ "$(git -C "$TARGET" rev-parse --verify HEAD)" != "$selected_main" ]; then
-      printf 'dev-new-repo: local HEAD does not match main; refusing publication\n' >&2
-      return 1
-    fi
-    expected_main="$selected_main"$'\t'"$main_ref"
-    observed_main="$(git -C "$TARGET" ls-remote --quiet --refs origin "$main_ref")" ||
-      { printf 'dev-new-repo: unable to read destination main; publication remains pending\n' >&2; return 75; }
-    if [ -z "$observed_main" ]; then
-      # The destination must still have no main when the push is accepted.
-      if ! git -C "$TARGET" push --no-follow-tags --force-with-lease="$main_ref:" -u origin "$main_ref:$main_ref"; then
-        printf 'dev-new-repo: push reported an error; checking the live destination\n' >&2
+    if [ -n "$REVIEW_PACKAGE" ]; then
+      validate_remote_creation_metadata "" "" || return
+      python3 -I -B "$PERSONAL_TARGET" publish-pinned "$TARGET" "$selected_main" "$SSH_URL"
+    else
+      [ "$PERSONAL_CODEX" -ne 1 ] || require_repository_identity || return
+      selected_main="$(git -C "$TARGET" rev-parse --verify "$main_ref")" || return 1
+      if [ "$(git -C "$TARGET" rev-parse --verify HEAD)" != "$selected_main" ]; then
+        printf 'dev-new-repo: local HEAD does not match main; refusing publication\n' >&2
+        return 1
       fi
+      expected_main="$selected_main"$'\t'"$main_ref"
       observed_main="$(git -C "$TARGET" ls-remote --quiet --refs origin "$main_ref")" ||
         { printf 'dev-new-repo: unable to read destination main; publication remains pending\n' >&2; return 75; }
-    fi
-    if [ -z "$observed_main" ]; then
-      printf 'dev-new-repo: source publication could not be verified; retry with --resume\n' >&2
-      return 75
-    fi
-    if [ "$observed_main" != "$expected_main" ]; then
-      printf 'dev-new-repo: destination main differs from the selected local commit; publication remains pending\n' >&2
-      return 1
+      if [ -z "$observed_main" ]; then
+        # The destination must still have no main when the push is accepted.
+        if ! git -C "$TARGET" push --no-follow-tags --force-with-lease="$main_ref:" -u origin "$main_ref:$main_ref"; then
+          printf 'dev-new-repo: push reported an error; checking the live destination\n' >&2
+        fi
+        observed_main="$(git -C "$TARGET" ls-remote --quiet --refs origin "$main_ref")" ||
+          { printf 'dev-new-repo: unable to read destination main; publication remains pending\n' >&2; return 75; }
+      fi
+      if [ -z "$observed_main" ]; then
+        printf 'dev-new-repo: source publication could not be verified; retry with --resume\n' >&2
+        return 75
+      fi
+      if [ "$observed_main" != "$expected_main" ]; then
+        printf 'dev-new-repo: destination main differs from the selected local commit; publication remains pending\n' >&2
+        return 1
+      fi
     fi
     # Publishing source never grants settings or controller enrollment authority.
     printf 'dev-new-repo: source pushed; repository-owned delivery admission remains pending\n' >&2
 
+  elif [ "$phase" = "publication-attempted" ]; then
+    printf 'dev-new-repo: pinned publication remains pending until the destination is verified\n' >&2
+    return 75
   fi
 
   delivery_json="$(delivery_preview)"

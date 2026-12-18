@@ -2,6 +2,7 @@
 """Bounded successor routing and source observation; no platform mutation authority."""
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -17,9 +18,27 @@ def unique(pairs):
     return value
 
 
-def load_policy():
-    policy = json.loads(POLICY.read_text(), object_pairs_hook=unique)
-    if set(policy) != {'schema', 'controller', 'pac_mini', 'default_disposition',
+def review_package_pin(value):
+    if (not isinstance(value, dict) or set(value) != {'repository_id', 'commit', 'manifest_sha256'}
+            or type(value['repository_id']) is not int or value['repository_id'] != 1459458379
+            or not isinstance(value['commit'], str) or not re.fullmatch('[0-9a-f]{40}', value['commit'])
+            or not isinstance(value['manifest_sha256'], str)
+            or not re.fullmatch('[0-9a-f]{64}', value['manifest_sha256'])):
+        raise ValueError('invalid Dev review package pin')
+    return value
+
+
+def scaffold_review_package(repository, policy):
+    selection = policy.get('native_review_scaffold', {})
+    for name, pin in selection.get('repositories', {}).items():
+        if name.lower() == repository.lower():
+            return pin
+    return selection.get('default')
+
+
+def load_policy(raw=None):
+    policy = json.loads(POLICY.read_text() if raw is None else raw, object_pairs_hook=unique)
+    if set(policy) - {'native_review_scaffold'} != {'schema', 'controller', 'pac_mini', 'default_disposition',
                        'repositories', 'dev_names', 'rejected_repository_ids',
                        'excluded', 'live_mutation_authorized'}:
         raise ValueError('unknown policy fields')
@@ -53,6 +72,21 @@ def load_policy():
     if dev != {'repository': 'KleinPerkins/dev', 'repository_id': 1459458379,
                'disposition': 'actions-app'}:
         raise ValueError('successor identity mismatch')
+    if 'native_review_scaffold' in policy:
+        selection = policy['native_review_scaffold']
+        if not isinstance(selection, dict) or set(selection) - {'default', 'repositories'}:
+            raise ValueError('invalid scaffold review package policy')
+        overrides = selection.get('repositories', {})
+        if (not isinstance(overrides, dict)
+                or len({name.lower() for name in overrides}) != len(overrides)
+                or any(not re.fullmatch(r'KleinPerkins/[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}', name)
+                       or name.lower().endswith(('.', '.git'))
+                       or name.lower() in {'kleinperkins/repo-platform', 'kleinperkins/dev-main-sync'}
+                       or classify(name, policy) != 'unenrolled' for name in overrides)):
+            raise ValueError('invalid scaffold review package repository')
+        for pin in (selection.get('default'), *overrides.values()):
+            if pin is not None:
+                review_package_pin(pin)
     return policy
 
 
@@ -109,12 +143,16 @@ def observe(root, policy):
 
 def main(argv):
     policy = load_policy()
-    if len(argv) != 2 or argv[0] not in {'classify', 'observe'}:
-        raise ValueError('usage: delivery-policy.py classify <owner/name> | observe <repo>')
+    if len(argv) != 2 or argv[0] not in {'classify', 'observe', 'scaffold-review-package'}:
+        raise ValueError('usage: delivery-policy.py classify|scaffold-review-package <owner/name> | observe <repo>')
     if argv[0] == 'classify':
         print(classify(argv[1], policy))
-    else:
+    elif argv[0] == 'observe':
         print('\t'.join(observe(argv[1], policy)))
+    else:
+        pin = scaffold_review_package(argv[1], policy)
+        if pin is not None:
+            print(json.dumps(pin, sort_keys=True, separators=(',', ':')))
 
 
 if __name__ == '__main__':
