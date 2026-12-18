@@ -4,6 +4,7 @@ import argparse
 import fcntl
 import importlib.util
 import os
+import re
 import selectors
 import subprocess
 import sys
@@ -29,6 +30,28 @@ legacy = load('local_review')
 creation = load('create_review_pr')
 require = contract.require
 MAX_INPUT = legacy.MAX_INPUT
+SHARED_CONTEXT = ('\nContext format shared-blob/v1: a context row with exactly "base" (text) and '
+                  '"shared_blob": true supplies that same regular-file text and mode at BOTH revisions; '
+                  'it is not a deletion. An ordinary row supplies only its explicit "base"/"head" sides. '
+                  'Do not infer identical modes from equal explicit text. Review all supplied evidence; '
+                  'return incomplete coverage if you cannot interpret this format.\n')
+
+
+def expand_context(context):
+    require(isinstance(context, dict), 'invalid review context')
+    expanded = {}
+    for path, row in context.items():
+        require(isinstance(row, dict) and row, 'invalid review context row')
+        if set(row) == {'base', 'shared_blob'} and row['shared_blob'] is True:
+            sides = {'base': row['base'], 'head': row['base']}
+        else:
+            require(set(row) <= {'base', 'head'}, 'unknown or conflicting review context encoding')
+            sides = row
+        for value in sides.values():
+            require(isinstance(value, str), 'invalid review context text')
+            value.encode('utf-8')
+        expanded[path] = sides
+    return expanded
 
 
 def status_log(root, **event):
@@ -123,8 +146,15 @@ def run_child(argv, *, cwd, input_data, timeout, env, on_start, on_chunk=None):
                 child.stderr.close()
 
 
+def envelope(packet, instructions, schema):
+    return contract.canonical({'instructions': instructions, 'packet': packet, 'response_schema': schema})
+
+
 def invoke(route, packet, instructions, progress, *, schema=contract.REPORT_SCHEMA):
-    data = contract.canonical({'instructions': instructions, 'packet': packet, 'response_schema': schema})
+    return _invoke(route, packet, instructions, progress, schema, envelope(packet, instructions, schema))
+
+
+def _invoke(route, packet, instructions, progress, schema, data):
     require(len(data) <= MAX_INPUT, 'review packet exceeds limit')
     if route['kind'] == 'local':
         body = contract.canonical({'model': route['model'], 'stream': False,
@@ -225,13 +255,20 @@ def page_comments(api, prefix, number):
     raise contract.Invalid('review comment page limit')
 
 
-def freeze(repo, name, pr, base, context):
+def freeze(repo, name, pr, base, context, *, shared=False):
     git = lambda *args: legacy.git(repo, *args)
+    if shared:
+        top = Path(os.fsdecode(git('rev-parse', '--show-toplevel').removesuffix(b'\n')))
+        require(Path(repo).resolve() == top.resolve(), 'shared context requires the repository top level')
     head = pr['head']['sha']
     raw_policy = git('show', base + ':.github/review-enrollments.json')
     policy = contract.parse(raw_policy)
     require(policy.get('repository_id') == creation.REPOSITORY_ID and name in policy['repository_names']
             and policy.get('portable_review') == 'v2', 'portable review policy is not active on the base')
+    if shared:
+        require(name == 'KleinPerkins/dev' and policy.get('enabled') is True
+                and not any(key.startswith('portable_review_') for key in policy),
+                'shared context requires ordinary Dev v2')
     merge = git('merge-base', base, head).decode().strip()
     diff = git('diff', '--no-ext-diff', '--no-textconv', '--no-color', '--binary', base + '...' + head, '--')
     core = {'repository': name, 'repository_id': creation.REPOSITORY_ID, 'head_sha': head, 'base_sha': base,
@@ -245,12 +282,20 @@ def freeze(repo, name, pr, base, context):
         require(contract.matching(path, '[A-Za-z0-9_./-]+') and not path.startswith(('/', '-'))
                 and all(part not in ('.', '..', '') for part in path.split('/')), 'invalid context path')
         revisions = {}
+        entries = {}
         for side, revision in [('head', head), ('base', base)]:
             entry = git('ls-tree', revision, '--', path)
             if entry:
                 require(entry.startswith((b'100644 blob ', b'100755 blob ')), 'context must be a regular file')
+                if shared:
+                    require(re.fullmatch(rb'100(?:644|755) blob [a-f0-9]{40}\t' + re.escape(path.encode()) + rb'\n',
+                                         entry) is not None, 'context must identify one exact regular path')
+                    entries[side] = entry
                 revisions[side] = git('show', revision + ':' + path).decode()
         require(bool(revisions), 'context file is absent from both revisions')
+        if shared and entries.get('base') == entries.get('head'):
+            require(revisions['base'] == revisions['head'], 'same context blob returned different text')
+            revisions = {'base': revisions['base'], 'shared_blob': True}
         packet['context'][path] = revisions
     return packet
 
@@ -270,15 +315,32 @@ def inherited(comments, current, sender_id):
     return blockers, prior['p3']
 
 
-def capture(api, root, repo, name, number, routes, context):
+def capture(api, root, repo, name, number, routes, context, *, _shared=None):
     status_log(root, stage='preflight_started')
     check = 'verify GitHub access and the PR'
     try:
+        options = {}
+        if _shared is not None:
+            # The CLI cannot supply an independently qualified attempt verifier.
+            route_sha, attest = _shared
+            require(name == 'KleinPerkins/dev' and len(routes) == 1, 'shared context requires one qualified Dev route')
+            route = dict(routes[0])
+            require(route.get('repository_id') == creation.REPOSITORY_ID and route.get('kind') == 'codex'
+                    and route.get('timeout') == 360 and route.get('credential_store') == 'file'
+                    and contract.digest(contract.canonical(route)) == route_sha and callable(attest),
+                    'shared context route or verifier is not qualified')
+            routes = [route]
+            options['shared'] = True
         creation.owner(api.call('GET', '/user'))
         pr, base = target(api, name, number)
         creation.owner(pr['user'])
         check = 'prepare the exact change and requested context'
-        packet = freeze(repo, name, pr, base, context)
+        packet = freeze(repo, name, pr, base, context, **options)
+        instructions = contract.RUBRIC
+        if options:
+            require(set(packet['context']) == set(context), 'incomplete review context')
+            expand_context(packet['context'])
+            instructions += SHARED_CONTEXT
         current = packet['tuple']
         check = 'load prior review records'
         prefix = '/repos/' + name
@@ -287,6 +349,7 @@ def capture(api, root, repo, name, number, routes, context):
         check = 'verify that the configured routes are allowed for this repository'
         for route in routes:
             require(route['repository_id'] == current['repository_id'], 'route not authorized for this repository')
+        shared_input = envelope(packet, instructions, contract.REPORT_SCHEMA) if options else None
     except (ValueError, TypeError, KeyError, OSError, legacy.CaptureError, subprocess.SubprocessError):
         status_log(root, stage='preflight_rejected', reason=f'Dev could not {check}. No reviewer was started.')
         raise
@@ -296,10 +359,16 @@ def capture(api, root, repo, name, number, routes, context):
         started = contract.utc()
         progress('dispatch')
         try:
-            report, raw = invoke(route, packet, contract.RUBRIC, progress)
+            if shared_input is None:
+                report, raw = invoke(route, packet, instructions, progress)
+            else:
+                report, raw = _invoke(route, packet, instructions, progress, contract.REPORT_SCHEMA, shared_input)
             contract.validate_report(report)
             require({row['id'] for row in report['resolutions']}
                     <= {row['id'] for row in packet['prior_blockers'] + packet['prior_p3']}, 'unknown resolution')
+            if shared_input is not None:
+                require(attest(attempt, route_sha, contract.digest(shared_input), contract.digest(raw)) is True,
+                        'shared context interpretation is unverified')
         except (ValueError, OSError, KeyError, TypeError, legacy.CaptureError, subprocess.SubprocessError):
             progress('failed_to_return_a_usable_report')
             if route is not routes[-1]:
@@ -314,7 +383,7 @@ def capture(api, root, repo, name, number, routes, context):
         require(len(body.encode()) <= contract.MAX_RECORD, 'review record exceeds publication limit')
         # Recheck both frozen bytes and remote identity before publishing any review.
         fresh, fresh_base = target(api, name, number)
-        require(freeze(repo, name, fresh, fresh_base, context) == {k: v for k, v in packet.items()
+        require(freeze(repo, name, fresh, fresh_base, context, **options) == {k: v for k, v in packet.items()
                 if k not in ('prior_blockers', 'prior_p3')} and page_comments(api, prefix, number) == comments,
                 'PR, context, or prior findings changed during review')
         posted = api.call('POST', prefix + f'/issues/{number}/comments', {'body': body})

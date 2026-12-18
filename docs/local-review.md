@@ -70,7 +70,20 @@ python3 -I -B scripts/review_runner.py ready --pr 123
 ```
 
 Use `--context path` to include another tracked text file from the frozen
-revisions when coverage requires it. Address blockers and request a fresh
+revisions when coverage requires it. The CLI still sends each available side
+explicitly. The separate `shared-blob/v1` capture path is not enabled by the
+CLI or by route configuration. Its single qualified ordinary Dev Codex route
+would receive `{ "base": "...", "shared_blob": true }` for an exact same-path
+match of regular-file text, mode and blob. The marker supplies both sides, not
+a deletion. Absent, changed and mode-different sides stay explicit.
+
+This format needs an independently qualified verifier of the exact route,
+attempt, canonical input and returned capture. Unverified interpretation
+cannot produce a witness. An attributed, valid incomplete report still
+preserves adverse findings without admitting the PR. Deliver the producer
+through the unchanged legacy packet before any separate format enablement.
+
+Address blockers and request a fresh
 review. A reviewer reporting a resolved blocker must supply the same finding ID
 and supporting evidence. If the base or policy moves, capture against the new
 base. If a ready PR becomes stale, refresh the review and CI before merge.

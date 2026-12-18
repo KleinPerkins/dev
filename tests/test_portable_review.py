@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -126,6 +127,21 @@ class ReviewContractTests(unittest.TestCase):
 
 
 class ReviewRunnerTests(unittest.TestCase):
+    def test_shared_context_exact_closed_rows(self):
+        rows = {'equal': {'base': '漢\n\r\n"\\', 'shared_blob': True}, 'empty': {'base': '', 'shared_blob': True},
+                'base-only': {'base': ''}, 'head-only': {'head': ''}, 'distinct': {'base': 'a', 'head': 'b'}}
+        expected = dict(rows, equal={'base': '漢\n\r\n"\\', 'head': '漢\n\r\n"\\'}, empty={'base': '', 'head': ''})
+        self.assertEqual(contract.canonical(runner.expand_context(contract.parse(contract.canonical(rows)))),
+                         contract.canonical(expected))
+        for row in ({}, {'shared_blob': True}, {'base': None, 'shared_blob': True},
+                    {'base': '', 'shared_blob': False}, {'base': '', 'shared_blob': 1},
+                    {'base': '', 'head': '', 'shared_blob': True}, {'base': '', 'unknown': True},
+                    {'head': '\ud800'}, {'base': '', 'extra': ''}):
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                runner.expand_context({'file': row})
+        with self.assertRaisesRegex(contract.Invalid, 'duplicate JSON field'):
+            contract.parse(b'{"file":{"base":"","base":"second","shared_blob":true}}')
+
     def test_preflight_records_where_review_stopped_without_logging_inputs(self):
         api = Mock()
         user = {'id': runner.creation.OWNER_ID, 'type': 'User'}
@@ -188,6 +204,267 @@ class ReviewRunnerTests(unittest.TestCase):
                 self.assertEqual(runner.capture(api, Path(tmp), None, current['repository'], 2, routes, []),
                                  expected)
                 self.assertEqual(invoke.call_count, count)
+
+
+class SharedContextCaptureTests(unittest.TestCase):
+    paths = ('same', 'equal-elsewhere', 'empty', 'changed', 'mode', 'removed', 'added')
+    ordinary_enrollment = dict(repository_id=1459458379, repository_names=['KleinPerkins/dev'],
+                               enabled=True, portable_review='v2')
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.repo = self.root / 'repo'
+        self.repo.mkdir()
+        self.git('init', '-q')
+        self.git('remote', 'add', 'origin', 'https://github.com/KleinPerkins/dev.git')
+        self.sink = self.root / 'fixture-sink'
+        self.sink.write_text('#!'+sys.executable+' -I\n'+'''import hashlib,json,os,pathlib,stat,sys
+args=sys.argv
+assert stat.S_ISREG(os.fstat(0).st_mode) and sys.stdin.seekable() and args[-1]=='-'
+canon=lambda v:json.dumps(v,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()
+sha=lambda v:hashlib.sha256(v).hexdigest()
+raw=sys.stdin.buffer.read()
+packet=json.loads(raw)
+i=next(x.split('=',1)[1] for x in args if x.startswith('model_instructions_file='))
+instructions=pathlib.Path(json.loads(i)).read_text()
+schema=json.loads(pathlib.Path(args[args.index('--output-schema')+1]).read_bytes())
+assert 'shared-blob/v1' in instructions and 'not a deletion' in instructions
+encoded=sha(canon(dict(packet=packet,instructions=instructions,response_schema=schema)))
+for path,row in list(packet['context'].items()):
+    if 'shared_blob' in row:
+        assert set(row)=={'base','shared_blob'} and row['shared_blob'] is True
+        packet['context'][path]=dict(base=row['base'],head=row['base'])
+    else:
+        assert row and set(row)<={'base','head'}
+body=pathlib.Path(__file__).with_name('report.json').read_text()
+pathlib.Path(args[args.index('--output-last-message')+1]).write_text(body)
+for event in (dict(type='thread.started',thread_id='fixture'),dict(type='turn.started'),
+              dict(type='item.completed',item=dict(type='agent_message',text=body)),
+              dict(type='turn.completed',proof=[len(raw),encoded,sha(canon(packet))])):
+    print(json.dumps(event))
+''')
+        self.sink.chmod(0o700)
+        self.route = dict(name='fixture', kind='codex', repository_id=runner.creation.REPOSITORY_ID,
+                          timeout=360, cli=str(self.sink), profile=str(self.root/'unused'), credential_store='file')
+        self.pin = contract.digest(contract.canonical(self.route))
+        self.owner = {'id': runner.creation.OWNER_ID, 'type': 'User'}
+
+    def git(self, *args, data=None):
+        env = dict(PATH='/usr/bin:/bin', LANG='C', LC_ALL='C', GIT_CONFIG_NOSYSTEM='1',
+                   GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT='0')
+        return subprocess.run(['/usr/bin/git', '-C', str(self.repo), '-c', 'core.hooksPath=/dev/null', *args],
+                              input=data, env=env, check=True, capture_output=True, timeout=10).stdout
+
+    def obj(self, kind, data):
+        return self.git('hash-object', '-w', '-t', kind, '--stdin', data=data).decode().strip()
+
+    def tree(self, files):
+        rows = []
+        for name, value in sorted(files.items()):
+            if isinstance(value, dict):
+                mode, kind, ref = '040000', 'tree', self.tree(value)
+            else:
+                mode, data = value if isinstance(value, tuple) else ('100644', value)
+                kind, ref = 'blob', self.obj('blob', data)
+            rows.append(f'{mode} {kind} {ref}\t{name}\n')
+        return self.git('mktree', data=''.join(rows).encode()).decode().strip()
+
+    def commit_object(self, files, parent=''):
+        parent_row = f'parent {parent}\n' if parent else ''
+        identity = 'Fixture <fixture@example.invalid> 1 +0000\n'
+        return self.obj('commit', (f'tree {self.tree(files)}\n{parent_row}author {identity}'
+                                   f'committer {identity}\nFixture only\n').encode())
+
+    def source(self, value, policy='fixture policy', *, enrollment=None):
+        raw_enrollment = contract.canonical(self.ordinary_enrollment if enrollment is None else enrollment)
+        stable = {'.github': {'review-enrollments.json': raw_enrollment}, '_ops': {'POLICY.md': policy.encode()},
+                  'same': value.encode(), 'equal-elsewhere': value.encode(), 'empty': b''}
+        base = self.commit_object(dict(stable, changed=b'before\n', mode=b'equal\n', removed=b''))
+        head = self.commit_object(dict(stable, changed=b'after\n', mode=('100755', b'equal\n'), added=b''), base)
+        self.git('checkout', '-q', '--detach', head)
+        pr = dict(number=2, node_id='PR_fixture', state='open', draft=True, merged=False, user=self.owner,
+                  head=dict(sha=head,repo=dict(id=self.route['repository_id'])),
+                  base=dict(sha=base,ref='main',repo=dict(id=self.route['repository_id'])))
+        if enrollment is not None:
+            return pr
+        explicit = runner.freeze(self.repo, 'KleinPerkins/dev', pr, base, self.paths)
+        self.assertIn('old mode 100644\nnew mode 100755', explicit['untrusted_candidate_diff'])
+        self.assertEqual(explicit['context'], {
+            'same': {'base': value, 'head': value}, 'equal-elsewhere': {'base': value, 'head': value},
+            'empty': {'base': '', 'head': ''}, 'changed': {'base': 'before\n', 'head': 'after\n'},
+            'mode': {'base': 'equal\n', 'head': 'equal\n'}, 'removed': {'base': ''}, 'added': {'head': ''}})
+        previous = report('P2')
+        previous['findings'].append(dict(finding('P3'), id='prior-p3'))
+        prior = record(previous, dict(explicit['tuple'],head_sha=base))
+        explicit.update(prior_blockers=[dict(previous['findings'][0], reviewed_head=base)], prior_p3=prior['p3'])
+        compact = dict(explicit, context=dict(explicit['context']))
+        for path in ('same', 'equal-elsewhere', 'empty'):
+            compact['context'][path] = dict(base=explicit['context'][path]['base'], shared_blob=True)
+        return pr, explicit, compact, comment(prior, 101)
+
+    def frame(self, packet):
+        return contract.canonical(dict(packet=packet, instructions=contract.RUBRIC+runner.SHARED_CONTEXT,
+                                       response_schema=contract.REPORT_SCHEMA))
+
+    def capture_case(self, source, result, *, refusal=None, expected='pass', attestation='exact', drift=False,
+                     routes=None, paths=None, repo=None, preflight_only=False):
+        pr, explicit, compact, prior = source
+        pr = dict(pr)
+        history = [dict(body='unrelated', id=i, user={'id': 1, 'type': 'User'}) for i in range(1,101)]
+        if prior is not None:
+            history.append(dict(prior))
+        reads, posts, proofs, checked = [], [], [], []
+        namespace = '/repos/KleinPerkins/dev'
+
+        def api_call(method, path, value=None):
+            if method == 'POST':
+                self.assertEqual(path, namespace+'/issues/2/comments')
+                row = comment(contract.parse(value['body'].removeprefix(contract.MARKER)), 102)
+                posts.append(row)
+                history.append(row)
+                return row
+            if path == '/user':
+                return self.owner
+            if path == namespace:
+                return dict(id=self.route['repository_id'], full_name='KleinPerkins/dev', private=False,
+                            default_branch='main')
+            if path.endswith('/pulls/2'):
+                return pr
+            if path.endswith('/ref/heads/main'):
+                return {'object': {'sha':pr['base']['sha']}}
+            page = int(path.rsplit('=',1)[1])
+            reads.append(page)
+            return [dict(row) for row in history[(page-1)*100:page*100]]
+
+        api = Mock()
+        api.call.side_effect = api_call
+        (self.root/'report.json').write_bytes(contract.canonical(result))
+        run_child = runner.run_child
+
+        def observe(argv, **kwargs):
+            self.assertEqual(argv[0], str(self.sink))
+            self.assertEqual(kwargs['input_data'], contract.canonical(compact))
+            raw = run_child(argv, **kwargs)
+            local = contract.parse(raw.splitlines()[-1])['proof']
+            self.assertEqual(local, [len(kwargs['input_data']), contract.digest(self.frame(compact)),
+                                     contract.digest(contract.canonical(explicit))])
+            proofs.append((local[1], contract.digest(raw)))
+            if drift == 'history':
+                history[-1]['updated_at'] = 'changed'
+            if drift == 'tuple':
+                pr['node_id'] = 'PR_drift'
+            return raw
+
+        def attest(attempt, route, frame, raw):
+            checked.append(attempt)
+            self.assertRegex(attempt, r'^[0-9a-f]{32}$')
+            self.assertEqual((route,frame,raw), (self.pin,*proofs[-1]))
+            observed = [attempt, self.pin, *proofs[-1]]
+            if attestation != 'exact':
+                observed[attestation] = 'unattributed'
+            return observed == [attempt, route, frame, raw]
+
+        with tempfile.TemporaryDirectory(dir=self.root) as state, patch.object(
+                runner, 'run_child', side_effect=observe) as child:
+            args = (api, Path(state), repo or self.repo, 'KleinPerkins/dev', 2,
+                    routes or [self.route], paths or self.paths)
+            if refusal:
+                with self.assertRaisesRegex(contract.Invalid, refusal):
+                    runner.capture(*args, _shared=(self.pin,attest))
+            else:
+                self.assertEqual(runner.capture(*args, _shared=(self.pin,attest)), expected)
+            events = [contract.parse(line) for line in (Path(state)/'progress.jsonl').read_bytes().splitlines()]
+            self.assertNotIn('trying_fallback', [row['stage'] for row in events])
+            if preflight_only:
+                self.assertEqual([row['stage'] for row in events], ['preflight_started', 'preflight_rejected'])
+                self.assertTrue(all('attempt' not in row for row in events))
+                child.assert_not_called()
+                self.assertEqual((reads, posts, proofs, checked), ([], [], [], []))
+        if posts:
+            self.assertEqual(reads, [1,2,1,2])
+            self.assertEqual(contract.parse(posts[0]['body'].removeprefix(contract.MARKER))['id'], checked[0])
+        return api, history, posts, proofs, checked
+
+    def test_shared_context_requires_repository_top_level(self):
+        source = self.source('same blob')
+        pr = source[0]
+        compact = runner.freeze(self.repo, 'KleinPerkins/dev', pr, pr['base']['sha'], self.paths, shared=True)
+        self.assertEqual(compact['context']['mode'], {'base': 'equal\n', 'head': 'equal\n'})
+        self.assertEqual(runner.expand_context(compact['context']), source[1]['context'])
+        nested = self.repo / '_ops'
+        with patch.object(runner.legacy, 'git', wraps=runner.legacy.git) as git:
+            self.capture_case(source, report(), repo=nested, preflight_only=True,
+                              refusal='shared context requires the repository top level')
+        git.assert_called_once_with(nested, 'rev-parse', '--show-toplevel')
+
+    def test_staged_enrollment_refuses_before_dispatch(self):
+        pr = self.source('same blob', enrollment=dict(self.ordinary_enrollment, portable_review='staged'))
+        self.capture_case((pr, None, None, None), report(), preflight_only=True,
+                          refusal='portable review policy is not active on the base')
+
+    def test_signed_enrollment_refuses_before_dispatch(self):
+        for signing in ({'required': True}, None):
+            with self.subTest(signing=signing):
+                pr = self.source('same blob', enrollment=dict(self.ordinary_enrollment,
+                                                              portable_review_signing=signing))
+                self.capture_case((pr, None, None, None), report(), preflight_only=True,
+                                  refusal='shared context requires ordinary Dev v2')
+
+    def test_real_git_transport_and_inclusive_boundary(self):
+        overhead = len(self.frame(self.source('tail')[2]))
+        clear = report(resolutions=[dict(id='empty-input', evidence='The changed fixture extends coverage.')])
+        for token in ('A', '漢😃\r\n"\\'):
+            width = 2*(len(contract.canonical(token))-2)
+            for delta in (-1,0,1):
+                size = runner.MAX_INPUT+delta
+                with self.subTest(token=token,size=size):
+                    count, fill = divmod(size-overhead,width)
+                    src = self.source(token*count+'tail','fixture policy'+'x'*fill)
+                    self.assertEqual(len(self.frame(src[2])),size)
+                    api, history, posts, proofs, checked = self.capture_case(
+                        src,clear,expected='unavailable' if delta>0 else 'pass')
+                    self.assertEqual((len(posts),len(proofs),len(checked)), (0,0,0) if delta>0 else (1,1,1))
+                    if posts:
+                        selected, _ = contract.choose_record(history,src[1]['tuple'],datetime.now(timezone.utc),
+                                                             self.owner['id'])
+                        self.assertEqual(selected['p3'][0]['id'],'prior-p3')
+                    else:
+                        with self.assertRaises(contract.Invalid):
+                            runner.ready(api,self.repo,'KleinPerkins/dev',2)
+                        self.assertEqual(posts,[])
+
+    def test_incomplete_adverse_survives_but_never_admits(self):
+        src = self.source('same blob')
+        incomplete = report('P2',coverage='incomplete',
+                            resolutions=[dict(id='empty-input',evidence='Uncredited claim.'),
+                                         dict(id='prior-p3',evidence='Uncredited claim.')])
+        incomplete['findings'][0]['id'] = 'current-blocker'
+        incomplete['findings'].append(dict(finding('P3'),id='current-p3'))
+        api, history, posts, proofs, checked = self.capture_case(src,incomplete,expected='fail')
+        self.assertEqual((len(posts),len(proofs),len(checked)),(1,1,1))
+        blockers, p3 = runner.inherited(history,src[1]['tuple'],self.owner['id'])
+        self.assertEqual({f['id'] for f in blockers},{'empty-input','current-blocker'})
+        self.assertEqual({f['id'] for f in p3},{'prior-p3','current-p3'})
+        with self.assertRaisesRegex(contract.Invalid, 'blockers or incomplete coverage'):
+            runner.ready(api,self.repo,'KleinPerkins/dev',2)
+        self.assertEqual(len(posts),1)
+
+    def test_unverified_invalid_or_drift_never_publishes(self):
+        src = self.source('same blob')
+        for kw, result, outcomes in (
+                *((dict(attestation=field,expected='unavailable'),report(),(0,1,1)) for field in range(4)),
+                (dict(expected='unavailable'),dict(report(),coverage='unknown'),(0,1,0)),
+                (dict(drift='history',refusal='prior findings changed'),report(),(0,1,1)),
+                (dict(drift='tuple',refusal='PR, context, or prior findings changed'),report(),(0,1,1)),
+                (dict(routes=[dict(self.route,cli='/unused')],refusal='route or verifier is not qualified'),
+                 report(),(0,0,0)),
+                (dict(routes=[self.route,self.route],refusal='one qualified Dev route'),report(),(0,0,0)),
+                (dict(paths=self.paths+('absent',),refusal='absent from both'),report(),(0,0,0))):
+            with self.subTest(case=kw):
+                _,_,posts,proofs,checked = self.capture_case(src,result,**kw)
+                self.assertEqual((len(posts),len(proofs),len(checked)),outcomes)
 
 
 class P3IssuesTests(unittest.TestCase):
