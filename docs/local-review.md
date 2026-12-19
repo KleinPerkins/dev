@@ -75,7 +75,13 @@ explicitly. The separate `shared-blob/v1` capture path is not enabled by the
 CLI or by route configuration. Its single qualified ordinary Dev Codex route
 would receive `{ "base": "...", "shared_blob": true }` for an exact same-path
 match of regular-file text, mode and blob. The marker supplies both sides, not
-a deletion. Absent, changed and mode-different sides stay explicit.
+a deletion. A same-path regular file with changed text and the same mode can
+instead use `{ "base": "...", "head_edge_edit": [p, "middle", s] }` when that
+row uses fewer canonical JSON bytes than explicit sides. The head is the
+first `p` Unicode code points of the base, the literal middle, then the last
+`s` base code points (none when `s` is zero), without overlap or normalization.
+Absent and mode-different sides stay explicit, as do changed rows without
+byte savings.
 
 This format needs an independently qualified verifier of the exact route,
 attempt, canonical input and returned capture. Unverified interpretation
