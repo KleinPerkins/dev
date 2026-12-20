@@ -729,6 +729,110 @@ class ImmutableScopeTests(unittest.TestCase):
         held = self.use_readback(adverse, adverse_criteria)
         self.assertEqual((held['outcome'], len(held['open_blockers'])), ('incomplete', 1))
 
+    def test_legacy_terminal_keeps_released_projection_and_record_bytes(self):
+        first, criteria = self.publication_input('P1')
+        raw = publication.project(**first)
+        self.assertEqual(E.digest(raw), '03fb7c0f55ebdc762fb9536325411fb3e956d6ee26e5fd60d374fdb14ffff7b5')
+        prior = self.use_readback(first, criteria)
+        self.assertEqual((prior['outcome'], prior['tip']),
+                         ('blocked', 'f5babb74d0dbed87e8b7e129e4e76530781c3b1e5e6cd61b51b8ccdf1bb21833'))
+        clean, criteria = self.sticky_followup(first)
+        finding, = prior['open_blockers']
+        fix = dict(id=finding['finding']['id'], prior_sha256=finding['finding_sha256'],
+                   head_sha=clean['binding']['head_sha'], source_ref=clean['summary']['html_url'],
+                   evidence='The exact new source restores the verified timer limit.')
+        result = self.use_readback(clean, criteria, history=[prior['record']], history_tip=prior['tip'],
+                                   verified_resolutions=[fix])
+        self.assertEqual((result['outcome'], result['tip']),
+                         ('pass', '0546907af8b9992a92ef647e66aff12482302a402e94c85067f94e83ac5c9751'))
+
+    def canary_observation(self, original):
+        repo = 'KleinPerkins/kp-pr-bot-canary'
+        payload = E.parse_json(E.canonical({k: v for k, v in original.items() if k != 'source'})
+                               .replace(b'Example/product', repo.encode()))
+        payload['source'] = original['source']
+        binding, producer = payload['binding'], payload['producer']
+        binding.update(repository_id=1297059298, workflow_ref=f'{repo}/.github/workflows/native-review.yml@refs/heads/main')
+        for row in (producer, producer['threads'], producer.get('sticky_update')):
+            if row is not None:
+                row['binding'] = deepcopy(binding)
+        producer['pass_input_sha256'] = dict.fromkeys(publication.PASSES, publication.review_input_digest(
+            binding, payload['scope'], payload['brief_text'], payload['material']))
+        end = producer['completed_at'][:-3]
+        producer['terminal'] = dict(binding=deepcopy(binding), status='completed', conclusion='success',
+                                    schema='canary-same-attempt-success-observation/v1',
+                                    receipt_observed_at=end+'05Z', carrier_closed_at=end+'06Z',
+                                    attempt_success_observed_at=end+'07Z', original_sha256='f'*64)
+        self.attest_final(payload)
+        return payload
+
+    def test_canary_success_observation_preserves_blocker_and_requires_exact_fresh_clean(self):
+        original, criteria = self.publication_input('P1')
+        first = self.canary_observation(original)
+        self.assertEqual(self.use_readback(first, criteria)['outcome'], 'incomplete')
+        prior = self.use_readback(first, criteria, attempt_observation=True)
+        self.assertEqual(prior['outcome'], 'blocked')
+        current, criteria = self.sticky_followup(original)
+        clean = self.canary_observation(current)
+        self.assertNotEqual(first['binding']['head_sha'], clean['binding']['head_sha'])
+        history = dict(history=[prior['record']], history_tip=prior['tip'], attempt_observation=True)
+        self.assertEqual(self.use_readback(clean, criteria, **history)['outcome'], 'blocked')
+        finding, = prior['open_blockers']
+        fix = dict(id=finding['finding']['id'], prior_sha256=finding['finding_sha256'],
+                   head_sha=clean['binding']['head_sha'], source_ref=clean['summary']['html_url'],
+                   evidence='The exact new source restores the verified timer limit.')
+        opts = dict(history, verified_resolutions=[fix])
+        passed = self.use_readback(clean, criteria, **opts)
+        self.assertEqual((passed['outcome'], passed['open_blockers']), ('pass', []))
+        stored = E.parse_json(passed['record'])
+        data = stored['evidence']
+        self.assertEqual(stored['previous'], prior['tip'])
+        self.assertEqual(data['completed_at'], clean['producer']['completed_at'])
+        self.assertEqual(data['binding'], clean['binding'])
+        publication_data = data['extensions']['publication']
+        self.assertEqual(publication_data['body_sha256'], E.digest(clean['summary']['body'].encode()))
+        self.assertEqual(publication_data['updated_at'], clean['summary']['updated_at'])
+        terminal = clean['producer']['terminal']
+        self.assertEqual(publication_data['same_attempt_success_observation'],
+                         {k: v for k, v in terminal.items() if k not in ('binding', 'status', 'conclusion')})
+
+        bad = {
+            'absent': None,
+            'missing carrier': {k: v for k, v in terminal.items() if k != 'carrier_closed_at'},
+            'untrusted receipt digest': dict(terminal, original_sha256='bad'),
+            'legacy finish is not observation': dict(binding=clean['binding'], status='completed',
+                                                    conclusion='success', completed_at=clean['producer']['completed_at']),
+            'contradictory finish': dict(terminal, completed_at=clean['producer']['completed_at']),
+            'failed': dict(terminal, conclusion='failure'),
+            'ongoing': dict(terminal, status='in_progress'),
+            'wrong attempt': dict(terminal, binding=dict(clean['binding'], run_attempt=2)),
+            'wrong run': dict(terminal, binding=dict(clean['binding'], run_id=123)),
+            'wrong revision': dict(terminal, binding=dict(clean['binding'], head_sha=first['binding']['head_sha'])),
+            'before carrier': dict(terminal, attempt_success_observed_at=terminal['receipt_observed_at']),
+            'future': dict(terminal, attempt_success_observed_at='2026-12-16T12:01:11Z'),
+        }
+
+        def held(payload, clock=criteria['now']):
+            result = self.use_readback(payload, criteria, now=clock, **opts)
+            self.assertIn(result['outcome'], ('incomplete', 'invalid'))
+            self.assertEqual((result['record'], result['tip'], result['open_blockers']),
+                             (None, prior['tip'], prior['open_blockers']))
+
+        for label, observed in bad.items():
+            with self.subTest(label=label):
+                payload = deepcopy(clean)
+                payload['producer']['terminal'] = observed
+                held(payload)
+        for key in ('publication_final', 'threads'):
+            with self.subTest(missing=key):
+                payload = deepcopy(clean)
+                del payload['producer'][key]
+                held(payload)
+        held(clean, '2026-12-16T13:01:02Z')
+        foreign = deepcopy(current)
+        foreign['producer']['terminal'] = dict(terminal, binding=foreign['binding'])
+        self.assertEqual(self.use_readback(foreign, criteria, attempt_observation=True)['outcome'], 'incomplete')
+
     def test_sticky_update_holds_without_unique_exact_independent_attribution(self):
         previous, first_criteria = self.publication_input('P1')
         older = self.use_readback(previous, first_criteria)

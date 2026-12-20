@@ -46,8 +46,10 @@ def prior_threads(producer, history, tip, binding):
 
 
 def evaluate(git, *, binding, producer, summary, reviews, inline, files, brief_text, material, requested,
-             policy, history, history_tip, now, verified_resolutions=(), git_unavailable=None):
+             policy, history, history_tip, now, verified_resolutions=(), git_unavailable=None,
+             attempt_observation=False):
     """Use protected readers; declare a custom operational Git error such as local_review.CaptureError."""
+    need(type(attempt_observation) is bool, 'invalid attempt observation mode')
     errors = (OSError, SubprocessError)
     if git_unavailable is not None:
         need(isinstance(git_unavailable, type) and issubclass(git_unavailable, Exception)
@@ -84,11 +86,16 @@ def evaluate(git, *, binding, producer, summary, reviews, inline, files, brief_t
     need(all(policy['severity_maps']['factory'].get(label, {}).get(meaning) == label
              for label, meaning in PRIORITY.items()), 'native policy does not preserve review priorities')
     try:
+        observation = {}
+        if attempt_observation:
+            # Only the protected settlement caller may select the V3 dialect, never the publication.
+            evidence._time(now)
+            observation['attempt_observation_at'] = now
         raw = project(binding=binding, scope=scope, producer=producer, summary=summary, reviews=reviews,
                       inline=inline, files=files, brief_text=brief_text, material=material, source=source,
                       requested=requested,
                       verified_resolutions=verified_resolutions,
-                      prior_history=prior_threads(producer, history, history_tip, binding))
+                      prior_history=prior_threads(producer, history, history_tip, binding), **observation)
     except (ScopeError, evidence.Invalid, TypeError, KeyError, IndexError, AttributeError):
         raw = None
     def assess(observation):
