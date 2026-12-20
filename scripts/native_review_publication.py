@@ -140,6 +140,25 @@ def terminal_status(producer, binding, end):
             'timed_out': 'interrupted', 'skipped': 'skipped'}.get(conclusion, 'unknown')
 
 
+def success_observation(terminal, binding, end, checked_at):
+    fields = ('schema', 'receipt_observed_at', 'carrier_closed_at', 'attempt_success_observed_at', 'original_sha256')
+    if (type(terminal) is not dict or terminal.keys() != {'binding', 'status', 'conclusion', *fields}
+            or terminal['schema'] != 'canary-same-attempt-success-observation/v1'
+            or terminal['binding'] != binding or terminal['status'] != 'completed' or terminal['conclusion'] != 'success'
+            or binding['repository'] != 'KleinPerkins/kp-pr-bot-canary' or binding['repository_id'] != 1297059298
+            or binding['workflow_ref'] != 'KleinPerkins/kp-pr-bot-canary/.github/workflows/native-review.yml@refs/heads/main'
+            or not E._hex(terminal['original_sha256'], 64)):
+        return None
+    try:
+        E._binding(terminal['binding'])
+        if not (end <= E._time(terminal['receipt_observed_at']) <= E._time(terminal['carrier_closed_at'])
+                <= E._time(terminal['attempt_success_observed_at']) <= E._time(checked_at)):
+            return None
+    except E.Invalid:
+        return None
+    return {key: terminal[key] for key in fields}
+
+
 def sticky_origin(witness, binding, summary, actor, begin, posted, marker_end):
     need(type(witness) is dict and witness.keys() == {'binding', 'observed_before', 'previous', 'current'},
          'missing independently observed sticky selection')
@@ -259,7 +278,7 @@ def selected_threads(selection, binding, begin, parents, comments, prior_history
 
 
 def project(*, binding, scope, producer, summary, reviews, inline, files, brief_text, material, source, requested,
-            verified_resolutions=(), prior_history=None):
+            verified_resolutions=(), prior_history=None, attempt_observation_at=None):
     """`producer`, `binding`, and `scope` must come from protected independent readers.
 
     `producer['terminal']` is the independently observed run outcome, not publication content.
@@ -315,7 +334,12 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
     need(len(files) == len(inventory_set) == len(inventory)
          and {row['filename'] for row in files} == inventory_set, 'publication file inventory differs')
     frozen = {row['path']: row for row in manifest}
-    outcome = terminal_status(producer, binding, end)
+    observation = None
+    if attempt_observation_at is None:
+        outcome = terminal_status(producer, binding, end)
+    else:
+        observation = success_observation(producer.get('terminal'), binding, end, attempt_observation_at)
+        outcome = 'completed' if observation is not None else 'unknown'
     gaps = [] if outcome == 'completed' else ['Independent successful completion of this exact run is unverified.']
     unsettled = False
     patches = {}
@@ -430,5 +454,7 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
                                         'inline': thread_digests({i: r for i, r in comments.items()
                                                                   if r.get('html_url') in linked}),
                                     },
-                                    'assessment': notes, **({'sticky_origin': origin} if origin else {})}},
+                                    'assessment': notes, **({'sticky_origin': origin} if origin else {}),
+                                    **({'same_attempt_success_observation': observation}
+                                       if observation is not None else {})}},
     ))
