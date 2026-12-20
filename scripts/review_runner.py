@@ -32,9 +32,23 @@ require = contract.require
 MAX_INPUT = legacy.MAX_INPUT
 SHARED_CONTEXT = ('\nContext format shared-blob/v1: a context row with exactly "base" (text) and '
                   '"shared_blob": true supplies that same regular-file text and mode at BOTH revisions; '
-                  'it is not a deletion. An ordinary row supplies only its explicit "base"/"head" sides. '
+                  'it is not a deletion. A row with exactly "base" (text) and "head_edge_edit": [p, middle, s] '
+                  'supplies both texts for a changed regular file with the same mode at both revisions. '
+                  'The head is the first p Unicode code points of base, then literal middle, then the last s '
+                  'Unicode code points of base (no suffix when s is zero). Counts do not overlap. Do not '
+                  'normalize text. An ordinary row supplies only its explicit "base"/"head" sides. '
                   'Do not infer identical modes from equal explicit text. Review all supplied evidence; '
                   'return incomplete coverage if you cannot interpret this format.\n')
+
+
+def _edge_edit(base, head):
+    limit = min(len(base), len(head))
+    prefix = suffix = 0
+    while prefix < limit and base[prefix] == head[prefix]:
+        prefix += 1
+    while suffix < limit - prefix and base[-suffix-1] == head[-suffix-1]:
+        suffix += 1
+    return {'base': base, 'head_edge_edit': [prefix, head[prefix:len(head)-suffix], suffix]}
 
 
 def expand_context(context):
@@ -44,6 +58,15 @@ def expand_context(context):
         require(isinstance(row, dict) and row, 'invalid review context row')
         if set(row) == {'base', 'shared_blob'} and row['shared_blob'] is True:
             sides = {'base': row['base'], 'head': row['base']}
+        elif set(row) == {'base', 'head_edge_edit'}:
+            base, edit = row['base'], row['head_edge_edit']
+            require(isinstance(base, str) and isinstance(edit, list) and len(edit) == 3,
+                    'invalid review context edge edit')
+            prefix, middle, suffix = edit
+            require(type(prefix) is type(suffix) is int and isinstance(middle, str)
+                    and prefix >= 0 and suffix >= 0 and prefix + suffix <= len(base),
+                    'invalid review context edge edit')
+            sides = {'base': base, 'head': base[:prefix] + middle + base[len(base)-suffix:]}
         else:
             require(set(row) <= {'base', 'head'}, 'unknown or conflicting review context encoding')
             sides = row
@@ -296,6 +319,11 @@ def freeze(repo, name, pr, base, context, *, shared=False):
         if shared and entries.get('base') == entries.get('head'):
             require(revisions['base'] == revisions['head'], 'same context blob returned different text')
             revisions = {'base': revisions['base'], 'shared_blob': True}
+        elif (len(entries) == 2 and entries['base'][:6] == entries['head'][:6]
+              and revisions['base'] != revisions['head']):
+            edge = _edge_edit(revisions['base'], revisions['head'])
+            if len(contract.canonical(edge)) < len(contract.canonical(revisions)):
+                revisions = edge
         packet['context'][path] = revisions
     return packet
 

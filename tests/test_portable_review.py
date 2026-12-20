@@ -142,6 +142,29 @@ class ReviewRunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(contract.Invalid, 'duplicate JSON field'):
             contract.parse(b'{"file":{"base":"","base":"second","shared_blob":true}}')
 
+    def test_edge_edit_counts_unicode_code_points_and_rejects_invalid_rows(self):
+        for base, edit, head in (
+                ('e\u0301😃\r\nx\\', [5, '"漢\n', 1], 'e\u0301😃\r\n"漢\n\\'),
+                ('ABC', [3, '!', 0], 'ABC!'),
+                ('ABC!', [3, '', 0], 'ABC'),
+                ('ABC', [0, '!', 3], '!ABC'),
+                ('!ABC', [0, '', 3], 'ABC'),
+                ('aaa', [2, '', 0], 'aa')):
+            row = {'base': base, 'head_edge_edit': edit}
+            self.assertEqual(runner.expand_context(contract.parse(contract.canonical({'file': row}))),
+                             {'file': {'base': base, 'head': head}})
+        for base, edit in (('abc', [2, '', 2]), ('abc', [-1, '', 0]), ('abc', [0, '', -1]),
+                           ('abc', [4, '', 0]), ('abc', [0, '', 10**50]), ('abc', [True, '', 0]),
+                           ('abc', [0, '', False]), ('abc', [1.0, '', 0]), ('abc', [0, 1, 0]),
+                           ('abc', [0, '\ud800', 0]), ('\ud800abc', [0, '', 0]),
+                           (None, [0, '', 0]), ('abc', [0, '']), ('abc', [0, '', 0, 0]),
+                           ('abc', {'p': 0, 'middle': '', 's': 0})):
+            with self.subTest(base=base, edit=edit), self.assertRaises(ValueError):
+                runner.expand_context({'file': {'base': base, 'head_edge_edit': edit}})
+        for extra in ({'head': 'y'}, {'shared_blob': True}, {'unknown': ''}):
+            with self.subTest(extra=extra), self.assertRaises(contract.Invalid):
+                runner.expand_context({'file': dict(extra, base='x', head_edge_edit=[0, 'y', 0])})
+
     def test_preflight_records_where_review_stopped_without_logging_inputs(self):
         api = Mock()
         user = {'id': runner.creation.OWNER_ID, 'type': 'User'}
@@ -207,9 +230,11 @@ class ReviewRunnerTests(unittest.TestCase):
 
 
 class SharedContextCaptureTests(unittest.TestCase):
-    paths = ('same', 'equal-elsewhere', 'empty', 'changed', 'mode', 'removed', 'added')
+    paths = ('same', 'equal-elsewhere', 'empty', 'changed', 'edge', 'mode', 'edge-mode', 'removed', 'added')
     ordinary_enrollment = dict(repository_id=1459458379, repository_names=['KleinPerkins/dev'],
                                enabled=True, portable_review='v2')
+    edge_prefix = 'e\u0301😃\r\n' * 10
+    edge_suffix = '漢\n"\\' * 12
 
     def setUp(self):
         work = tempfile.TemporaryDirectory()
@@ -230,12 +255,21 @@ packet=json.loads(raw)
 i=next(x.split('=',1)[1] for x in args if x.startswith('model_instructions_file='))
 instructions=pathlib.Path(json.loads(i)).read_text()
 schema=json.loads(pathlib.Path(args[args.index('--output-schema')+1]).read_bytes())
-assert 'shared-blob/v1' in instructions and 'not a deletion' in instructions
+if 'shared-blob/v1' in instructions:
+    assert all(term in instructions for term in ('not a deletion', 'head_edge_edit',
+                                                 'Unicode code points', 'no suffix'))
 encoded=sha(canon(dict(packet=packet,instructions=instructions,response_schema=schema)))
 for path,row in list(packet['context'].items()):
     if 'shared_blob' in row:
         assert set(row)=={'base','shared_blob'} and row['shared_blob'] is True
         packet['context'][path]=dict(base=row['base'],head=row['base'])
+    elif 'head_edge_edit' in row:
+        assert set(row)=={'base','head_edge_edit'}
+        base=row['base']
+        p,middle,s=row['head_edge_edit']
+        assert type(p) is type(s) is int and 0<=p and 0<=s and p+s<=len(base)
+        suffix=''.join(base[i] for i in range(len(base)-s,len(base)))
+        packet['context'][path]=dict(base=base,head=base[:p]+middle+suffix)
     else:
         assert row and set(row)<={'base','head'}
 body=pathlib.Path(__file__).with_name('report.json').read_text()
@@ -281,8 +315,14 @@ for event in (dict(type='thread.started',thread_id='fixture'),dict(type='turn.st
         raw_enrollment = contract.canonical(self.ordinary_enrollment if enrollment is None else enrollment)
         stable = {'.github': {'review-enrollments.json': raw_enrollment}, '_ops': {'POLICY.md': policy.encode()},
                   'same': value.encode(), 'equal-elsewhere': value.encode(), 'empty': b''}
-        base = self.commit_object(dict(stable, changed=b'before\n', mode=b'equal\n', removed=b''))
-        head = self.commit_object(dict(stable, changed=b'after\n', mode=('100755', b'equal\n'), added=b''), base)
+        before = self.edge_prefix + 'before\r\n' + self.edge_suffix
+        after = self.edge_prefix + 'new\n!\n' + self.edge_suffix
+        tie = 'p' * 17
+        base = self.commit_object(dict(stable, changed=(tie + 'x').encode(), edge=before.encode(),
+                                       mode=b'equal\n', removed=b'', **{'edge-mode': before.encode()}))
+        head = self.commit_object(dict(stable, changed=(tie + 'y').encode(), edge=after.encode(),
+                                       mode=('100755', b'equal\n'), added=b'',
+                                       **{'edge-mode': ('100755', after.encode())}), base)
         self.git('checkout', '-q', '--detach', head)
         pr = dict(number=2, node_id='PR_fixture', state='open', draft=True, merged=False, user=self.owner,
                   head=dict(sha=head,repo=dict(id=self.route['repository_id'])),
@@ -293,8 +333,9 @@ for event in (dict(type='thread.started',thread_id='fixture'),dict(type='turn.st
         self.assertIn('old mode 100644\nnew mode 100755', explicit['untrusted_candidate_diff'])
         self.assertEqual(explicit['context'], {
             'same': {'base': value, 'head': value}, 'equal-elsewhere': {'base': value, 'head': value},
-            'empty': {'base': '', 'head': ''}, 'changed': {'base': 'before\n', 'head': 'after\n'},
-            'mode': {'base': 'equal\n', 'head': 'equal\n'}, 'removed': {'base': ''}, 'added': {'head': ''}})
+            'empty': {'base': '', 'head': ''}, 'changed': {'base': tie + 'x', 'head': tie + 'y'},
+            'mode': {'base': 'equal\n', 'head': 'equal\n'}, 'removed': {'base': ''}, 'added': {'head': ''},
+            'edge': {'base': before, 'head': after}, 'edge-mode': {'base': before, 'head': after}})
         previous = report('P2')
         previous['findings'].append(dict(finding('P3'), id='prior-p3'))
         prior = record(previous, dict(explicit['tuple'],head_sha=base))
@@ -302,6 +343,7 @@ for event in (dict(type='thread.started',thread_id='fixture'),dict(type='turn.st
         compact = dict(explicit, context=dict(explicit['context']))
         for path in ('same', 'equal-elsewhere', 'empty'):
             compact['context'][path] = dict(base=explicit['context'][path]['base'], shared_blob=True)
+        compact['context']['edge'] = dict(base=before, head_edge_edit=[50, 'new\n!', 49])
         return pr, explicit, compact, comment(prior, 101)
 
     def frame(self, packet):
@@ -309,7 +351,7 @@ for event in (dict(type='thread.started',thread_id='fixture'),dict(type='turn.st
                                        response_schema=contract.REPORT_SCHEMA))
 
     def capture_case(self, source, result, *, refusal=None, expected='pass', attestation='exact', drift=False,
-                     routes=None, paths=None, repo=None, preflight_only=False):
+                     routes=None, paths=None, repo=None, preflight_only=False, ordinary=False):
         pr, explicit, compact, prior = source
         pr = dict(pr)
         history = [dict(body='unrelated', id=i, user={'id': 1, 'type': 'User'}) for i in range(1,101)]
@@ -342,13 +384,16 @@ for event in (dict(type='thread.started',thread_id='fixture'),dict(type='turn.st
         api.call.side_effect = api_call
         (self.root/'report.json').write_bytes(contract.canonical(result))
         run_child = runner.run_child
+        wire_packet = explicit if ordinary else compact
+        instructions = contract.RUBRIC if ordinary else contract.RUBRIC+runner.SHARED_CONTEXT
 
         def observe(argv, **kwargs):
             self.assertEqual(argv[0], str(self.sink))
-            self.assertEqual(kwargs['input_data'], contract.canonical(compact))
+            self.assertEqual(kwargs['input_data'], contract.canonical(wire_packet))
             raw = run_child(argv, **kwargs)
             local = contract.parse(raw.splitlines()[-1])['proof']
-            self.assertEqual(local, [len(kwargs['input_data']), contract.digest(self.frame(compact)),
+            frame = runner.envelope(wire_packet, instructions, contract.REPORT_SCHEMA)
+            self.assertEqual(local, [len(kwargs['input_data']), contract.digest(frame),
                                      contract.digest(contract.canonical(explicit))])
             proofs.append((local[1], contract.digest(raw)))
             if drift == 'history':
@@ -366,15 +411,25 @@ for event in (dict(type='thread.started',thread_id='fixture'),dict(type='turn.st
                 observed[attestation] = 'unattributed'
             return observed == [attempt, route, frame, raw]
 
-        with tempfile.TemporaryDirectory(dir=self.root) as state, patch.object(
-                runner, 'run_child', side_effect=observe) as child:
+        real_freeze = runner.freeze
+
+        def refreeze(*args, **kw):
+            packet = real_freeze(*args, **kw)
+            if drift == 'context' and proofs:
+                packet['context']['edge']['head_edge_edit'][1] += 'drift'
+            return packet
+
+        with tempfile.TemporaryDirectory(dir=self.root) as state, \
+                patch.object(runner, 'freeze', side_effect=refreeze), \
+                patch.object(runner, 'run_child', side_effect=observe) as child:
             args = (api, Path(state), repo or self.repo, 'KleinPerkins/dev', 2,
                     routes or [self.route], paths or self.paths)
+            options = {} if ordinary else {'_shared': (self.pin, attest)}
             if refusal:
                 with self.assertRaisesRegex(contract.Invalid, refusal):
-                    runner.capture(*args, _shared=(self.pin,attest))
+                    runner.capture(*args, **options)
             else:
-                self.assertEqual(runner.capture(*args, _shared=(self.pin,attest)), expected)
+                self.assertEqual(runner.capture(*args, **options), expected)
             events = [contract.parse(line) for line in (Path(state)/'progress.jsonl').read_bytes().splitlines()]
             self.assertNotIn('trying_fallback', [row['stage'] for row in events])
             if preflight_only:
@@ -384,7 +439,8 @@ for event in (dict(type='thread.started',thread_id='fixture'),dict(type='turn.st
                 self.assertEqual((reads, posts, proofs, checked), ([], [], [], []))
         if posts:
             self.assertEqual(reads, [1,2,1,2])
-            self.assertEqual(contract.parse(posts[0]['body'].removeprefix(contract.MARKER))['id'], checked[0])
+            if not ordinary:
+                self.assertEqual(contract.parse(posts[0]['body'].removeprefix(contract.MARKER))['id'], checked[0])
         return api, history, posts, proofs, checked
 
     def test_shared_context_requires_repository_top_level(self):
@@ -411,6 +467,12 @@ for event in (dict(type='thread.started',thread_id='fixture'),dict(type='turn.st
                                                               portable_review_signing=signing))
                 self.capture_case((pr, None, None, None), report(), preflight_only=True,
                                   refusal='shared context requires ordinary Dev v2')
+
+    def test_default_capture_sends_both_changed_sides_explicitly(self):
+        clear = report(resolutions=[dict(id='empty-input', evidence='The changed fixture extends coverage.')])
+        with patch.object(runner, '_edge_edit', side_effect=AssertionError('ordinary capture encoded an edge')):
+            _, _, posts, proofs, checked = self.capture_case(self.source('same blob'), clear, ordinary=True)
+        self.assertEqual((len(posts), len(proofs), len(checked)), (1, 1, 0))
 
     def test_real_git_transport_and_inclusive_boundary(self):
         overhead = len(self.frame(self.source('tail')[2]))
@@ -458,9 +520,11 @@ for event in (dict(type='thread.started',thread_id='fixture'),dict(type='turn.st
                 (dict(expected='unavailable'),dict(report(),coverage='unknown'),(0,1,0)),
                 (dict(drift='history',refusal='prior findings changed'),report(),(0,1,1)),
                 (dict(drift='tuple',refusal='PR, context, or prior findings changed'),report(),(0,1,1)),
+                (dict(drift='context',refusal='PR, context, or prior findings changed'),report(),(0,1,1)),
                 (dict(routes=[dict(self.route,cli='/unused')],refusal='route or verifier is not qualified'),
                  report(),(0,0,0)),
                 (dict(routes=[self.route,self.route],refusal='one qualified Dev route'),report(),(0,0,0)),
+                (dict(paths=self.paths+('_ops',),refusal='context must be a regular file'),report(),(0,0,0)),
                 (dict(paths=self.paths+('absent',),refusal='absent from both'),report(),(0,0,0))):
             with self.subTest(case=kw):
                 _,_,posts,proofs,checked = self.capture_case(src,result,**kw)
