@@ -908,7 +908,11 @@ EOF
   if [ "$PREPARE_FOUNDATION" -eq 0 ] && [ -n "$FIXTURE_ROOT" ] && [ -n "$FIXTURE_REPOSITORY_ID" ]; then
     install_fixture_github_cli
   fi
-  XDG_STATE_HOME="$(dirname "$state_file")/doc-warden-operation-state"
+  local state_dir
+  state_dir="$(dirname "$state_file")"
+  # Child tools can change cwd; their state must stay beside the pinned journal.
+  case "$state_dir" in /*) ;; *) state_dir="$(pwd -P)/${state_dir#./}" ;; esac
+  XDG_STATE_HOME="$state_dir/doc-warden-operation-state"
   BORN_V2_TEMP_STATE="$XDG_STATE_HOME"
   export XDG_STATE_HOME
   cleanup_born_v2_temp_state() {
@@ -919,7 +923,7 @@ EOF
   trap cleanup_born_v2_temp_state EXIT
 
   local baseline_options=()
-  if [ "$PREPARE_FOUNDATION" -eq 1 ]; then
+  if [ "$PREPARE_FOUNDATION" -eq 1 ] || [ -n "$FIXTURE_ROOT" ]; then
     baseline_options=(--local-only)
   fi
   if [ "$phase" = "initialized" ]; then
@@ -929,7 +933,7 @@ EOF
       if [ -n "$FIXTURE_ROOT" ]; then
         baseline_output="$(
           env -u GH_TOKEN -u GITHUB_TOKEN \
-            GH_CONFIG_DIR="$(dirname "$state_file")/doc-warden-gh-config" \
+            GH_CONFIG_DIR="$state_dir/doc-warden-gh-config" \
             bash "$REPO_BASELINE" verify "$TARGET" ${baseline_options[@]+"${baseline_options[@]}"}
         )"
       else
@@ -944,7 +948,7 @@ EOF
       check_checkout_location
       if [ -n "$FIXTURE_ROOT" ]; then
         env -u GH_TOKEN -u GITHUB_TOKEN \
-          GH_CONFIG_DIR="$(dirname "$state_file")/doc-warden-gh-config" \
+          GH_CONFIG_DIR="$state_dir/doc-warden-gh-config" \
           bash "$REPO_BASELINE" apply "$TARGET" ${baseline_options[@]+"${baseline_options[@]}"} >/dev/null
       else
         bash "$REPO_BASELINE" apply "$TARGET" ${baseline_options[@]+"${baseline_options[@]}"} >/dev/null
