@@ -1,11 +1,13 @@
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
@@ -54,8 +56,26 @@ class ConformanceObservationTests(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
-        self.system_scratch = Path(scratch.name).resolve()
+        fixture = Path(scratch.name).resolve()
+        self.system_scratch = fixture / 'private'
+        self.system_scratch.mkdir(mode=0o700)
+        external = set(fixture.parents)
+        stat_path, lstat_path = Path.stat, Path.lstat
+
+        # Model OS ancestors without depending on the host's temp-directory mode or layout.
+        def fixture_stat(path, *args, **kwargs):
+            if path in external:
+                return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
+            return stat_path(path, *args, **kwargs)
+
+        def fixture_lstat(path):
+            if path.parent in external and path != fixture and path not in external:
+                raise FileNotFoundError(path)
+            return lstat_path(path)
+
         for guard in (patch.object(runner, '_darwin_user_temp', return_value=self.system_scratch),
+                      patch.object(Path, 'stat', fixture_stat),
+                      patch.object(Path, 'lstat', fixture_lstat),
                       patch.dict(os.environ, TMPDIR=str(self.system_scratch))):
             guard.start()
             self.addCleanup(guard.stop)
@@ -212,6 +232,10 @@ class ConformanceObservationTests(unittest.TestCase):
         self.assert_scratch_refused(alias, contract.Invalid, 'within private Darwin')
         private.chmod(0o755)
         self.assert_scratch_refused(private, contract.Invalid, 'not private')
+        child = private / 'child'
+        child.mkdir(mode=0o700)
+        private.chmod(0o775)
+        self.assert_scratch_refused(child, contract.Invalid, 'untrusted conformance scratch ancestor')
 
 
 class ReviewContractTests(unittest.TestCase):
