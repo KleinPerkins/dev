@@ -154,6 +154,35 @@ admit the migration, hold writes for a separately authorized exact-revision
 migration. Roll back through a protected revert to the staged policy and verify
 the live review and CI gates, or keep delivery held if that path is unavailable.
 
+## Troubleshoot an unavailable review
+
+1. Keep the PR draft. Identify the repository ID, PR, head, base, route, UTC
+   request window and original attempt ID if recorded. Use the original requester
+   status and exit result. For ordinary Dev review, use `review_runner.py status`
+   with the existing `--state` directory. Record a failure stage or rule only
+   when authorized evidence identifies it. A confirmed preflight rejection can
+   show no dispatch. An `unavailable` response is not a timeout or proof of a
+   particular failure stage; an absent or incomplete receipt can leave the result
+   unknown.
+2. Recheck the current PR, head, base and protected review policy read-only. For
+   signed review, use the existing authorized reader for the PR's protected
+   `dev-review/<PR>/` tag history and verify the annotation, signature and tuple
+   under the enrolled policy. For ordinary review, read the original owner
+   witness and paginated comment history and verify authorship, freshness and
+   the exact tuple. Reconcile any possible publication with the original attempt.
+   Empty history does not prove no attempt or write. A verified incomplete
+   record is not a pass; retain it and any outstanding findings.
+3. Preserve the original result and any uncertainty. Correct a known preflight
+   problem within existing authority. For a genuine source fix, use a fresh
+   eligible changed-head review with full context and history. Do not resend an
+   attempted or uncertain request, switch routes, bypass a gate, or manually
+   duplicate a witness. A retry needs a separate decision after reconciliation.
+4. If the next fact needs operator-only access, stop and identify the exact
+   request and missing fact. Ask for only an authorized, sanitized readback of
+   the last confirmed stage, failed rule if known, and whether output or
+   publication was attempted or observed. Mark unknowns explicitly. Do not
+   request broader logs, prompt or output contents, or credentials.
+
 ## Native review source package
 
 `.github/native-review-manifest.json` inventories the inactive native review
