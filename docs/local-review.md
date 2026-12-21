@@ -109,3 +109,14 @@ installation and point `--repo` at the clean candidate checkout. Keep the
 reviewer's configuration and GitHub publication credentials under the control
 of the trusted runner. The current operational trust model assumes the
 authoring environment and runner follow this boundary.
+
+## Frozen synthetic review inputs
+
+The Dev operator approved these two synthetic test inputs for a bounded
+conformance check. An independent verifier computed the lengths and SHA-256
+digests from the exact frozen input envelopes.
+
+| Case | Envelope bytes | Envelope SHA-256 |
+| --- | ---: | --- |
+| Explicit | 9208 | `75beb456fe94ee2074cb7eeb8f9a146e764c95015cc7d66d9202cbd087a661c6` |
+| Compact | 9261 | `a7e519c9be0c8757ba717a7d466ac0cd0453dd14bae2616e06e628b2daa9bf87` |
