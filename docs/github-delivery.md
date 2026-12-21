@@ -197,11 +197,15 @@ gates afterward. Keep existing review routes and preferences unchanged.
 `scripts/native_review_readback.py` is the read-side entry. It takes the current
 run, publication, and assignment from separate authenticated readers. It
 recomputes the textual diff and Git object inventory, indexes unchanged source,
-and verifies typed source excerpts and inline anchors. Both independently
-observed passes must bind the exact brief, changed and unchanged source, and
-selected material. Coverage uses exact typed citations and explicit structured
-limitations, never free-form confidence or test-execution claims. The
-authenticated producer reader must supply an independently observed terminal
+and verifies typed source excerpts and inline anchors. The protected assignment
+fixes the brief, selected material, and requested settings. The protected
+reader must also verify both original result files from the exact pinned stock
+job, including matching candidate and validator result counts and no skipped
+validation. It passes only bounded result metadata from that job, not prompt
+files, raw result bodies, or digests of internal pass inputs. A green job does
+not establish that the validator ran. Coverage uses exact typed citations and
+explicit structured limitations, never free-form confidence or test-execution
+claims. The authenticated producer reader must supply an independently observed terminal
 status and conclusion bound to the exact attempt and its completion time.
 Publication alone does not prove success, and nonpassing terminal evidence
 cannot clear a blocker. A reused summary requires the independent reader to

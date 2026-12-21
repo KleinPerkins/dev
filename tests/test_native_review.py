@@ -273,8 +273,6 @@ class ImmutableScopeTests(unittest.TestCase):
                  '## Acceptance criteria\n- Review the timeout\n\n'
                  '## Review context\nInspect configured delay and the assertion.\n\n'
                  '## Validation performed\nNo tests executed by the reviewer.\n')
-        input_hash = publication.review_input_digest(binding, plan, brief, material)
-        producer['pass_input_sha256'] = dict.fromkeys(publication.PASSES, input_hash)
         covered = dict(checks=[dict(material[0], status='inspected'),
                                dict(material[1], status='inspected-not-run')], limitations=[])
         evidence = publication.rendered(material_codec.encode_assessment(covered))
@@ -330,9 +328,20 @@ class ImmutableScopeTests(unittest.TestCase):
                       source=lambda at, p: scope.context(self.read, head if at == 'head' else plan['merge_base_sha'], p),
                       requested=[dict({'pass': phase}, model='independent-model', effort='medium')
                                  for phase in policy['required_passes']])
+        self.configure_scope(kwargs)
+        result = dict(version=1, repository=binding['repository'], pr=binding['pr'], head_sha=head,
+                      base_ref='main', count=len(comments))
+        producer['stock_job_id'] = run + 100
+        producer['pass_completion'] = dict(binding=deepcopy(binding), action_sha=publication.ACTION_SHA,
+                                           job_id=run + 100, candidates=dict(result, at=begin),
+                                           validator=dict(result, at=time, skipped=0))
         self.attest_final(kwargs)
         return kwargs, dict(expected=binding, inventory=['timer.py'], policy=policy, history=(), history_tip=E.GENESIS,
                             now='2026-12-16T12:00:10Z')
+
+    def configure_scope(self, payload):
+        payload['producer']['configured_scope_sha256'] = E.digest(E.canonical(
+            [payload[k] for k in ('brief_text', 'material', 'requested')]))
 
     def attest_final(self, payload):
         producer = payload['producer']
@@ -447,30 +456,64 @@ class ImmutableScopeTests(unittest.TestCase):
                 payload['summary']['body'] = changed
                 self.assert_attested_coverage_hold(payload, criteria, expected)
 
-    def test_frozen_brief_and_both_independent_passes_are_required(self):
+    def test_changed_configured_scope_cannot_be_inferred_from_the_result(self):
         payload, criteria = self.publication_input()
         original = payload['brief_text']
-        for mutation in ('one missing', 'one contradictory', 'changed brief', 'changed selected context'):
+        for mutation in ('changed brief', 'changed selected context', 'changed request', 'missing configuration'):
             with self.subTest(mutation=mutation):
                 checked = deepcopy(payload)
-                if mutation == 'one missing':
-                    del checked['producer']['pass_input_sha256']['validator']
-                if mutation == 'one contradictory':
-                    checked['producer']['pass_input_sha256']['candidates'] = '0' * 64
                 if mutation == 'changed brief':
                     checked['brief_text'] = original + 'A different revision.\n'
                 if mutation == 'changed selected context':
                     checked['material'][0]['line'] = 1
+                if mutation == 'changed request':
+                    checked['requested'].reverse()
+                if mutation == 'missing configuration':
+                    del checked['producer']['configured_scope_sha256']
                 result = self.use_readback(checked, criteria)
                 self.assertEqual((result['outcome'], result['record']), ('incomplete', None))
         for brief in (original.replace('## Review context', '## Irrelevant'),
                       original.replace('- Review the timeout', '- Assess a different feature')):
             changed = deepcopy(payload)
             changed['brief_text'] = brief
-            changed['producer']['pass_input_sha256'] = dict.fromkeys(
-                publication.PASSES, publication.review_input_digest(changed['binding'], changed['scope'], brief,
-                                                                   changed['material']))
+            self.configure_scope(changed)
             self.assertEqual(self.use_readback(changed, criteria)['outcome'], 'incomplete')
+
+    def test_green_job_and_attributed_publication_require_both_original_pass_results(self):
+        payload, criteria = self.publication_input()
+        self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'pass')
+        cases = [
+            ('pass_completion', None), ('candidates', None), ('validator', None),
+            ('action_sha', '0' * 40), ('job_id', payload['producer']['stock_job_id'] + 1),
+            ('binding', dict(payload['binding'], run_attempt=2)),
+            ('binding', dict(payload['binding'], base_sha='0' * 40)),
+            ('binding', dict(payload['binding'], workflow_sha='0' * 40)),
+            ('stock_job_id', None), ('candidates.version', True), ('validator.pr', True),
+            ('validator.repository', 'Other/product'), ('validator.head_sha', '0' * 40),
+            ('validator.base_ref', 'different'), ('validator.skipped', 1),
+            ('validator.count', 1), ('validator.count', False),
+            ('candidates.at', '2026-12-16T12:00:00Z'), ('validator.at', '2026-12-16T12:00:04Z'),
+            ('validator.at', '2026-12-16T11:59:00Z'),
+        ]
+        for member, value in cases:
+            with self.subTest(member=member, value=value):
+                checked = deepcopy(payload)
+                producer = checked['producer']
+                if member in ('pass_completion', 'stock_job_id'):
+                    del producer[member]
+                else:
+                    phase, _, key = member.partition('.')
+                    target = producer['pass_completion']
+                    if key:
+                        target[phase][key] = value
+                    elif value is None:
+                        del target[phase]
+                    else:
+                        target[phase] = value
+                # The obsolete, fabricated attestation is never a substitute.
+                producer['pass_input_sha256'] = dict.fromkeys(('candidates', 'validator'), '0' * 64)
+                self.assert_attested_coverage_hold(
+                    checked, criteria, 'Both original stock pass results are not verified for this attempt.')
 
     def test_parent_summary_must_agree_with_corroborated_findings(self):
         payload, criteria = self.publication_input('P3')
@@ -519,9 +562,7 @@ class ImmutableScopeTests(unittest.TestCase):
     def republish_material(self, payload, **citation):
         payload['material'][0].update(citation)
         material = payload['material']
-        payload['producer']['pass_input_sha256'] = dict.fromkeys(
-            publication.PASSES, publication.review_input_digest(payload['binding'], payload['scope'],
-                                                               payload['brief_text'], material))
+        self.configure_scope(payload)
         record = dict(checks=[dict(material[0], status='inspected'),
                               dict(material[1], status='inspected-not-run')], limitations=[])
         typed = publication.rendered(material_codec.encode_assessment(record))
@@ -692,6 +733,9 @@ class ImmutableScopeTests(unittest.TestCase):
             for field in ('started_at', 'completed_at', 'created_at', 'updated_at', 'submitted_at'):
                 if field in row:
                     row[field] = row[field].replace('T12:00:', 'T12:01:')
+        for phase in ('candidates', 'validator'):
+            result = current['producer']['pass_completion'][phase]
+            result['at'] = result['at'].replace('T12:00:', 'T12:01:')
         criteria['now'] = criteria['now'].replace('T12:00:', 'T12:01:')
         current['summary']['created_at'] = previous['summary']['created_at']
         current['producer']['sticky_update'] = dict(
@@ -729,22 +773,35 @@ class ImmutableScopeTests(unittest.TestCase):
         held = self.use_readback(adverse, adverse_criteria)
         self.assertEqual((held['outcome'], len(held['open_blockers'])), ('incomplete', 1))
 
-    def test_legacy_terminal_keeps_released_projection_and_record_bytes(self):
+    def test_successor_keeps_legacy_blocker_history_without_rewriting_it(self):
         first, criteria = self.publication_input('P1')
-        raw = publication.project(**first)
+        original = E.parse_json(publication.project(**first))
+        ext = original['extensions']['publication']
+        del ext['configured_scope_sha256'], ext['pass_completion']
+        plan = first['scope']
+        ext['review_input_sha256'] = E.digest(E.canonical(dict(
+            binding=first['binding'], merge_base_sha=plan['merge_base_sha'], diff_sha256=plan['diff_sha256'],
+            source_catalog_sha256=E.digest(E.canonical(plan['source_catalog'])),
+            brief_sha256=E.digest(first['brief_text'].encode()), material_sha256=E.digest(E.canonical(first['material'])))))
+        raw = E.canonical(original)
         self.assertEqual(E.digest(raw), '03fb7c0f55ebdc762fb9536325411fb3e956d6ee26e5fd60d374fdb14ffff7b5')
-        prior = self.use_readback(first, criteria)
+        prior = E.evaluate(raw, **criteria)
         self.assertEqual((prior['outcome'], prior['tip']),
                          ('blocked', 'f5babb74d0dbed87e8b7e129e4e76530781c3b1e5e6cd61b51b8ccdf1bb21833'))
         clean, criteria = self.sticky_followup(first)
+        history = dict(history=[prior['record']], history_tip=prior['tip'])
+        self.assertEqual(self.use_readback(clean, criteria, **history)['outcome'], 'blocked')
         finding, = prior['open_blockers']
         fix = dict(id=finding['finding']['id'], prior_sha256=finding['finding_sha256'],
                    head_sha=clean['binding']['head_sha'], source_ref=clean['summary']['html_url'],
                    evidence='The exact new source restores the verified timer limit.')
-        result = self.use_readback(clean, criteria, history=[prior['record']], history_tip=prior['tip'],
-                                   verified_resolutions=[fix])
-        self.assertEqual((result['outcome'], result['tip']),
-                         ('pass', '0546907af8b9992a92ef647e66aff12482302a402e94c85067f94e83ac5c9751'))
+        missing = deepcopy(clean)
+        del missing['producer']['pass_completion']['validator']
+        held = self.use_readback(missing, criteria, verified_resolutions=[fix], **history)
+        self.assertEqual((held['outcome'], held['open_blockers']), ('incomplete', prior['open_blockers']))
+        result = self.use_readback(clean, criteria, verified_resolutions=[fix], **history)
+        self.assertEqual((result['outcome'], result['open_blockers']), ('pass', []))
+        self.assertEqual(E.parse_json(result['record'])['previous'], prior['tip'])
 
     def canary_observation(self, original):
         repo = 'KleinPerkins/kp-pr-bot-canary'
@@ -753,11 +810,9 @@ class ImmutableScopeTests(unittest.TestCase):
         payload['source'] = original['source']
         binding, producer = payload['binding'], payload['producer']
         binding.update(repository_id=1297059298, workflow_ref=f'{repo}/.github/workflows/native-review.yml@refs/heads/main')
-        for row in (producer, producer['threads'], producer.get('sticky_update')):
+        for row in (producer, producer['threads'], producer['pass_completion'], producer.get('sticky_update')):
             if row is not None:
                 row['binding'] = deepcopy(binding)
-        producer['pass_input_sha256'] = dict.fromkeys(publication.PASSES, publication.review_input_digest(
-            binding, payload['scope'], payload['brief_text'], payload['material']))
         end = producer['completed_at'][:-3]
         producer['terminal'] = dict(binding=deepcopy(binding), status='completed', conclusion='success',
                                     schema='canary-same-attempt-success-observation/v1',
