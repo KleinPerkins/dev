@@ -211,13 +211,16 @@ class ImmutableScopeTests(unittest.TestCase):
     def publication_input(self, priority=None, new_value=10, run=123, optional=False, moved=False, comment=11,
                           function=None, passed_source=False, repeated_space=False, pure_rename=False,
                           embedded_separator=None, line_ending='\n', head_final_lf=True,
-                          base_mode='100644', head_mode='100644', same_head_new_base=False, test_padding=0):
+                          base_mode='100644', head_mode='100644', same_head_new_base=False, test_padding=0,
+                          first_line=False):
         first = '# The documented timeout is five seconds.'
         if embedded_separator:
             first += embedded_separator + 'unchanged fragment'
         first += '\n'
+        if first_line:
+            first = ''
         extra = '# A separate annotation.\n' if moved else ''
-        changed_line = 3 if moved or function else 2
+        changed_line = 2 + int(bool(moved or function)) - int(first_line)
         old = first+'limit = 4\n'
         new = (first + f'def {function}():\n    limit = {new_value}\n' if function
                else extra + first + f'limit = {new_value}\n')
@@ -273,8 +276,6 @@ class ImmutableScopeTests(unittest.TestCase):
                  '## Acceptance criteria\n- Review the timeout\n\n'
                  '## Review context\nInspect configured delay and the assertion.\n\n'
                  '## Validation performed\nNo tests executed by the reviewer.\n')
-        input_hash = publication.review_input_digest(binding, plan, brief, material)
-        producer['pass_input_sha256'] = dict.fromkeys(publication.PASSES, input_hash)
         covered = dict(checks=[dict(material[0], status='inspected'),
                                dict(material[1], status='inspected-not-run')], limitations=[])
         evidence = publication.rendered(material_codec.encode_assessment(covered))
@@ -330,9 +331,20 @@ class ImmutableScopeTests(unittest.TestCase):
                       source=lambda at, p: scope.context(self.read, head if at == 'head' else plan['merge_base_sha'], p),
                       requested=[dict({'pass': phase}, model='independent-model', effort='medium')
                                  for phase in policy['required_passes']])
+        self.configure_scope(kwargs)
+        result = dict(version=1, repository=binding['repository'], pr=binding['pr'], head_sha=head,
+                      base_ref='main', count=len(comments))
+        producer['stock_job_id'] = run + 100
+        producer['pass_completion'] = dict(binding=deepcopy(binding), action_sha=publication.ACTION_SHA,
+                                           job_id=run + 100, candidates=dict(result, at=begin),
+                                           validator=dict(result, at=time, skipped=0))
         self.attest_final(kwargs)
         return kwargs, dict(expected=binding, inventory=['timer.py'], policy=policy, history=(), history_tip=E.GENESIS,
                             now='2026-12-16T12:00:10Z')
+
+    def configure_scope(self, payload):
+        payload['producer']['configured_scope_sha256'] = E.digest(E.canonical(
+            [payload[k] for k in ('brief_text', 'material', 'requested')]))
 
     def attest_final(self, payload):
         producer = payload['producer']
@@ -447,30 +459,64 @@ class ImmutableScopeTests(unittest.TestCase):
                 payload['summary']['body'] = changed
                 self.assert_attested_coverage_hold(payload, criteria, expected)
 
-    def test_frozen_brief_and_both_independent_passes_are_required(self):
+    def test_changed_configured_scope_cannot_be_inferred_from_the_result(self):
         payload, criteria = self.publication_input()
         original = payload['brief_text']
-        for mutation in ('one missing', 'one contradictory', 'changed brief', 'changed selected context'):
+        for mutation in ('changed brief', 'changed selected context', 'changed request', 'missing configuration'):
             with self.subTest(mutation=mutation):
                 checked = deepcopy(payload)
-                if mutation == 'one missing':
-                    del checked['producer']['pass_input_sha256']['validator']
-                if mutation == 'one contradictory':
-                    checked['producer']['pass_input_sha256']['candidates'] = '0' * 64
                 if mutation == 'changed brief':
                     checked['brief_text'] = original + 'A different revision.\n'
                 if mutation == 'changed selected context':
                     checked['material'][0]['line'] = 1
+                if mutation == 'changed request':
+                    checked['requested'].reverse()
+                if mutation == 'missing configuration':
+                    del checked['producer']['configured_scope_sha256']
                 result = self.use_readback(checked, criteria)
                 self.assertEqual((result['outcome'], result['record']), ('incomplete', None))
         for brief in (original.replace('## Review context', '## Irrelevant'),
                       original.replace('- Review the timeout', '- Assess a different feature')):
             changed = deepcopy(payload)
             changed['brief_text'] = brief
-            changed['producer']['pass_input_sha256'] = dict.fromkeys(
-                publication.PASSES, publication.review_input_digest(changed['binding'], changed['scope'], brief,
-                                                                   changed['material']))
+            self.configure_scope(changed)
             self.assertEqual(self.use_readback(changed, criteria)['outcome'], 'incomplete')
+
+    def test_green_job_and_attributed_publication_require_both_original_pass_results(self):
+        payload, criteria = self.publication_input()
+        self.assertEqual(self.use_readback(payload, criteria)['outcome'], 'pass')
+        cases = [
+            ('pass_completion', None), ('candidates', None), ('validator', None),
+            ('action_sha', '0' * 40), ('job_id', payload['producer']['stock_job_id'] + 1),
+            ('binding', dict(payload['binding'], run_attempt=2)),
+            ('binding', dict(payload['binding'], base_sha='0' * 40)),
+            ('binding', dict(payload['binding'], workflow_sha='0' * 40)),
+            ('stock_job_id', None), ('candidates.version', True), ('validator.pr', True),
+            ('validator.repository', 'Other/product'), ('validator.head_sha', '0' * 40),
+            ('validator.base_ref', 'different'), ('validator.skipped', 1),
+            ('validator.count', 1), ('validator.count', False),
+            ('candidates.at', '2026-12-16T12:00:00Z'), ('validator.at', '2026-12-16T12:00:04Z'),
+            ('validator.at', '2026-12-16T11:59:00Z'),
+        ]
+        for member, value in cases:
+            with self.subTest(member=member, value=value):
+                checked = deepcopy(payload)
+                producer = checked['producer']
+                if member in ('pass_completion', 'stock_job_id'):
+                    del producer[member]
+                else:
+                    phase, _, key = member.partition('.')
+                    target = producer['pass_completion']
+                    if key:
+                        target[phase][key] = value
+                    elif value is None:
+                        del target[phase]
+                    else:
+                        target[phase] = value
+                # The obsolete, fabricated attestation is never a substitute.
+                producer['pass_input_sha256'] = dict.fromkeys(('candidates', 'validator'), '0' * 64)
+                self.assert_attested_coverage_hold(
+                    checked, criteria, 'Both original stock pass results are not verified for this attempt.')
 
     def test_parent_summary_must_agree_with_corroborated_findings(self):
         payload, criteria = self.publication_input('P3')
@@ -519,9 +565,7 @@ class ImmutableScopeTests(unittest.TestCase):
     def republish_material(self, payload, **citation):
         payload['material'][0].update(citation)
         material = payload['material']
-        payload['producer']['pass_input_sha256'] = dict.fromkeys(
-            publication.PASSES, publication.review_input_digest(payload['binding'], payload['scope'],
-                                                               payload['brief_text'], material))
+        self.configure_scope(payload)
         record = dict(checks=[dict(material[0], status='inspected'),
                               dict(material[1], status='inspected-not-run')], limitations=[])
         typed = publication.rendered(material_codec.encode_assessment(record))
@@ -692,6 +736,9 @@ class ImmutableScopeTests(unittest.TestCase):
             for field in ('started_at', 'completed_at', 'created_at', 'updated_at', 'submitted_at'):
                 if field in row:
                     row[field] = row[field].replace('T12:00:', 'T12:01:')
+        for phase in ('candidates', 'validator'):
+            result = current['producer']['pass_completion'][phase]
+            result['at'] = result['at'].replace('T12:00:', 'T12:01:')
         criteria['now'] = criteria['now'].replace('T12:00:', 'T12:01:')
         current['summary']['created_at'] = previous['summary']['created_at']
         current['producer']['sticky_update'] = dict(
@@ -729,22 +776,35 @@ class ImmutableScopeTests(unittest.TestCase):
         held = self.use_readback(adverse, adverse_criteria)
         self.assertEqual((held['outcome'], len(held['open_blockers'])), ('incomplete', 1))
 
-    def test_legacy_terminal_keeps_released_projection_and_record_bytes(self):
+    def test_successor_keeps_legacy_blocker_history_without_rewriting_it(self):
         first, criteria = self.publication_input('P1')
-        raw = publication.project(**first)
+        original = E.parse_json(publication.project(**first))
+        ext = original['extensions']['publication']
+        del ext['configured_scope_sha256'], ext['pass_completion']
+        plan = first['scope']
+        ext['review_input_sha256'] = E.digest(E.canonical(dict(
+            binding=first['binding'], merge_base_sha=plan['merge_base_sha'], diff_sha256=plan['diff_sha256'],
+            source_catalog_sha256=E.digest(E.canonical(plan['source_catalog'])),
+            brief_sha256=E.digest(first['brief_text'].encode()), material_sha256=E.digest(E.canonical(first['material'])))))
+        raw = E.canonical(original)
         self.assertEqual(E.digest(raw), '03fb7c0f55ebdc762fb9536325411fb3e956d6ee26e5fd60d374fdb14ffff7b5')
-        prior = self.use_readback(first, criteria)
+        prior = E.evaluate(raw, **criteria)
         self.assertEqual((prior['outcome'], prior['tip']),
                          ('blocked', 'f5babb74d0dbed87e8b7e129e4e76530781c3b1e5e6cd61b51b8ccdf1bb21833'))
         clean, criteria = self.sticky_followup(first)
+        history = dict(history=[prior['record']], history_tip=prior['tip'])
+        self.assertEqual(self.use_readback(clean, criteria, **history)['outcome'], 'blocked')
         finding, = prior['open_blockers']
         fix = dict(id=finding['finding']['id'], prior_sha256=finding['finding_sha256'],
                    head_sha=clean['binding']['head_sha'], source_ref=clean['summary']['html_url'],
                    evidence='The exact new source restores the verified timer limit.')
-        result = self.use_readback(clean, criteria, history=[prior['record']], history_tip=prior['tip'],
-                                   verified_resolutions=[fix])
-        self.assertEqual((result['outcome'], result['tip']),
-                         ('pass', '0546907af8b9992a92ef647e66aff12482302a402e94c85067f94e83ac5c9751'))
+        missing = deepcopy(clean)
+        del missing['producer']['pass_completion']['validator']
+        held = self.use_readback(missing, criteria, verified_resolutions=[fix], **history)
+        self.assertEqual((held['outcome'], held['open_blockers']), ('incomplete', prior['open_blockers']))
+        result = self.use_readback(clean, criteria, verified_resolutions=[fix], **history)
+        self.assertEqual((result['outcome'], result['open_blockers']), ('pass', []))
+        self.assertEqual(E.parse_json(result['record'])['previous'], prior['tip'])
 
     def canary_observation(self, original):
         repo = 'KleinPerkins/kp-pr-bot-canary'
@@ -753,11 +813,9 @@ class ImmutableScopeTests(unittest.TestCase):
         payload['source'] = original['source']
         binding, producer = payload['binding'], payload['producer']
         binding.update(repository_id=1297059298, workflow_ref=f'{repo}/.github/workflows/native-review.yml@refs/heads/main')
-        for row in (producer, producer['threads'], producer.get('sticky_update')):
+        for row in (producer, producer['threads'], producer['pass_completion'], producer.get('sticky_update')):
             if row is not None:
                 row['binding'] = deepcopy(binding)
-        producer['pass_input_sha256'] = dict.fromkeys(publication.PASSES, publication.review_input_digest(
-            binding, payload['scope'], payload['brief_text'], payload['material']))
         end = producer['completed_at'][:-3]
         producer['terminal'] = dict(binding=deepcopy(binding), status='completed', conclusion='success',
                                     schema='canary-same-attempt-success-observation/v1',
@@ -765,6 +823,28 @@ class ImmutableScopeTests(unittest.TestCase):
                                     attempt_success_observed_at=end+'07Z', original_sha256='f'*64)
         self.attest_final(payload)
         return payload
+
+    def stock_state(self, payload):
+        return publication.marker(payload['summary']['body'].splitlines()[1], 'droid-review-state:v1')
+
+    def store_stock_state(self, payload, state):
+        summary = payload['summary']
+        lines = summary['body'].splitlines(keepends=True)
+        lines[1] = '<!-- droid-review-state:v1 ' + E.canonical(state).decode() + ' -->\n'
+        summary['body'] = ''.join(lines)
+        if 'sticky_update' in payload['producer']:
+            payload['producer']['sticky_update']['current'] = [deepcopy(summary)]
+        self.attest_final(payload)
+
+    def retain_stock_fix(self, current, prior):
+        state = self.stock_state(current)
+        head = current['binding']['head_sha']
+        state['reviewed'] = [prior['binding']['head_sha'], head]
+        older, = self.stock_state(prior)['findings']
+        older.update(state='resolved', threadId='PRRT_fixture')
+        older['finding'].update(state='resolved', fixedIn=head, isNew=False)
+        state['findings'].append(older)
+        self.store_stock_state(current, state)
 
     def test_canary_success_observation_preserves_blocker_and_requires_exact_fresh_clean(self):
         original, criteria = self.publication_input('P1')
@@ -782,6 +862,7 @@ class ImmutableScopeTests(unittest.TestCase):
                    head_sha=clean['binding']['head_sha'], source_ref=clean['summary']['html_url'],
                    evidence='The exact new source restores the verified timer limit.')
         opts = dict(history, verified_resolutions=[fix])
+        self.retain_stock_fix(clean, first)
         passed = self.use_readback(clean, criteria, **opts)
         self.assertEqual((passed['outcome'], passed['open_blockers']), ('pass', []))
         stored = E.parse_json(passed['record'])
@@ -832,6 +913,140 @@ class ImmutableScopeTests(unittest.TestCase):
         foreign = deepcopy(current)
         foreign['producer']['terminal'] = dict(terminal, binding=foreign['binding'])
         self.assertEqual(self.use_readback(foreign, criteria, attempt_observation=True)['outcome'], 'incomplete')
+
+    def test_stock_resolution_requires_original_predecessor_and_exact_resolved_wrapper(self):
+        first, criteria = self.publication_input('P1')
+        prior = self.use_readback(first, criteria)
+        old, = prior['open_blockers']
+        clean, criteria = self.sticky_followup(first)
+        self.retain_stock_fix(clean, first)
+        fix = dict(id=old['finding']['id'], prior_sha256=old['finding_sha256'],
+                   head_sha=clean['binding']['head_sha'], source_ref=clean['summary']['html_url'],
+                   evidence='The exact source restores the verified timer limit.')
+        opts = dict(history=[prior['record']], history_tip=prior['tip'], verified_resolutions=[fix])
+        self.assertEqual(self.use_readback(clean, criteria, **opts)['outcome'], 'pass')
+        for field in ('foreign head', 'missing wrapper', 'changed comment', 'changed prior bytes', 'changed body',
+                      'wrong fixed head', 'duplicate', 'still open', 'pending resolution', 'unverified fix',
+                      'missing thread node', 'malformed thread node'):
+            with self.subTest(field=field):
+                checked = deepcopy(clean)
+                state = self.stock_state(checked)
+                wrapper, = state['findings']
+                opts_for_case = dict(opts)
+                if field == 'foreign head':
+                    state['reviewed'][0] = '0' * 40
+                if field == 'missing wrapper':
+                    state['findings'].clear()
+                if field == 'changed comment':
+                    wrapper['commentId'] += 100
+                if field == 'changed prior bytes':
+                    checked['producer']['sticky_update']['previous'][0]['body'] += '\n'
+                if field == 'changed body':
+                    wrapper['finding']['body'] += ' Different finding.'
+                if field == 'wrong fixed head':
+                    wrapper['finding']['fixedIn'] = first['binding']['head_sha']
+                if field == 'duplicate':
+                    state['findings'].append(deepcopy(wrapper))
+                if field == 'still open':
+                    wrapper['state'] = wrapper['finding']['state'] = 'open'
+                if field == 'pending resolution':
+                    wrapper['finding']['pendingThreadAction'] = 'resolve'
+                if field == 'unverified fix':
+                    opts_for_case['verified_resolutions'] = [dict(fix, prior_sha256='0' * 64)]
+                if field == 'missing thread node':
+                    del wrapper['threadId']
+                if field == 'malformed thread node':
+                    wrapper['threadId'] = 'inert malformed thread node'
+                self.store_stock_state(checked, state)
+                held = self.use_readback(checked, criteria, **opts_for_case)
+                self.assertEqual((held['outcome'], held['record'], held['tip'], held['open_blockers']),
+                                 ('incomplete', None, prior['tip'], prior['open_blockers']))
+
+        earlier, criteria = self.publication_input('P1')
+        earlier_state = self.stock_state(earlier)
+        earlier_state['findings'][0]['threadId'] = 'PRRT_original'
+        self.store_stock_state(earlier, earlier_state)
+        retained = self.use_readback(earlier, criteria)
+        self.assertEqual(retained['outcome'], 'blocked')
+        followup, criteria = self.sticky_followup(earlier)
+        self.retain_stock_fix(followup, earlier)
+        finding, = retained['open_blockers']
+        confirmed = dict(fix, id=finding['finding']['id'], prior_sha256=finding['finding_sha256'],
+                         head_sha=followup['binding']['head_sha'])
+        options = dict(history=[retained['record']], history_tip=retained['tip'], verified_resolutions=[confirmed])
+        self.assertEqual(self.use_readback(followup, criteria, **options)['outcome'], 'incomplete')
+        retained_state = self.stock_state(followup)
+        retained_state['findings'][0]['threadId'] = 'PRRT_original'
+        self.store_stock_state(followup, retained_state)
+        self.assertEqual(self.use_readback(followup, criteria, **options)['outcome'], 'pass')
+
+    def stock_resolution_fixture(self, *, first_line=False):
+        first, criteria = self.publication_input('P1', first_line=first_line)
+        prior = self.use_readback(first, criteria)
+        self.assertEqual(prior['outcome'], 'blocked')
+        followup, criteria = self.sticky_followup(first, first_line=first_line)
+        self.retain_stock_fix(followup, first)
+        finding, = prior['open_blockers']
+        fix = dict(id=finding['finding']['id'], prior_sha256=finding['finding_sha256'],
+                   head_sha=followup['binding']['head_sha'], source_ref=followup['summary']['html_url'],
+                   evidence='The immutable changed line restores the verified timer limit.')
+        return prior, followup, criteria, fix
+
+    def test_retained_stock_resolution_replay_uses_original_predecessor(self):
+        prior, followup, criteria, fix = self.stock_resolution_fixture()
+        before = (prior['record'],)
+        accepted = self.use_readback(followup, criteria, history=before, history_tip=prior['tip'],
+                                     verified_resolutions=[fix])
+        self.assertEqual(accepted['outcome'], 'pass')
+        self.assertEqual(E.parse_json(accepted['record'])['applied_resolutions'], [fix])
+        records = (*before, accepted['record'])
+        supplied = dict(history=records, history_tip=accepted['tip'], verified_resolutions=[fix])
+        repeated = self.use_readback(followup, criteria, **supplied)
+        self.assertEqual((repeated['outcome'], repeated['record'], repeated['tip'], repeated['open_blockers']),
+                         ('duplicate', None, accepted['tip'], []))
+        changed = deepcopy(followup)
+        changed['summary']['body'] = changed['summary']['body'].replace(
+            '\n<!-- droid-review-completed:', '\n\n<!-- droid-review-completed:')
+        self.store_stock_state(changed, self.stock_state(changed))
+        # The changed exact publication remains valid on its own, but is not the retained attempt.
+        fresh = self.use_readback(changed, criteria, **dict(supplied, history=before, history_tip=prior['tip']))
+        self.assertEqual(fresh['outcome'], 'pass')
+        self.assertNotEqual(fresh['record'], accepted['record'])
+        rejected = self.use_readback(changed, criteria, **supplied)
+        self.assertEqual((rejected['outcome'], rejected['record'], rejected['tip'], rejected['open_blockers']),
+                         ('invalid', None, accepted['tip'], []))
+        missing_fix = self.use_readback(followup, criteria, **dict(supplied, verified_resolutions=[]))
+        self.assertEqual((missing_fix['outcome'], missing_fix['record'], missing_fix['tip']),
+                         ('invalid', None, accepted['tip']))
+
+        newest, newest_criteria = self.publication_input('P2', run=125, comment=17, new_value=6)
+        later = self.use_readback(newest, newest_criteria, history=records, history_tip=accepted['tip'])
+        self.assertEqual(later['outcome'], 'blocked')
+        extended = self.use_readback(followup, criteria, **dict(
+            supplied, history=(*records, later['record']), history_tip=later['tip']))
+        self.assertEqual((extended['outcome'], extended['record'], extended['tip'], extended['open_blockers']),
+                         ('duplicate', None, later['tip'], later['open_blockers']))
+
+    def test_stock_resolution_preserves_immutable_field_types(self):
+        prior, followup, criteria, fix = self.stock_resolution_fixture(first_line=True)
+        supplied = dict(history=(prior['record'],), history_tip=prior['tip'], verified_resolutions=[fix])
+        self.assertEqual(self.use_readback(followup, criteria, **supplied)['outcome'], 'pass')
+        for level, key, convert in (('wrapper', 'commentId', float), ('wrapper', 'thread', float),
+                                    ('finding', 'threadId', float), ('finding', 'line', bool)):
+            with self.subTest(level=level, field=key):
+                changed = deepcopy(followup)
+                state = self.stock_state(changed)
+                wrapper, = state['findings']
+                fields = wrapper if level == 'wrapper' else wrapper['finding']
+                original = fields[key]
+                self.assertIs(type(original), int)
+                if key == 'line':
+                    self.assertEqual(original, 1)
+                fields[key] = convert(original)
+                self.store_stock_state(changed, state)
+                held = self.use_readback(changed, criteria, **supplied)
+                self.assertEqual((held['outcome'], held['record'], held['tip'], held['open_blockers']),
+                                 ('incomplete', None, prior['tip'], prior['open_blockers']))
 
     def test_sticky_update_holds_without_unique_exact_independent_attribution(self):
         previous, first_criteria = self.publication_input('P1')
