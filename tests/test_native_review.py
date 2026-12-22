@@ -821,6 +821,28 @@ class ImmutableScopeTests(unittest.TestCase):
         self.attest_final(payload)
         return payload
 
+    def stock_state(self, payload):
+        return publication.marker(payload['summary']['body'].splitlines()[1], 'droid-review-state:v1')
+
+    def store_stock_state(self, payload, state):
+        summary = payload['summary']
+        lines = summary['body'].splitlines(keepends=True)
+        lines[1] = '<!-- droid-review-state:v1 ' + E.canonical(state).decode() + ' -->\n'
+        summary['body'] = ''.join(lines)
+        if 'sticky_update' in payload['producer']:
+            payload['producer']['sticky_update']['current'] = [deepcopy(summary)]
+        self.attest_final(payload)
+
+    def retain_stock_fix(self, current, prior):
+        state = self.stock_state(current)
+        head = current['binding']['head_sha']
+        state['reviewed'] = [prior['binding']['head_sha'], head]
+        older, = self.stock_state(prior)['findings']
+        older.update(state='resolved', threadId='PRRT_fixture')
+        older['finding'].update(state='resolved', fixedIn=head, isNew=False)
+        state['findings'].append(older)
+        self.store_stock_state(current, state)
+
     def test_canary_success_observation_preserves_blocker_and_requires_exact_fresh_clean(self):
         original, criteria = self.publication_input('P1')
         first = self.canary_observation(original)
@@ -837,6 +859,7 @@ class ImmutableScopeTests(unittest.TestCase):
                    head_sha=clean['binding']['head_sha'], source_ref=clean['summary']['html_url'],
                    evidence='The exact new source restores the verified timer limit.')
         opts = dict(history, verified_resolutions=[fix])
+        self.retain_stock_fix(clean, first)
         passed = self.use_readback(clean, criteria, **opts)
         self.assertEqual((passed['outcome'], passed['open_blockers']), ('pass', []))
         stored = E.parse_json(passed['record'])
@@ -887,6 +910,72 @@ class ImmutableScopeTests(unittest.TestCase):
         foreign = deepcopy(current)
         foreign['producer']['terminal'] = dict(terminal, binding=foreign['binding'])
         self.assertEqual(self.use_readback(foreign, criteria, attempt_observation=True)['outcome'], 'incomplete')
+
+    def test_stock_resolution_requires_original_predecessor_and_exact_resolved_wrapper(self):
+        first, criteria = self.publication_input('P1')
+        prior = self.use_readback(first, criteria)
+        old, = prior['open_blockers']
+        clean, criteria = self.sticky_followup(first)
+        self.retain_stock_fix(clean, first)
+        fix = dict(id=old['finding']['id'], prior_sha256=old['finding_sha256'],
+                   head_sha=clean['binding']['head_sha'], source_ref=clean['summary']['html_url'],
+                   evidence='The exact source restores the verified timer limit.')
+        opts = dict(history=[prior['record']], history_tip=prior['tip'], verified_resolutions=[fix])
+        self.assertEqual(self.use_readback(clean, criteria, **opts)['outcome'], 'pass')
+        for field in ('foreign head', 'missing wrapper', 'changed comment', 'changed prior bytes', 'changed body',
+                      'wrong fixed head', 'duplicate', 'still open', 'pending resolution', 'unverified fix',
+                      'missing thread node', 'malformed thread node'):
+            with self.subTest(field=field):
+                checked = deepcopy(clean)
+                state = self.stock_state(checked)
+                wrapper, = state['findings']
+                opts_for_case = dict(opts)
+                if field == 'foreign head':
+                    state['reviewed'][0] = '0' * 40
+                if field == 'missing wrapper':
+                    state['findings'].clear()
+                if field == 'changed comment':
+                    wrapper['commentId'] += 100
+                if field == 'changed prior bytes':
+                    checked['producer']['sticky_update']['previous'][0]['body'] += '\n'
+                if field == 'changed body':
+                    wrapper['finding']['body'] += ' Different finding.'
+                if field == 'wrong fixed head':
+                    wrapper['finding']['fixedIn'] = first['binding']['head_sha']
+                if field == 'duplicate':
+                    state['findings'].append(deepcopy(wrapper))
+                if field == 'still open':
+                    wrapper['state'] = wrapper['finding']['state'] = 'open'
+                if field == 'pending resolution':
+                    wrapper['finding']['pendingThreadAction'] = 'resolve'
+                if field == 'unverified fix':
+                    opts_for_case['verified_resolutions'] = [dict(fix, prior_sha256='0' * 64)]
+                if field == 'missing thread node':
+                    del wrapper['threadId']
+                if field == 'malformed thread node':
+                    wrapper['threadId'] = 'inert malformed thread node'
+                self.store_stock_state(checked, state)
+                held = self.use_readback(checked, criteria, **opts_for_case)
+                self.assertEqual((held['outcome'], held['record'], held['tip'], held['open_blockers']),
+                                 ('incomplete', None, prior['tip'], prior['open_blockers']))
+
+        earlier, criteria = self.publication_input('P1')
+        earlier_state = self.stock_state(earlier)
+        earlier_state['findings'][0]['threadId'] = 'PRRT_original'
+        self.store_stock_state(earlier, earlier_state)
+        retained = self.use_readback(earlier, criteria)
+        self.assertEqual(retained['outcome'], 'blocked')
+        followup, criteria = self.sticky_followup(earlier)
+        self.retain_stock_fix(followup, earlier)
+        finding, = retained['open_blockers']
+        confirmed = dict(fix, id=finding['finding']['id'], prior_sha256=finding['finding_sha256'],
+                         head_sha=followup['binding']['head_sha'])
+        options = dict(history=[retained['record']], history_tip=retained['tip'], verified_resolutions=[confirmed])
+        self.assertEqual(self.use_readback(followup, criteria, **options)['outcome'], 'incomplete')
+        retained_state = self.stock_state(followup)
+        retained_state['findings'][0]['threadId'] = 'PRRT_original'
+        self.store_stock_state(followup, retained_state)
+        self.assertEqual(self.use_readback(followup, criteria, **options)['outcome'], 'pass')
 
     def test_sticky_update_holds_without_unique_exact_independent_attribution(self):
         previous, first_criteria = self.publication_input('P1')

@@ -293,7 +293,7 @@ def selected_threads(selection, binding, begin, parents, comments, prior_history
 
 
 def project(*, binding, scope, producer, summary, reviews, inline, files, brief_text, material, source, requested,
-            verified_resolutions=(), prior_history=None, attempt_observation_at=None):
+            verified_resolutions=(), prior_history=None, attempt_observation_at=None, stock_history=None):
     """`producer`, `binding`, and `scope` must come from protected independent readers.
 
     `producer['terminal']` is the independently observed run outcome, not publication content.
@@ -341,7 +341,7 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
          and sum(COMPLETION.fullmatch(line) is not None for line in lines) == 1,
          'summary is not the exact current producer publication')
     state = marker(lines[1], 'droid-review-state:v1')
-    need(state.get('head') == h and state.get('base') == b and state.get('reviewed') == [h]
+    need(state.get('head') == h and state.get('base') == b
          and type(state.get('findings')) is list and len(state['findings']) <= E.MAX_REPORT_ROWS,
          'stock structured state is stale or malformed')
     origin = None
@@ -349,6 +349,10 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
         origin = sticky_origin(producer.get('sticky_update'), binding, summary, actor, begin, posted, marker_end)
     else:
         need('sticky_update' not in producer, 'new publication contradicts independently observed sticky selection')
+    open_rows = state['findings']
+    if state.get('reviewed') != [h] or (attempt_observation_at is not None and verified_resolutions):
+        need(origin is not None and stock_history is not None, 'retained stock history is unverified')
+        open_rows = stock_history(state, origin)
     inventory_set = set(inventory)
     need(len(files) == len(inventory_set) == len(inventory)
          and {row['filename'] for row in files} == inventory_set, 'publication file inventory differs')
@@ -391,7 +395,7 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
     finding_keys = set()
     trigger = {'url': pr_url, 'api_url': f'{api}/pulls/{pr}',
                'identity': (binding['repository_id'], pr, binding['pr_node_id'])}
-    for wrapped in state['findings']:
+    for wrapped in open_rows:
         try:
             found, parent_id, claim = _finding(wrapped, comments, parents, summary, h, trigger, actor, patches,
                                                begin, updated, scope['source_catalog'])
@@ -419,7 +423,7 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
     clean = bool(len(visible) > 1 and visible[0] == CLEAN_VERDICT
                  and (visible[1] == lead or visible[1].startswith(lead + ' '))
                  and visible.count(CLEAN_VERDICT) == 1 and not any(line in VERDICTS for line in visible))
-    if state['findings']:
+    if open_rows:
         severity = Counter(row['source_label'] for row in findings)
         if visible[:1] == [BLOCKING_VERDICT] and not any(severity[level] for level in ('P0', 'P1', 'P2')):
             gaps.append('The blocking summary has no attributable blocking finding.')
@@ -448,7 +452,7 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
             raise
 
     material_gaps, notes = assess(accepted_citations, '\n'.join(prose), material_source,
-                                  clean_lead=lead if clean and not state['findings'] else None)
+                                  clean_lead=lead if clean and not open_rows else None)
     if not covers_changes(notes, manifest, patches):
         gaps.append('Published context lacks an exact changed locus or pure-rename destination citation, '
                     'or the change includes unsupported Git mode metadata.')

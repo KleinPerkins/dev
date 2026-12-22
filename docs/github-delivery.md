@@ -212,6 +212,12 @@ cannot clear a blocker. A reused summary requires the independent reader to
 bind the unique authenticated comment before the attempt and the unique
 current summary to the exact run. The comment's creation time stays historical;
 only its independently observed current update must fall inside that run.
+On the changed-head stock replay, a retained reviewed head and resolved
+finding must match the designated preceding publication and its exact retained
+bytes. Stock may add a thread node ID on the follow-up; the original comment
+ID and URL still bind the finding. Only independent verification for that
+finding on the new head can clear it. A missing, changed, or still-open
+wrapper is not a resolution.
 The independent reader binds parent review and inline IDs to the full
 current attempt. Same-head historical rows can be excluded only when they
 match authenticated snapshots and the retained evidence of distinct prior
