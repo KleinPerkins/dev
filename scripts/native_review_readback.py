@@ -46,9 +46,17 @@ def prior_threads(producer, history, tip, binding):
     return result
 
 
-def stock_history(state, origin, *, binding, producer, summary, history, tip, fixes):
+def immutable_stock_fields(wrapper):
+    # Python equality treats JSON integers, floats and booleans with equal values alike.
+    return evidence.canonical([
+        {k: v for k, v in wrapper.items() if k not in ('state', 'finding', 'threadId')},
+        {k: v for k, v in wrapper['finding'].items()
+         if k not in ('state', 'fixedIn', 'isNew', 'pendingThreadAction')},
+    ])
+
+
+def stock_history(state, origin, *, binding, producer, summary, history, active, fixes):
     """Recognize only the designated preceding publication's resolved wrappers."""
-    _, _, active = evidence._read_history(history, tip, binding)
     need(bool(history), 'missing retained stock predecessor')
     row = evidence.parse_json(history[-1], max_bytes=evidence.MAX_RECORD_BYTES)
     data = row['evidence']
@@ -103,8 +111,6 @@ def stock_history(state, origin, *, binding, producer, summary, history, tip, fi
         fix = verified[normalized]
         evidence._resolution(fix)
         detail = wrapper['finding']
-        old_detail = before['finding']
-        lifecycle = ('state', 'fixedIn', 'isNew', 'pendingThreadAction')
         # Stock fetches thread nodes before posting. The first post has only the REST comment ID.
         node = wrapper.get('threadId')
         need(fix['head_sha'] == h and fix['prior_sha256'] == active[normalized]['finding_sha256']
@@ -112,10 +118,7 @@ def stock_history(state, origin, *, binding, producer, summary, history, tip, fi
              and detail.get('isNew', False) is False and detail.get('pendingThreadAction') is None
              and type(node) is str and re.fullmatch(r'[A-Za-z0-9+/_-]{1,126}={0,2}', node)
              and ('threadId' not in before or before['threadId'] == node)
-             and {k: v for k, v in wrapper.items() if k not in ('state', 'finding', 'threadId')}
-                 == {k: v for k, v in before.items() if k not in ('state', 'finding', 'threadId')}
-             and {k: v for k, v in detail.items() if k not in lifecycle}
-                 == {k: v for k, v in old_detail.items() if k not in lifecycle},
+             and immutable_stock_fields(wrapper) == immutable_stock_fields(before),
              'resolved stock finding differs from retained evidence or verified fix')
     need(expected.keys() <= seen, 'missing resolved stock finding')
     return opened
@@ -162,9 +165,26 @@ def evaluate(git, *, binding, producer, summary, reviews, inline, files, brief_t
     need(all(policy['severity_maps']['factory'].get(label, {}).get(meaning) == label
              for label, meaning in PRIORITY.items()), 'native policy does not preserve review priorities')
 
+    stock_replay = False
+
     def retained(state, origin):
+        nonlocal stock_replay
+        attempts, runs, active = evidence._read_history(history, history_tip, binding)
+        attempt = attempts.get(evidence._attempt(binding))
+        run = runs.get(evidence._run(binding))
+        prefix = history
+        stock_replay = attempt is not None or run is not None
+        if stock_replay:
+            need(attempt is not None and attempt == run, 'conflicting stock attempt/run replay')
+            for index, entry in enumerate(history):
+                row = evidence.parse_json(entry, max_bytes=evidence.MAX_RECORD_BYTES)
+                if row['evidence_sha256'] == attempt:
+                    # Rebuild only the original projection context. Assess against the full retained chain.
+                    prefix = history[:index]
+                    _, _, active = evidence._read_history(prefix, row['previous'], binding)
+                    break
         return stock_history(state, origin, binding=binding, producer=producer, summary=summary,
-                             history=history, tip=history_tip, fixes=verified_resolutions)
+                             history=prefix, active=active, fixes=verified_resolutions)
 
     try:
         observation = {}
@@ -184,13 +204,15 @@ def evaluate(git, *, binding, producer, summary, reviews, inline, files, brief_t
                                  history_tip=history_tip, now=now, verified_resolutions=verified_resolutions)
 
     result = assess(raw)
+    if stock_replay and raw is None and result['outcome'] == 'incomplete':
+        result.update(outcome='invalid', reason='conflicting stock attempt/run replay')
     try:
         projected = evidence.parse_json(raw) if raw is not None else None
     except evidence.Invalid:
         projected = None
     provisional = projected is not None and (
         projected['status'] == 'unknown' or projected['extensions']['publication']['final_observation_sha256'] is None)
-    if provisional:
+    if provisional and not stock_replay:
         retained = assess(None)
         known = {row['finding_sha256'] for row in retained['open_blockers']}
         retained['provisional_blockers'] = [row for row in result['open_blockers'] if row['finding_sha256'] not in known]

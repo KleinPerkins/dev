@@ -217,7 +217,9 @@ finding must match the designated preceding publication and its exact retained
 bytes. Stock may add a thread node ID on the follow-up; the original comment
 ID and URL still bind the finding. Only independent verification for that
 finding on the new head can clear it. A missing, changed, or still-open
-wrapper is not a resolution.
+wrapper is not a resolution. Immutable fields must also keep their JSON
+types. Replaying an identical retained resolution does not append a record
+or change the current history tip.
 The independent reader binds parent review and inline IDs to the full
 current attempt. Same-head historical rows can be excluded only when they
 match authenticated snapshots and the retained evidence of distinct prior

@@ -211,13 +211,16 @@ class ImmutableScopeTests(unittest.TestCase):
     def publication_input(self, priority=None, new_value=10, run=123, optional=False, moved=False, comment=11,
                           function=None, passed_source=False, repeated_space=False, pure_rename=False,
                           embedded_separator=None, line_ending='\n', head_final_lf=True,
-                          base_mode='100644', head_mode='100644', same_head_new_base=False, test_padding=0):
+                          base_mode='100644', head_mode='100644', same_head_new_base=False, test_padding=0,
+                          first_line=False):
         first = '# The documented timeout is five seconds.'
         if embedded_separator:
             first += embedded_separator + 'unchanged fragment'
         first += '\n'
+        if first_line:
+            first = ''
         extra = '# A separate annotation.\n' if moved else ''
-        changed_line = 3 if moved or function else 2
+        changed_line = 2 + int(bool(moved or function)) - int(first_line)
         old = first+'limit = 4\n'
         new = (first + f'def {function}():\n    limit = {new_value}\n' if function
                else extra + first + f'limit = {new_value}\n')
@@ -976,6 +979,74 @@ class ImmutableScopeTests(unittest.TestCase):
         retained_state['findings'][0]['threadId'] = 'PRRT_original'
         self.store_stock_state(followup, retained_state)
         self.assertEqual(self.use_readback(followup, criteria, **options)['outcome'], 'pass')
+
+    def stock_resolution_fixture(self, *, first_line=False):
+        first, criteria = self.publication_input('P1', first_line=first_line)
+        prior = self.use_readback(first, criteria)
+        self.assertEqual(prior['outcome'], 'blocked')
+        followup, criteria = self.sticky_followup(first, first_line=first_line)
+        self.retain_stock_fix(followup, first)
+        finding, = prior['open_blockers']
+        fix = dict(id=finding['finding']['id'], prior_sha256=finding['finding_sha256'],
+                   head_sha=followup['binding']['head_sha'], source_ref=followup['summary']['html_url'],
+                   evidence='The immutable changed line restores the verified timer limit.')
+        return prior, followup, criteria, fix
+
+    def test_retained_stock_resolution_replay_uses_original_predecessor(self):
+        prior, followup, criteria, fix = self.stock_resolution_fixture()
+        before = (prior['record'],)
+        accepted = self.use_readback(followup, criteria, history=before, history_tip=prior['tip'],
+                                     verified_resolutions=[fix])
+        self.assertEqual(accepted['outcome'], 'pass')
+        self.assertEqual(E.parse_json(accepted['record'])['applied_resolutions'], [fix])
+        records = (*before, accepted['record'])
+        supplied = dict(history=records, history_tip=accepted['tip'], verified_resolutions=[fix])
+        repeated = self.use_readback(followup, criteria, **supplied)
+        self.assertEqual((repeated['outcome'], repeated['record'], repeated['tip'], repeated['open_blockers']),
+                         ('duplicate', None, accepted['tip'], []))
+        changed = deepcopy(followup)
+        changed['summary']['body'] = changed['summary']['body'].replace(
+            '\n<!-- droid-review-completed:', '\n\n<!-- droid-review-completed:')
+        self.store_stock_state(changed, self.stock_state(changed))
+        # The changed exact publication remains valid on its own, but is not the retained attempt.
+        fresh = self.use_readback(changed, criteria, **dict(supplied, history=before, history_tip=prior['tip']))
+        self.assertEqual(fresh['outcome'], 'pass')
+        self.assertNotEqual(fresh['record'], accepted['record'])
+        rejected = self.use_readback(changed, criteria, **supplied)
+        self.assertEqual((rejected['outcome'], rejected['record'], rejected['tip'], rejected['open_blockers']),
+                         ('invalid', None, accepted['tip'], []))
+        missing_fix = self.use_readback(followup, criteria, **dict(supplied, verified_resolutions=[]))
+        self.assertEqual((missing_fix['outcome'], missing_fix['record'], missing_fix['tip']),
+                         ('invalid', None, accepted['tip']))
+
+        newest, newest_criteria = self.publication_input('P2', run=125, comment=17, new_value=6)
+        later = self.use_readback(newest, newest_criteria, history=records, history_tip=accepted['tip'])
+        self.assertEqual(later['outcome'], 'blocked')
+        extended = self.use_readback(followup, criteria, **dict(
+            supplied, history=(*records, later['record']), history_tip=later['tip']))
+        self.assertEqual((extended['outcome'], extended['record'], extended['tip'], extended['open_blockers']),
+                         ('duplicate', None, later['tip'], later['open_blockers']))
+
+    def test_stock_resolution_preserves_immutable_field_types(self):
+        prior, followup, criteria, fix = self.stock_resolution_fixture(first_line=True)
+        supplied = dict(history=(prior['record'],), history_tip=prior['tip'], verified_resolutions=[fix])
+        self.assertEqual(self.use_readback(followup, criteria, **supplied)['outcome'], 'pass')
+        for level, key, convert in (('wrapper', 'commentId', float), ('wrapper', 'thread', float),
+                                    ('finding', 'threadId', float), ('finding', 'line', bool)):
+            with self.subTest(level=level, field=key):
+                changed = deepcopy(followup)
+                state = self.stock_state(changed)
+                wrapper, = state['findings']
+                fields = wrapper if level == 'wrapper' else wrapper['finding']
+                original = fields[key]
+                self.assertIs(type(original), int)
+                if key == 'line':
+                    self.assertEqual(original, 1)
+                fields[key] = convert(original)
+                self.store_stock_state(changed, state)
+                held = self.use_readback(changed, criteria, **supplied)
+                self.assertEqual((held['outcome'], held['record'], held['tip'], held['open_blockers']),
+                                 ('incomplete', None, prior['tip'], prior['open_blockers']))
 
     def test_sticky_update_holds_without_unique_exact_independent_attribution(self):
         previous, first_criteria = self.publication_input('P1')
