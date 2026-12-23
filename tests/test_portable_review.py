@@ -1,11 +1,13 @@
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
@@ -48,6 +50,192 @@ def comment(value, identity):
     return {'id': identity, 'created_at': stamp, 'updated_at': stamp,
             'user': {'id': runner.creation.OWNER_ID, 'type': 'User'},
             'body': contract.MARKER + contract.canonical(value).decode()}
+
+
+class ConformanceObservationTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        fixture = Path(scratch.name).resolve()
+        self.system_scratch = fixture / 'private'
+        self.system_scratch.mkdir(mode=0o700)
+        external = set(fixture.parents)
+        stat_path, lstat_path = Path.stat, Path.lstat
+
+        # Model OS ancestors without depending on the host's temp-directory mode or layout.
+        def fixture_stat(path, *args, **kwargs):
+            if path in external:
+                return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
+            return stat_path(path, *args, **kwargs)
+
+        def fixture_lstat(path):
+            if path.parent in external and path != fixture and path not in external:
+                raise FileNotFoundError(path)
+            return lstat_path(path)
+
+        for guard in (patch.object(runner, '_darwin_user_temp', return_value=self.system_scratch),
+                      patch.object(Path, 'stat', fixture_stat),
+                      patch.object(Path, 'lstat', fixture_lstat),
+                      patch.dict(os.environ, TMPDIR=str(self.system_scratch))):
+            guard.start()
+            self.addCleanup(guard.stop)
+        self.route = dict(kind='codex', repository_id=1459458379, timeout=360, credential_store='file',
+                          cli='/inert', profile='/inert-home')
+        self.packet = {'tuple': {'repository': 'Synthetic/never-publish'}}
+        self.instructions = 'Exact instructions: café\t\\\n'
+        self.schema = contract.REPORT_SCHEMA
+        self.frame = runner.envelope(self.packet, self.instructions, self.schema)
+        pin = patch.object(runner, '_CONFORMANCE_FRAMES', {contract.digest(self.frame)})
+        pin.start()
+        self.addCleanup(pin.stop)
+        self.report = dict(report('P2'), summary='A😀e\u0301\r\nline\t項\\p\nTail\r\n')
+        self.final = ('\r\n' + json.dumps(self.report, ensure_ascii=False, indent=2) + '\r\n').encode()
+        self.raw = b'\n'.join(map(contract.canonical, [
+            {'type': 'thread.started', 'thread_id': 'inert-37'}, {'type': 'turn.started'},
+            {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': self.final.decode()}},
+            {'type': 'turn.completed'}])) + b'\n'
+
+    def observe(self, compare, route=None, frame=None, pin=None):
+        route = self.route if route is None else route
+        return runner._observe_conformance(
+            route, self.frame if frame is None else frame,
+            contract.digest(contract.canonical(route)) if pin is None else pin, compare)
+
+    def transport(self, argv, **options):
+        self.scratch = Path(options['cwd'])
+        if 'on_exit' in options:
+            self.assertEqual(self.scratch.parent, self.system_scratch)
+        self.assertEqual(options['input_data'], contract.canonical(self.packet))
+        self.assertEqual(options['timeout'], self.route['timeout'])
+        self.assertEqual(Path(argv[argv.index('--output-schema') + 1]).read_bytes(),
+                         contract.canonical(self.schema))
+        instructions = next(s.split('=', 1)[1] for s in argv if s.startswith('model_instructions_file='))
+        self.assertEqual(Path(json.loads(instructions)).read_bytes(), self.instructions.encode())
+        options['on_start']()
+        options['on_chunk'](self.raw)
+        Path(argv[argv.index('--output-last-message') + 1]).write_bytes(self.final)
+        if 'on_exit' in options:
+            options['on_exit'](37, 0)
+        return self.raw
+
+    def test_stock_has_same_result_and_no_observer_or_extra_transport_options(self):
+        stages = []
+        with patch.object(runner, 'run_child', side_effect=self.transport) as child:
+            result = runner.invoke(self.route, self.packet, self.instructions, stages.append)
+        self.assertEqual(result, (self.report, self.raw))
+        self.assertEqual(stages, ['process_started', 'review_turn_started', 'report_returned'])
+        self.assertNotIn('on_exit', child.call_args.kwargs)
+        self.assertFalse(self.scratch.exists())
+        self.assertEqual(contract.pending_p3([], result[0]), [])
+
+    def test_observer_gets_exact_bytes_attributed_to_original_stock_child(self):
+        def compare(receipt, raw, final):
+            self.assertFalse(self.scratch.exists())
+            self.assertEqual((raw, final), (self.raw, self.final))
+            self.assertRegex(receipt.pop('attempt'), r'^[0-9a-f]{32}$')
+            self.assertEqual(receipt, dict(pid=37, exit_code=0, thread='inert-37',
+                route_sha256=contract.digest(contract.canonical(self.route)),
+                frame_sha256=contract.digest(self.frame), stdin_sha256=contract.digest(contract.canonical(self.packet)),
+                instructions_sha256=contract.digest(self.instructions.encode()),
+                schema_sha256=contract.digest(contract.canonical(self.schema)),
+                events_sha256=contract.digest(raw), final_sha256=contract.digest(final)))
+            return True
+        with patch.object(runner, 'run_child', side_effect=self.transport) as child:
+            compare = Mock(side_effect=compare)
+            self.assertIsNone(self.observe(compare))
+        child.assert_called_once()
+        compare.assert_called_once()
+
+    def test_rejects_other_frames_routes_and_disabled_use_before_child(self):
+        with patch.object(runner, 'run_child') as child:
+            compare = Mock()
+            for changes in (dict(frame=self.frame + b'\n'), dict(frame=b'x' * (runner.MAX_INPUT + 1)),
+                            dict(frame=runner.envelope({'tuple': target()}, self.instructions, self.schema)),
+                            dict(pin='0' * 64), dict(route=dict(self.route, kind='agent')),
+                            dict(route=dict(self.route, repository_id=1)),
+                            dict(route=dict(self.route, credential_store='keyring')),
+                            dict(route=dict(self.route, timeout=359))):
+                with self.subTest(fields=list(changes)), self.assertRaises(contract.Invalid):
+                    self.observe(compare, **changes)
+            with self.assertRaises(contract.Invalid):
+                self.observe(None)
+        child.assert_not_called()
+        compare.assert_not_called()
+
+    def test_missing_conflicting_and_failed_evidence_does_not_escape(self):
+        for mode in ('exit', 'duplicate', 'nonzero', 'failure', 'missing', 'symlink', 'mismatch', 'oversize'):
+            def broken(argv, **options):
+                callback = options.pop('on_exit')
+                raw = self.transport(argv, **options)
+                final = Path(argv[argv.index('--output-last-message') + 1])
+                if mode == 'failure':
+                    raise subprocess.TimeoutExpired(argv, 1)
+                if mode != 'exit':
+                    callback(37, 9 if mode == 'nonzero' else 0)
+                if mode == 'duplicate':
+                    callback(38, 0)
+                if mode in ('missing', 'symlink'):
+                    final.unlink()
+                    if mode == 'symlink':
+                        final.symlink_to('/dev/null')
+                if mode in ('mismatch', 'oversize'):
+                    final.write_bytes(b'{}' if mode == 'mismatch' else b'x' * (runner.legacy.MAX_OUTPUT + 1))
+                return raw
+            with self.subTest(mode=mode), patch.object(runner, 'run_child', side_effect=broken) as child:
+                compare = Mock()
+                with self.assertRaises((contract.Invalid, runner.legacy.CaptureError, OSError,
+                                        subprocess.TimeoutExpired)):
+                    self.observe(compare)
+                child.assert_called_once()
+                compare.assert_not_called()
+                self.assertFalse(self.scratch.exists())
+
+    def test_inconclusive_comparison_has_no_retry(self):
+        with patch.object(runner, 'run_child', side_effect=self.transport) as child:
+            with self.assertRaisesRegex(contract.Invalid, 'inconclusive'):
+                self.observe(lambda *_: False)
+        child.assert_called_once()
+        self.assertFalse(self.scratch.exists())
+
+    def assert_scratch_refused(self, path, error, message=None):
+        with patch.dict(os.environ, TMPDIR=str(path)), patch.object(runner, 'run_child') as child, \
+                patch.object(runner.tempfile, 'TemporaryDirectory') as create:
+            compare = Mock()
+            with (self.assertRaises(error) if message is None else self.assertRaisesRegex(error, message)):
+                self.observe(compare)
+            create.assert_not_called()
+            child.assert_not_called()
+            compare.assert_not_called()
+
+    def test_observation_refuses_worktree_bare_and_separate_git_storage(self):
+        worktree, bare, separate, admin = (self.system_scratch / name for name in
+                                           ('worktree', 'bare', 'separate', 'admin'))
+        for args in ((worktree,), ('--bare', bare), ('--separate-git-dir', admin, separate)):
+            subprocess.run(['git', 'init', '-q', *args], check=True, capture_output=True, timeout=10)
+        self.assertFalse((bare / '.git').exists())
+        self.assertFalse((admin / '.git').exists())
+        for storage in (worktree, bare, separate, admin):
+            path = storage / 'scratch'
+            path.mkdir(mode=0o700)
+            with self.subTest(storage=storage.name):
+                self.assert_scratch_refused(path, contract.Invalid, 'outside Git storage')
+                self.assertEqual(list(path.iterdir()), [])
+
+    def test_observation_refuses_unknown_or_nonprivate_temp_scope(self):
+        self.assert_scratch_refused(self.system_scratch.parent, contract.Invalid, 'within private Darwin')
+        self.assert_scratch_refused('relative', contract.Invalid, 'invalid conformance scratch')
+        self.assert_scratch_refused(self.system_scratch / 'missing', FileNotFoundError)
+        private = self.system_scratch / 'private'
+        private.mkdir(mode=0o700)
+        alias = self.system_scratch / 'alias'
+        alias.symlink_to(private, target_is_directory=True)
+        self.assert_scratch_refused(alias, contract.Invalid, 'within private Darwin')
+        private.chmod(0o755)
+        self.assert_scratch_refused(private, contract.Invalid, 'not private')
+        child = private / 'child'
+        child.mkdir(mode=0o700)
+        private.chmod(0o775)
+        self.assert_scratch_refused(child, contract.Invalid, 'untrusted conformance scratch ancestor')
 
 
 class ReviewContractTests(unittest.TestCase):

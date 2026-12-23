@@ -3,9 +3,11 @@
 import argparse
 import fcntl
 import importlib.util
+import io
 import os
 import re
 import selectors
+import stat
 import subprocess
 import sys
 import tempfile
@@ -30,6 +32,10 @@ legacy = load('local_review')
 creation = load('create_review_pr')
 require = contract.require
 MAX_INPUT = legacy.MAX_INPUT
+_CONFORMANCE_FRAMES = {
+    '75beb456fe94ee2074cb7eeb8f9a146e764c95015cc7d66d9202cbd087a661c6',
+    'a7e519c9be0c8757ba717a7d466ac0cd0453dd14bae2616e06e628b2daa9bf87',
+}
 SHARED_CONTEXT = ('\nContext format shared-blob/v1: a context row with exactly "base" (text) and '
                   '"shared_blob": true supplies that same regular-file text and mode at BOTH revisions; '
                   'it is not a deletion. A row with exactly "base" (text) and "head_edge_edit": [p, middle, s] '
@@ -131,9 +137,10 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def run_child(argv, *, cwd, input_data, timeout, env, on_start, on_chunk=None):
+def run_child(argv, *, cwd, input_data, timeout, env, on_start, on_chunk=None, on_exit=None):
     # Bound stdout and stderr together. Only stdout reaches the report parser.
-    with tempfile.TemporaryFile() as source, selectors.DefaultSelector() as selector:
+    scratch = {'dir': cwd} if on_exit is not None else {}
+    with tempfile.TemporaryFile(**scratch) as source, selectors.DefaultSelector() as selector:
         source.write(input_data)
         source.seek(0)
         child = subprocess.Popen(argv, cwd=cwd, stdin=source, stdout=subprocess.PIPE,
@@ -159,7 +166,10 @@ def run_child(argv, *, cwd, input_data, timeout, env, on_start, on_chunk=None):
                         stdout.extend(chunk)
                         if on_chunk is not None:
                             on_chunk(chunk)
-            require(child.wait(timeout=max(0.1, deadline - time.monotonic())) == 0, 'review process failed')
+            exit_code = child.wait(timeout=max(0.1, deadline - time.monotonic()))
+            require(exit_code == 0, 'review process failed')
+            if on_exit is not None:
+                on_exit(child.pid, exit_code)
             return bytes(stdout)
         finally:
             try:
@@ -177,8 +187,60 @@ def invoke(route, packet, instructions, progress, *, schema=contract.REPORT_SCHE
     return _invoke(route, packet, instructions, progress, schema, envelope(packet, instructions, schema))
 
 
-def _invoke(route, packet, instructions, progress, schema, data):
+def _observe_conformance(route, frame, route_sha256, compare):
+    """Deliver one approved synthetic custody pair to a private in-memory comparator."""
+    require(type(frame) is bytes and len(frame) <= MAX_INPUT
+            and contract.digest(frame) in _CONFORMANCE_FRAMES, 'unapproved conformance frame')
+    frozen = contract.parse(frame)
+    _invoke(route, frozen['packet'], frozen['instructions'], lambda _: None, frozen['response_schema'],
+            frame, _observation=(route_sha256, compare))
+
+
+def _darwin_user_temp():
+    require(sys.platform == 'darwin', 'conformance requires private Darwin user scratch')
+    raw = subprocess.check_output(['/usr/bin/getconf', 'DARWIN_USER_TEMP_DIR'], timeout=5)
+    root = Path(os.fsdecode(raw.rstrip(b'\n'))).resolve(strict=True)
+    require(re.fullmatch(r'/private/var/folders/[^/]+/[^/]+/T', str(root)) is not None,
+            'unrecognized Darwin user scratch')
+    return root
+
+
+def _conformance_scratch_root():
+    system = _darwin_user_temp()
+    configured = Path(os.environ.get('TMPDIR', system))
+    require(configured.is_absolute(), 'invalid conformance scratch path')
+    root = configured.resolve(strict=True)
+    require(root.is_relative_to(system) and (configured == root
+            or (configured.parts[:2] == ('/', 'var') and Path('/private', *configured.parts[1:]) == root)),
+            'conformance scratch must be within private Darwin user scratch')
+    uid = os.getuid()
+    for path in (root, *root.parents):
+        mode = path.stat()
+        require(stat.S_ISDIR(mode.st_mode) and mode.st_uid in (0, uid) and not mode.st_mode & 0o022,
+                'untrusted conformance scratch ancestor')
+        if path in (root, system):
+            require(mode.st_uid == uid and not mode.st_mode & 0o077, 'conformance scratch is not private')
+        # Bare and separate Git directories can have no .git entry of their own.
+        for marker in ('.git', 'HEAD', 'objects', 'refs', 'commondir', 'gitdir'):
+            try:
+                (path / marker).lstat()
+            except FileNotFoundError:
+                continue
+            raise contract.Invalid('conformance scratch must be outside Git storage')
+    return root
+
+
+def _invoke(route, packet, instructions, progress, schema, data, *, _observation=None):
     require(len(data) <= MAX_INPUT, 'review packet exceeds limit')
+    if _observation is not None:
+        route_sha, compare = _observation
+        route = dict(route)
+        require(data == envelope(packet, instructions, schema) and contract.digest(data) in _CONFORMANCE_FRAMES
+                and route.get('kind') == 'codex' and route.get('repository_id') == creation.REPOSITORY_ID
+                and route.get('timeout') == 360 and route.get('credential_store') == 'file'
+                and contract.digest(contract.canonical(route)) == route_sha and callable(compare),
+                'unapproved conformance observation')
+        attempt = uuid.uuid4().hex
     if route['kind'] == 'local':
         body = contract.canonical({'model': route['model'], 'stream': False,
                 'response_format': {'type': 'json_schema', 'json_schema': {
@@ -198,7 +260,8 @@ def _invoke(route, packet, instructions, progress, schema, data):
                 'local model did not complete a no-tool report')
         result = contract.parse(choice['message']['content'])
     elif route['kind'] == 'codex':
-        with tempfile.TemporaryDirectory(prefix='dev-hosted-review-') as scratch:
+        scratch_options = {'dir': _conformance_scratch_root()} if _observation is not None else {}
+        with tempfile.TemporaryDirectory(prefix='dev-hosted-review-', **scratch_options) as scratch:
             root = Path(scratch)
             instruction_file = root / 'instructions.txt'
             instruction_file.write_text(instructions)
@@ -228,12 +291,35 @@ def _invoke(route, packet, instructions, progress, schema, data):
                         continue
                     if isinstance(event, dict) and event.get('type') == 'turn.started':
                         progress('review_turn_started')
-            raw = run_child(argv, cwd=scratch, input_data=contract.canonical(packet),
+            stdin = contract.canonical(packet)
+            child_exit = []
+            options = {}
+            if _observation is not None:
+                options['on_exit'] = lambda pid, code: child_exit.append((pid, code))
+                instructions_sha = contract.digest(instruction_file.read_bytes())
+                schema_sha = contract.digest(output_schema.read_bytes())
+            raw = run_child(argv, cwd=scratch, input_data=stdin,
                              timeout=route['timeout'], env=env, on_chunk=observe,
-                             on_start=lambda: progress('process_started'))
-            require(final.is_file() and final.stat().st_size <= legacy.MAX_OUTPUT,
-                    'hosted review has no final report')
-            _, result = legacy.captured_report(raw, final.read_text(), lambda value: value)
+                             on_start=lambda: progress('process_started'), **options)
+            if _observation is None:
+                require(final.is_file() and final.stat().st_size <= legacy.MAX_OUTPUT,
+                        'hosted review has no final report')
+                _, result = legacy.captured_report(raw, final.read_text(), lambda value: value)
+            else:
+                require(len(child_exit) == 1 and child_exit[0][0] > 0 and child_exit[0][1] == 0,
+                        'conformance child exit missing or conflicting')
+                # Bind the unedited bytes and parser input to a single bounded read.
+                with os.fdopen(os.open(final, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+                    require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode), 'invalid conformance final report')
+                    last = stream.read(legacy.MAX_OUTPUT + 1)
+                require(len(last) <= legacy.MAX_OUTPUT, 'hosted review has no final report')
+                with io.TextIOWrapper(io.BytesIO(last)) as text:
+                    thread, result = legacy.captured_report(raw, text.read(), lambda value: value)
+                pid, code = child_exit[0]
+                receipt = dict(attempt=attempt, pid=pid, exit_code=code, thread=thread, route_sha256=route_sha,
+                               frame_sha256=contract.digest(data), stdin_sha256=contract.digest(stdin),
+                               instructions_sha256=instructions_sha, schema_sha256=schema_sha,
+                               events_sha256=contract.digest(raw), final_sha256=contract.digest(last))
     else:
         # Commands are configured in a private, trusted environment file. The adapter
         # owns provider auth and must run a fresh no-tool review from the packet alone.
@@ -247,6 +333,8 @@ def _invoke(route, packet, instructions, progress, schema, data):
                              env=env, on_start=lambda: progress('process_started'))
         result = contract.parse(raw)
     progress('report_returned')
+    if _observation is not None:
+        require(compare(receipt, raw, last) is True, 'conformance comparison is inconclusive')
     return result, raw
 
 
