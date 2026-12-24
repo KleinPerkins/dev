@@ -29,6 +29,11 @@ from fixture_factory import FixtureFactory
 
 ROOT = Path(__file__).resolve().parents[4]
 WRAPPER = ROOT / "_ops/bin/doc-warden.sh"
+PR_HEAD_BASE = "74f2806d3f6bfb273e96e75488b831c34f166645"
+
+
+def _pr_head_source(path):
+    return subprocess.check_output(["git", "-C", str(ROOT), "show", PR_HEAD_BASE + ":" + path])
 
 
 class ProductLifecycleTests(unittest.TestCase):
@@ -949,7 +954,7 @@ class ProductLifecycleTests(unittest.TestCase):
         head, original_base, commit, tip = (letter * 40 for letter in "abcd")
         timestamp = "2026-11-21T12:00:00Z"
         pull = {"base": {"sha": tip}, "merged_at": timestamp}
-        protected_source = base64.b64encode((ROOT / "scripts/reviewer_app.py").read_bytes()).decode("ascii")
+        protected_source = base64.b64encode(_pr_head_source("scripts/reviewer_app.py")).decode("ascii")
         read = unittest.mock.Mock(side_effect=[
             {"sha": commit, "parents": [{"sha": original_base}]},
             {"encoding": "base64", "content": protected_source}, ValueError("stop after source verification"),
@@ -969,7 +974,7 @@ class ProductLifecycleTests(unittest.TestCase):
         pull = {"base": {"sha": base}, "merged_at": timestamp, "number": 75, "node_id": "PR_node_123",
                 "user": {"id": 49759187}}
         # PR head script content (digest sha256:d8945a9d... matches PR_HEAD_SCRIPT_DIGEST)
-        pr_head_source = base64.b64encode((ROOT / "scripts/reviewer_app.py").read_bytes()).decode("ascii")
+        pr_head_source = base64.b64encode(_pr_head_source("scripts/reviewer_app.py")).decode("ascii")
         enrollment_source = base64.b64encode(json.dumps({
             "schema": "g1-review-enrollments/v1", "enabled": True,
             "repository_id": 1459458379, "repository_names": ["dev"],
@@ -1548,11 +1553,11 @@ class TestDevReviewV2Integration(unittest.TestCase):
 
         This tests the fix: the v2 admission set now includes both
         PORTABLE_SCRIPT_DIGEST and PR_HEAD_SCRIPT_DIGEST.
-        Uses ROOT tracked files (survives protected squash).
+        Uses the protected revision that carried this historical pair.
         """
-        script_content = self._load_root("scripts/reviewer_app.py")
-        workflow_content = self._load_root(".github/workflows/reviewer-app.yml")
-        contract_content = self._load_root("scripts/review_contract.py")
+        script_content = _pr_head_source("scripts/reviewer_app.py")
+        workflow_content = _pr_head_source(".github/workflows/reviewer-app.yml")
+        contract_content = _pr_head_source("scripts/review_contract.py")
 
         self.assertEqual(digest_ref(script_content), "sha256:d8945a9dff0f19b5530d0f341c32eb94a8801d21a7ed29f8be9fecf18a122df1")
         self.assertEqual(digest_ref(workflow_content), "sha256:c84ce01532fd3f42fe3ea2896c61252644dac1ab4e5f3971b82e4babb502f57b")
@@ -1562,9 +1567,36 @@ class TestDevReviewV2Integration(unittest.TestCase):
         self.assertTrue(result.startswith("sha256:"))
         self.assertEqual(len(result), 7 + 64)
 
+    def test_exact_freshness_successor_preserves_historical_pair_for_rollback(self):
+        candidate = subprocess.check_output(
+            ["git", "-C", str(ROOT), "cat-file", "blob", "878f6a3a6e84af9c2959075037bef8c5cd9ae2a8"])
+        workflow = _pr_head_source(".github/workflows/reviewer-app.yml")
+        contract = _pr_head_source("scripts/review_contract.py")
+        self.assertEqual(digest_ref(candidate),
+                         "sha256:fab5b4b7862997baf237b4671d84ab497f800a5f88afb7d4e8dd48f8c674a1e3")
+        self.assertEqual(workflow, self._load_root(".github/workflows/reviewer-app.yml"))
+        self.assertEqual(contract, self._load_root("scripts/review_contract.py"))
+        prior = _pr_head_source("scripts/reviewer_app.py")
+        self.assertEqual(digest_ref(prior),
+                         "sha256:d8945a9dff0f19b5530d0f341c32eb94a8801d21a7ed29f8be9fecf18a122df1")
+        self.assertIn(digest_ref(self._load_root("scripts/reviewer_app.py")),
+                      {digest_ref(candidate), digest_ref(prior)})
+        for script in (candidate, prior):
+            self.assertTrue(self._run_verify(script, workflow, contract).startswith("sha256:"))
+        different_workflow = self._load_git_blob("c049641", ".github/workflows/reviewer-app.yml")
+        for script, definition, schema, kwargs in (
+            (candidate + b"\n", workflow, contract, {}),
+            (candidate, different_workflow, contract, {}),
+            (candidate, workflow, contract + b"\n", {}),
+            (candidate, workflow, contract, {"policy_content": "v1"}),
+            (candidate, workflow, contract, {"armed": True}),
+        ):
+            with self.assertRaisesRegex(ValueError, "^release_delivery_review_unverified$"):
+                self._run_verify(script, definition, schema, **kwargs)
+
     def test_wrong_workflow_digest_under_v2_raises_unverified(self):
         """A workflow digest not in the expected tuple must raise ValueError under v2."""
-        script_content = self._load_root("scripts/reviewer_app.py")  # PORTABLE
+        script_content = _pr_head_source("scripts/reviewer_app.py")
         wrong_workflow_content = b"wrong_workflow_content_for_test"
         wrong_workflow_digest = digest_ref(wrong_workflow_content)
 
@@ -1580,7 +1612,7 @@ class TestDevReviewV2Integration(unittest.TestCase):
 
     def test_wrong_contract_digest_under_v2_raises_unverified(self):
         """A contract digest not matching PORTABLE_CONTRACT_DIGEST must raise ValueError under v2."""
-        script_content = self._load_root("scripts/reviewer_app.py")
+        script_content = _pr_head_source("scripts/reviewer_app.py")
         workflow_content = self._load_root(".github/workflows/reviewer-app.yml")
 
         with self.assertRaisesRegex(ValueError, "^release_delivery_review_unverified$"):
@@ -1588,8 +1620,8 @@ class TestDevReviewV2Integration(unittest.TestCase):
 
     def test_armed_v2_rejected_for_portable_script(self):
         """Armed v2 with PORTABLE_SCRIPT_DIGEST must be rejected."""
-        script_content = self._load_root("scripts/reviewer_app.py")
-        workflow_content = self._load_root(".github/workflows/reviewer-app.yml")
+        script_content = self._load_git_blob("c049641", "scripts/reviewer_app.py")
+        workflow_content = self._load_git_blob("c049641", ".github/workflows/reviewer-app.yml")
         contract_content = self._load_root("scripts/review_contract.py")
 
         with self.assertRaisesRegex(ValueError, "^release_delivery_review_unverified$"):
@@ -1597,7 +1629,7 @@ class TestDevReviewV2Integration(unittest.TestCase):
 
     def test_armed_v2_rejected_for_pr_head_script(self):
         """Armed v2 with PR_HEAD_SCRIPT_DIGEST must be rejected."""
-        script_content = self._load_root("scripts/reviewer_app.py")
+        script_content = _pr_head_source("scripts/reviewer_app.py")
         workflow_content = self._load_root(".github/workflows/reviewer-app.yml")
         contract_content = self._load_root("scripts/review_contract.py")
 
@@ -1627,7 +1659,7 @@ class TestDevReviewV2Integration(unittest.TestCase):
         This tests the fix: the PR_HEAD path now checks review_contract.py digest
         against PORTABLE_CONTRACT_DIGEST, just like the PORTABLE path.
         """
-        script_content = self._load_root("scripts/reviewer_app.py")
+        script_content = _pr_head_source("scripts/reviewer_app.py")
         workflow_content = self._load_root(".github/workflows/reviewer-app.yml")
 
         with self.assertRaisesRegex(ValueError, "^release_delivery_review_unverified$"):
@@ -1638,7 +1670,7 @@ class TestDevReviewV2Integration(unittest.TestCase):
 
         PR_HEAD_SCRIPT_DIGEST should only be admitted when portable_review == v2.
         """
-        script_content = self._load_root("scripts/reviewer_app.py")
+        script_content = _pr_head_source("scripts/reviewer_app.py")
         workflow_content = self._load_root(".github/workflows/reviewer-app.yml")
         contract_content = self._load_root("scripts/review_contract.py")
 
@@ -1674,7 +1706,7 @@ class TestDevReviewV2Integration(unittest.TestCase):
         is removed from the v2 admission set, this test will fail because
         verify_dev_review will raise ValueError at the v2 check.
         """
-        script_content = self._load_root("scripts/reviewer_app.py")
+        script_content = _pr_head_source("scripts/reviewer_app.py")
         workflow_content = self._load_root(".github/workflows/reviewer-app.yml")
         contract_content = self._load_root("scripts/review_contract.py")
 
@@ -1696,7 +1728,7 @@ class TestDevReviewV2Integration(unittest.TestCase):
 
         Removing the guard must cause the complete signed-policy negative to fail.
         """
-        script_content = self._load_root("scripts/reviewer_app.py")
+        script_content = _pr_head_source("scripts/reviewer_app.py")
         workflow_content = self._load_root(".github/workflows/reviewer-app.yml")
         contract_content = self._load_root("scripts/review_contract.py")
 
@@ -1802,7 +1834,7 @@ class TestDevReviewV2Integration(unittest.TestCase):
         This test verifies the witness log is read by using a real CI job log
         shape and confirming the workflow digest tuple is passed through.
         """
-        script_content = self._load_root("scripts/reviewer_app.py")
+        script_content = _pr_head_source("scripts/reviewer_app.py")
         workflow_content = self._load_root(".github/workflows/reviewer-app.yml")
         contract_content = self._load_root("scripts/review_contract.py")
 

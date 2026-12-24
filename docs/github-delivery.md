@@ -253,6 +253,74 @@ a separately verified producer that binds actual source consumption to
 immutable revisions and isolates candidate content. Do not use native as a
 fallback when the incumbent independent review is unavailable.
 
+For opt-in signed admission, the protected enrollment reserves `@native-v1`
+inside `portable_review_signers`. It is a selection, not a signer identity
+or key, and selects one `provider`, `workflow_ref`,
+`instructions_sha256`, `rubric_sha256` and canonical evidence `policy_sha256`.
+Include the exact evidence `policy` in that protected selection; its
+canonical digest must match `policy_sha256`. Do not source it from the PR or
+allow the signer and App to use different freshness settings.
+It requires the existing v2 signer and tag guard. The workflow ref must name
+that repository's protected workflow on `main`, with its actual source SHA
+equal to the current base and the original run attempt. The separate signed
+delivery tuple still binds the raw enrollment, exact base and head, PR,
+merge base and diff.
+
+Before selecting the normalized route for an existing PR, use
+`check_normalized_intake` against the independently read current assignment
+and complete signed prefix. If legacy signed blockers remain, keep this
+transition off that PR. Resolve them under the existing selected procedure on a
+different verified head before transitioning; never retry a failed normalized
+review on a backup route or translate an old finding into new evidence.
+
+The existing protected signer uses `publish_normalized_review` with a live
+tuple and raw protected enrollment reader, the selected adapter and Dev
+evaluator, and the existing writer. The evaluator takes the verified history
+and tip from protected signed tags. `prepare_normalized_review` is only a
+read-only preview; the legacy signer refuses raw normalized records. The
+publication boundary binds the canonical record, authenticated deadline,
+enrollment, exact signed prefix and unused sequence. It rechecks them before
+signing and at both write edges. The writer prepares each request, including
+its token refresh, before returning a synchronous one-shot send. The signer
+checks live UTC after preparation and protected reads, immediately before the
+annotation POST and again before the ref POST. If time runs out after the
+annotation, do not create a ref. Before the ref POST, also verify that the
+returned annotation preserves the signed envelope and commit and its server
+timestamp meets both the authenticated deadline and historical replay checks.
+For an uncertain write, hold or reconcile the
+exact ref without replay. The existing consumer must preserve that hold across
+restarts. Neither the producer nor a retry may supply a substitute deadline.
+If full evidence does not fit the existing tag limit, hold rather than truncate
+it. The signer loads the byte-pinned local
+Dev normalizer. The App uses its existing repository-scoped reader to load
+the same canonical source from the exact verified protected base, checks the
+release digest before loading it, and refuses missing or different bytes.
+It does not read an alternate ref or candidate code. The App verifies the
+selected producer, exact projection and retained normalized chain before its
+existing CI and squash checks. Legacy signed findings are still checked by
+the v2 gate.
+The selected policy's `max_age_seconds` bounds the current result from the
+start of the review before signing, at App admission, and immediately before
+the App sends either approval or squash. The App samples a fresh clock at each
+normalized admission snapshot and checks the admitted deadline again after
+its final reads. A signed review never arms deferred merge. The latest signed
+projection must match the current delivery rubric and exact current tuple,
+including the current repository name. Older projections retain their signed
+rubric and repository name and keep unresolved findings across rubric and
+repository name changes. Historical ownership is bound to the immutable
+repository ID, PR number and PR node. For a normalized tag, historical age is
+checked against the start of its recorded UTC second, and completion must
+precede that second's end. The timestamp precision allowance never extends
+the live signing, publication or App deadline.
+The bridge issues no credential and does not start a review, establish a
+transport or activate any repository.
+
+If reverting the freshness-aware App while the normalized route is dormant,
+restore the prior App bytes through ordinary protected delivery. Keep the
+published provenance entries for both App revisions so Doc Warden can still
+verify releases delivered under either one. Do not revert this deadline
+enforcement while the normalized route is active.
+
 ### Operator-only manual squash exception
 
 Agents never invoke the exception, approve manually, or bypass the App.
