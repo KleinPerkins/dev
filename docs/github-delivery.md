@@ -263,6 +263,13 @@ equal to the current base and the original run attempt. The separate signed
 delivery tuple still binds the raw enrollment, exact base and head, PR,
 merge base and diff.
 
+Before selecting the normalized route for an existing PR, use
+`check_normalized_intake` against the independently read current assignment
+and complete signed prefix. If legacy signed blockers remain, keep this
+transition off that PR. Resolve them under the existing selected procedure on a
+different verified head before transitioning; never retry a failed normalized
+review on a backup route or translate an old finding into new evidence.
+
 The existing protected signer calls `prepare_normalized_review` with an
 independently read assignment and a callback to the selected adapter and
 Dev evaluator. The callback takes the verified history and tip from
@@ -271,9 +278,14 @@ deterministic v2 projection in the signed tag. Before writing, re-read the
 current assignment, enrollment and tag prefix. Use the existing signature
 and the next unused sequence; a duplicate, missing result or conflict
 cannot mint another receipt. If full evidence does not fit the existing tag
-limit, hold rather than truncate it. The App verifies the selected producer,
-exact projection and retained normalized chain before its existing CI and
-squash checks. Legacy signed findings are still checked by the v2 gate.
+limit, hold rather than truncate it. The signer loads the byte-pinned local
+Dev normalizer. The App uses its existing repository-scoped reader to load
+the same canonical source from the exact verified protected base, checks the
+release digest before loading it, and refuses missing or different bytes.
+It does not read an alternate ref or candidate code. The App verifies the
+selected producer, exact projection and retained normalized chain before its
+existing CI and squash checks. Legacy signed findings are still checked by
+the v2 gate.
 The bridge issues no credential, writes no tag itself and does not start a
 review, establish an unattended signer transport or activate any repository.
 

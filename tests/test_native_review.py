@@ -1,10 +1,13 @@
+import base64
 import importlib.util
+import json
 from pathlib import Path
 from copy import deepcopy
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 
 def load(name):
@@ -43,6 +46,8 @@ class PortablePackageTests(unittest.TestCase):
         for row in manifest['files']:
             self.assertEqual(set(row), {'path', 'sha256'})
             self.assertEqual(E.digest((root / row['path']).read_bytes()), row['sha256'])
+        self.assertEqual({row['path']: row['sha256'] for row in manifest['files']}[signed_review.NORMALIZER_PATH],
+                         signed_review.NORMALIZER_SHA256)
 
 
 class ImmutableScopeTests(unittest.TestCase):
@@ -391,6 +396,9 @@ class ImmutableScopeTests(unittest.TestCase):
                        check=True, timeout=15)
         public = ' '.join(key.with_suffix('.pub').read_text().split()[:2])
         refs, annotations = [], {}
+        root = Path(__file__).resolve().parents[1]
+        canonical = (root / signed_review.NORMALIZER_PATH).read_bytes()
+        published_sources = {}
         rule = {'id': 12, 'target': 'tag', 'enforcement': 'active',
                 'updated_at': '2026-12-16T12:00:00Z',
                 'conditions': {'ref_name': {'include': ['refs/tags/dev-review/*/*'], 'exclude': []}},
@@ -402,6 +410,12 @@ class ImmutableScopeTests(unittest.TestCase):
                 return rule
             if path == '/git/matching-refs/tags/dev-review/4/':
                 return refs
+            if path in published_sources:
+                raw = published_sources[path]
+                if raw is None:
+                    return {}
+                return {'type': 'file', 'path': signed_review.NORMALIZER_PATH, 'size': len(raw),
+                        'encoding': 'base64', 'content': base64.b64encode(raw).decode()}
             return annotations[path]
 
         def enroll(binding):
@@ -440,6 +454,18 @@ class ImmutableScopeTests(unittest.TestCase):
         self.assertEqual(first_sequence, 1)
         self.assertEqual(blocked['normalized']['outcome'], 'blocked')
         self.assertEqual(blocked['report']['findings'][0]['severity'], 'P2')
+        legacy = {key: value for key, value in blocked.items() if key != 'normalized'}
+        legacy['route'] = 'existing-broker'
+        legacy_policy = dict(first_policy, portable_review_signers={'fixture': public})
+        legacy['tuple'] = dict(current, policy_sha256=E.digest(E.canonical(legacy_policy)))
+        publish((legacy, 1), criteria['now'])
+        with self.assertRaisesRegex(signed_review.Invalid, 'legacy signed blockers'):
+            signed_review.check_normalized_intake(read, first_policy, current, now, binding=binding)
+        with self.assertRaisesRegex(signed_review.Invalid, 'legacy signed blockers'):
+            signed_review.prepare_normalized_review(
+                read, first_policy, current, now, binding=binding,
+                evaluate=lambda history, tip: self.fail('normalized evaluation ran despite a legacy blocker'))
+        refs.pop()
         publish(prepared, criteria['now'])
         with self.assertRaisesRegex(signed_review.Invalid, 'blockers'):
             signed_review.admit_signed_review(read, first_policy, current, now)
@@ -492,7 +518,11 @@ class ImmutableScopeTests(unittest.TestCase):
         self.assertEqual(passing[1], 2)
         self.assertEqual(passing[0]['normalized']['outcome'], 'pass')
         publish(passing, fresh['now'])
+        source_ref = f"/contents/{signed_review.NORMALIZER_PATH}?ref={new['base_sha']}"
+        published_sources[source_ref] = canonical
         self.assertEqual(signed_review.admit_signed_review(read, alternate_policy, new, now), passing[0])
+        self.assert_sparse_normalized_app(read, published_sources, source_ref, canonical, new, now,
+                                          alternate_policy, passing[0])
         self.assertIsNone(prepare(verified))
         data['source_ref'] += '?changed'
         self.assertIsNone(prepare(verified))  # Same attempt/run, different bytes.
@@ -509,6 +539,100 @@ class ImmutableScopeTests(unittest.TestCase):
         refs.pop(0)
         with self.assertRaisesRegex(signed_review.Invalid, 'history has missing entries'):
             signed_review.admit_signed_review(read, alternate_policy, new, now)
+
+        refs.clear()
+        publish((legacy, 1), criteria['now'])
+        data['resolutions'] = []
+        with self.assertRaisesRegex(signed_review.Invalid, 'legacy signed blockers'):
+            prepare()
+        legacy_target = dict(new, policy_sha256=E.digest(E.canonical(legacy_policy)))
+        legacy_resolved = dict(legacy, id='2' * 32, tuple=legacy_target,
+                               started_at=data['started_at'], completed_at=data['completed_at'],
+                               report={'coverage': 'complete', 'summary': 'Verified on the new head',
+                                       'findings': [], 'resolutions': [
+                                           {'id': resolution['id'], 'evidence': resolution['evidence']}]})
+        publish((legacy_resolved, 2), fresh['now'])
+        self.assertEqual(signed_review.admit_signed_review(read, legacy_policy, legacy_target, now),
+                         legacy_resolved)
+        signed_review.check_normalized_intake(read, alternate_policy, new, now, binding=alternate)
+        allowed = prepare()
+        self.assertEqual(allowed[1], 3)
+        self.assertEqual(allowed[0]['normalized']['previous'], E.GENESIS)
+        publish(allowed, fresh['now'])
+        self.assertEqual(signed_review.admit_signed_review(read, alternate_policy, new, now), allowed[0])
+
+    def assert_sparse_normalized_app(self, read, sources, source_ref, canonical, current, now, policy, record):
+        root = Path(__file__).resolve().parents[1]
+        workflow = json.loads((root / '.github/workflows/reviewer-app.yml').read_bytes())
+        paths = workflow['jobs']['admit']['steps'][0]['with']['sparse-checkout'].splitlines()
+        prefix = '/repos/' + current['repository']
+        merge_sha = '8' * 40
+        repo = {'id': current['repository_id'], 'default_branch': 'main', 'private': False,
+                'allow_squash_merge': True, 'allow_merge_commit': False, 'allow_rebase_merge': False,
+                'allow_auto_merge': True}
+        pr = {'number': current['pr'], 'node_id': current['pr_node_id'], 'state': 'open', 'draft': False,
+              'merged': False, 'auto_merge': None, 'mergeable': True, 'mergeable_state': 'clean',
+              'user': {'type': 'User', 'id': 49759187}, 'head': {'sha': current['head_sha'],
+                        'repo': {'id': current['repository_id']}}, 'base': {'sha': current['base_sha'],
+                        'repo': {'id': current['repository_id']}, 'ref': 'main'}}
+        case = self
+
+        class Read:
+            token = None
+            source_calls = []
+
+            def request(self, path):
+                case.assertTrue(path.startswith(prefix + '/'), path)
+                local = path.removeprefix(prefix)
+                if local.startswith('/contents/'):
+                    self.source_calls.append(local)
+                if local == f"/pulls/{current['pr']}":
+                    return pr
+                if local == '/git/ref/heads/main':
+                    return {'object': {'sha': current['base_sha']}}
+                if local == f"/git/ref/pull/{current['pr']}/merge":
+                    return {'object': {'sha': merge_sha}}
+                if local == f'/git/commits/{merge_sha}':
+                    return {'parents': [{'sha': current[key]} for key in ('base_sha', 'head_sha')]}
+                if local == '/rules/branches/main':
+                    return []
+                return read(local)
+
+            def pages(self, path):
+                case.assertEqual(path, prefix + '/rulesets?includes_parents=true')
+                return []
+
+        with TemporaryDirectory() as directory:
+            sparse = Path(directory)
+            for relpath in paths:
+                path = sparse / relpath
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes((root / relpath).read_bytes())
+            self.assertFalse((sparse / signed_review.NORMALIZER_PATH).exists())
+            spec = importlib.util.spec_from_file_location('sparse_app', sparse / 'scripts/reviewer_app.py')
+            app = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(app)
+            api = Read()
+            with (
+                patch.object(app, 'REPOSITORY', current['repository']),
+                patch.object(app, 'REPOSITORY_ID', current['repository_id']),
+                patch.object(app, 'repository_snapshot', return_value=repo),
+                patch.object(app, 'validate_controls'),
+                patch.object(app, 'git_tuple', return_value=(current['merge_base_sha'], current['diff_sha256'])),
+                patch.object(app, 'validate_ci', return_value=(15, 1)) as ci,
+            ):
+                for response, message in ((None, 'source unavailable'),
+                                          (canonical + b'\n', 'source digest differs')):
+                    sources[source_ref] = response
+                    with self.assertRaisesRegex(ValueError, message):
+                        app.snapshot(api, pr['number'], policy, current['policy_sha256'], now)
+                    ci.assert_not_called()
+                sources[source_ref] = canonical
+                accepted = app.snapshot(api, pr['number'], policy, current['policy_sha256'], now)
+                self.assertEqual(accepted['receipt'], record)
+                self.assertEqual(accepted['ci'], (15, 1))
+                ci.assert_called_once_with(api, prefix, pr, merge_sha, strict=True)
+                self.assertEqual(api.source_calls, [source_ref] * 3)
 
     def test_producer_completion_and_publication_each_use_their_own_clock(self):
         payload, criteria = self.publication_input()
