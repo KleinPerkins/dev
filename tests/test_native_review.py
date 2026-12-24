@@ -798,7 +798,9 @@ class ImmutableScopeTests(unittest.TestCase):
                             self.assertEqual(decoded['normalized']['evidence']['binding'], binding)
                             with self.assertRaisesRegex(signed_review.Invalid, 'protected publication'):
                                 signed_review.sign_record(decoded, 'fixture', key, 1)
-                            return {'tag': request['tag'], 'sha': '8' * 40}
+                            return {'tag': request['tag'], 'sha': '8' * 40, 'message': request['message'],
+                                    'object': {'type': 'commit', 'sha': request['object']},
+                                    'tagger': {'date': clock().isoformat(timespec='seconds')}}
                         found = {'ref': request['ref'], 'object': {'type': 'tag', 'sha': request['sha']}}
                         if scenario == 'uncertain ref holds':
                             raise OSError('fixture lost ref response')
@@ -834,6 +836,7 @@ class ImmutableScopeTests(unittest.TestCase):
         public = ' '.join(key.with_suffix('.pub').read_text().split()[:2])
         source = (Path(__file__).resolve().parents[1] / signed_review.NORMALIZER_PATH).read_bytes()
         refs, annotations, posts = [], {}, []
+        annotation_problem = None
 
         def read(path):
             if path == '/rulesets/12':
@@ -855,7 +858,20 @@ class ImmutableScopeTests(unittest.TestCase):
                     annotations[oid] = {'sha': oid, 'tag': payload['tag'], 'message': payload['message'],
                                         'object': {'type': 'commit', 'sha': payload['object']},
                                         'tagger': {'date': now.isoformat(timespec='seconds')}}
-                    return annotations[oid]
+                    annotation = annotations[oid]
+                    if annotation_problem == 'late':
+                        annotation['tagger']['date'] = (now + timedelta(seconds=1)).isoformat(timespec='seconds')
+                    elif annotation_problem == 'early':
+                        annotation['tagger']['date'] = data['started_at']
+                    elif annotation_problem == 'missing':
+                        del annotation['tagger']
+                    elif annotation_problem == 'invalid':
+                        annotation['tagger']['date'] = 'not an instant'
+                    elif annotation_problem == 'different commit':
+                        annotation['object']['sha'] = '8' * 40
+                    elif annotation_problem == 'different body':
+                        annotation['message'] = annotation['message'].replace('normalized-v1-factory', 'different-route')
+                    return annotation
                 self.assertTrue(path.endswith('/git/refs'))
                 found = {'ref': payload['ref'], 'object': {'type': 'tag', 'sha': payload['sha']}}
                 refs.append(found)
@@ -878,6 +894,19 @@ class ImmutableScopeTests(unittest.TestCase):
                 lambda: (read, policy_bytes, current), binding=binding, evaluate=evaluate,
                 identity='fixture', private_key=key, prepare_post=prepare_post, clock=lambda: now)
 
+        bad_annotations = ('late', 'early', 'missing', 'invalid', 'different commit', 'different body')
+        for run, annotation_problem in enumerate(bad_annotations, 110):
+            with self.subTest(annotation_problem=annotation_problem):
+                payload, criteria = self.publication_input(run=run)
+                data, policy, policy_bytes, current, rule = self.normalized_signing_fixture(
+                    public, payload, criteria, 86400)
+                now = E._time(data['started_at']) + timedelta(seconds=86400)
+                with self.assertRaisesRegex(signed_review.Invalid, 'annotation unconfirmed'):
+                    publish('pass', 0)
+                self.assertEqual(refs, [])
+        self.assertEqual(posts, ['tags'] * len(bad_annotations))
+
+        annotation_problem = None
         payload, criteria = self.publication_input()
         data, policy, policy_bytes, current, rule = self.normalized_signing_fixture(public, payload, criteria, 86400)
         deadline = E._time(data['started_at']) + timedelta(seconds=86400)
@@ -910,7 +939,7 @@ class ImmutableScopeTests(unittest.TestCase):
             else:
                 with self.assertRaisesRegex(signed_review.Invalid, 'incomplete'):
                     signed_review.signed_review_admission(read, policy, current, now)
-        self.assertEqual(posts, ['tags', 'refs'] * 3)
+        self.assertEqual(posts, ['tags'] * len(bad_annotations) + ['tags', 'refs'] * 3)
 
     def assert_sparse_normalized_app(self, read, sources, source_ref, canonical, current, now, policy, record):
         root = Path(__file__).resolve().parents[1]

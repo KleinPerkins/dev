@@ -349,6 +349,21 @@ def signed_records(read, number):
     return _signed_records(read, number)[0]
 
 
+_TAG_SECOND = timedelta(seconds=1)
+
+
+def _annotation_row(annotation, oid, name, sequence):
+    require(annotation['sha'] == oid and annotation['tag'] == name, 'review annotation identity differs')
+    body = annotation['message']
+    require(isinstance(body, str) and body.startswith(MARKER) and len(body.encode()) <= MAX_RECORD,
+            'invalid protected review annotation')
+    record = decode_record(body)
+    require(annotation['object']['type'] == 'commit' and annotation['object']['sha'] == record['tuple']['head_sha'],
+            'review annotation commit differs')
+    return {'id': sequence, 'body': body, 'created_at': annotation['tagger']['date'],
+            'updated_at': annotation['tagger']['date']}
+
+
 def _signed_records(read, number):
     prefix = tag_prefix(number)
     refs = read('/git/matching-refs/tags/' + prefix)
@@ -364,23 +379,18 @@ def _signed_records(read, number):
         require(target['type'] == 'tag' and matching(target['sha'], r'[0-9a-f]{40}'),
                 'review ref must point to an annotated tag')
         annotation = read('/git/tags/' + target['sha'])
-        require(annotation['sha'] == target['sha'] and annotation['tag'] == name,
-                'review annotation identity differs')
-        body = annotation['message']
-        require(isinstance(body, str) and body.startswith(MARKER) and len(body.encode()) <= MAX_RECORD,
-                'invalid protected review annotation')
-        record = decode_record(body)
-        require(annotation['object']['type'] == 'commit'
-                and annotation['object']['sha'] == record['tuple']['head_sha'],
-                'review annotation commit differs')
-        records.append({'id': sequence, 'body': body,
-                        'created_at': annotation['tagger']['date'],
-                        'updated_at': annotation['tagger']['date']})
+        records.append(_annotation_row(annotation, target['sha'], name, sequence))
         identities.append((sequence, target['sha']))
     records.sort(key=lambda row: row['id'])
     require([row['id'] for row in records] == list(range(1, len(records) + 1)),
             'protected review history has missing entries')
     return records, sorted(identities)
+
+
+def _publication_time(created_at, now):
+    published = timestamp(created_at)
+    require(published <= now + _TAG_SECOND, 'review publication is future-dated')
+    return published
 
 
 def published_records(comments, now, sender_id, keys=None):
@@ -398,10 +408,9 @@ def published_records(comments, now, sender_id, keys=None):
                 and type(comment['id']) is int, 'invalid published review')
         if keys is None:
             record = parse(body.removeprefix(MARKER))
-        published = timestamp(comment['created_at'])
-        require(published <= now + timedelta(seconds=1), 'review publication is future-dated')
-        # GitHub comment timestamps have second precision.
-        records.append((comment['id'], record, published + timedelta(seconds=1)))
+        published = _publication_time(comment['created_at'], now)
+        # GitHub publication timestamps have second precision.
+        records.append((comment['id'], record, published + _TAG_SECOND))
     return sorted(records, key=lambda row: row[0])
 
 
@@ -684,7 +693,8 @@ def publish_normalized_review(observe, *, binding, evaluate, identity, private_k
     keys = recheck()
     envelope = _sign_record(record, identity, private_key, sequence, before_sign=require_fresh)
     require_fresh()
-    body = MARKER + canonical(envelope).decode()
+    encoded = canonical(envelope)
+    body = MARKER + encoded.decode()
     require(len(body.encode()) <= MAX_RECORD and
             canonical(decode_record(body, keys, sequence)) == canonical(record),
             'normalized signature or tag size differs')
@@ -701,8 +711,13 @@ def publish_normalized_review(observe, *, binding, evaluate, identity, private_k
     try:
         annotation = send()
         sha = annotation['sha']
-        require(matching(sha, '[0-9a-f]{40}') and annotation['tag'] == tag,
-                'normalized annotation differs from request')
+        require(matching(sha, '[0-9a-f]{40}'), 'invalid normalized annotation SHA')
+        row = _annotation_row(annotation, sha, tag, sequence)
+        require(canonical(parse(row['body'].removeprefix(MARKER))) == encoded,
+                'normalized annotation differs from signed envelope')
+        published = _publication_time(row['created_at'], clock())
+        require(published <= deadline, 'normalized annotation is later than the selected deadline')
+        _validate_published_record(record, record['tuple'], published + _TAG_SECOND)
     except Exception as exc:
         raise Invalid('normalized annotation unconfirmed; reconcile without retry') from exc
 

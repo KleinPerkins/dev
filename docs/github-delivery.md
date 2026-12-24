@@ -284,7 +284,10 @@ signing and at both write edges. The writer prepares each request, including
 its token refresh, before returning a synchronous one-shot send. The signer
 checks live UTC after preparation and protected reads, immediately before the
 annotation POST and again before the ref POST. If time runs out after the
-annotation, do not create a ref. For an uncertain write, hold or reconcile the
+annotation, do not create a ref. Before the ref POST, also verify that the
+returned annotation preserves the signed envelope and commit and its server
+timestamp meets both the authenticated deadline and historical replay checks.
+For an uncertain write, hold or reconcile the
 exact ref without replay. The existing consumer must preserve that hold across
 restarts. Neither the producer nor a retry may supply a substitute deadline.
 If full evidence does not fit the existing tag limit, hold rather than truncate
