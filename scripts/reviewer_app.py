@@ -497,6 +497,7 @@ def snapshot(api, number, policy, policy_hash, now, *, require_successor_only=Fa
                'base_sha': base, 'merge_base_sha': merge_base, 'diff_sha256': diff_hash, 'policy_sha256': policy_hash}
     # Compute signed mode from field membership (not value).
     signed = _is_signed_mode(policy)
+    native_deadline = None
     if signed:
         # Signed mode: require v2 and all signing-policy fields present and not None.
         require(policy.get('portable_review') == 'v2', 'signed review requires v2')
@@ -506,9 +507,8 @@ def snapshot(api, number, policy, policy_hash, now, *, require_successor_only=Fa
         current.update(pr=pr['number'], pr_node_id=pr['node_id'])
         origin = {'github_user_id': pr['user']['id'], 'pr_node_id': pr['node_id']}
         review = _review_helper()
-        signed_receipt = review.admit_signed_review(
+        receipt, native_deadline = review.signed_review_admission(
             lambda path: api.request(prefix + path), policy, current, now)
-        receipt = signed_receipt  # use the COMPLETE admitted record
     elif policy.get('portable_review') == 'v2':
         # Unconfigured v2: retain existing comment path, do not import signed helper.
         current.update(pr=pr['number'], pr_node_id=pr['node_id'])
@@ -520,8 +520,11 @@ def snapshot(api, number, policy, policy_hash, now, *, require_successor_only=Fa
         origin = choose_origin(comments, policy, pr, now)
         receipt = choose_receipt(comments, policy, current, policy_hash, now, origin)
     ci = validate_ci(api, prefix, pr, merge_sha, strict=signed)
-    return {'tuple': current, 'origin': origin, 'receipt': receipt, 'ci': ci, 'merge_sha': merge_sha,
-            'node_id': pr['node_id'], 'bypass_visibility': {str(r['id']): ('visible' if 'bypass_actors' in r else 'redacted-or-unavailable') for r in rulesets}, 'controls_sha256': digest(canonical([{k: repo[k] for k in ('id', 'default_branch', 'private', 'allow_squash_merge', 'allow_merge_commit', 'allow_rebase_merge', 'allow_auto_merge')}, rules, rulesets]))}
+    proof = {'tuple': current, 'origin': origin, 'receipt': receipt, 'ci': ci, 'merge_sha': merge_sha,
+             'node_id': pr['node_id'], 'bypass_visibility': {str(r['id']): ('visible' if 'bypass_actors' in r else 'redacted-or-unavailable') for r in rulesets}, 'controls_sha256': digest(canonical([{k: repo[k] for k in ('id', 'default_branch', 'private', 'allow_squash_merge', 'allow_merge_commit', 'allow_rebase_merge', 'allow_auto_merge')}, rules, rulesets]))}
+    if native_deadline is not None:
+        proof['native_review_deadline'] = native_deadline
+    return proof
 
 def controls_snapshot(api, *, require_legacy=False, require_successor_only=False):
     prefix = '/repos/' + REPOSITORY
@@ -636,13 +639,27 @@ def existing_approval(api, number, head, body=None):
 
 
 
-def deliver(read_api, write_api, number, policy, policy_hash, now, app_slug, installation_id):
+def deliver(read_api, write_api, number, policy, policy_hash, now, app_slug, installation_id, *, clock=None):
     require(policy.get('enabled') is True, 'App writes disabled by trusted enrollment policy')
+    if clock is None:
+        clock = lambda: dt.datetime.now(dt.timezone.utc)
+    signers = policy.get('portable_review_signers')
+    normalized = isinstance(signers, dict) and _review_helper().NATIVE_SELECTION in signers
+
+    def observe():
+        return snapshot(read_api, number, policy, policy_hash, clock() if normalized else now,
+                        require_successor_only=True)
+
+    def require_current_deadline(proof, operation):
+        if normalized:
+            require(clock() <= proof['native_review_deadline'],
+                    'normalized review expired before App ' + operation)
+
     validate_app_identity(read_api, write_api, app_slug, installation_id)
-    first = snapshot(read_api, number, policy, policy_hash, now, require_successor_only=True)
+    first = observe()
     # Re-read all mutable gates immediately before every write. Native strict
     # required checks and stale-approval dismissal arbitrate races after this read.
-    require(snapshot(read_api, number, policy, policy_hash, now, require_successor_only=True) == first, 'admission drift before approval')
+    require(observe() == first, 'admission drift before approval')
     head = first['tuple']['head_sha']
     require_unarmed(read_api.request('/repos/' + REPOSITORY + f'/pulls/{number}'))
     portable = policy.get('portable_review') == 'v2'
@@ -651,12 +668,13 @@ def deliver(read_api, write_api, number, policy, policy_hash, now, app_slug, ins
                    else 'G1: completed enrolled local review and current CI/control gates verified. Q16 operational trust applies.')
     prior = existing_approval(read_api, number, head, review_body) if portable else existing_approval(read_api, number, head)
     if prior is None:
+        require_current_deadline(first, 'approval')
         approval = write_api.request('/repos/' + REPOSITORY + f'/pulls/{number}/reviews', 'POST',
             {'event': 'APPROVE', 'commit_id': head, 'body': review_body})
         require(approval['state'] == 'APPROVED' and approval['commit_id'] == head
                 and approval['user']['login'] == app_slug + '[bot]' and approval['user']['id'] == BOT_ID
                 and approval['user']['type'] == 'Bot', 'approval identity/result mismatch')
-    require(snapshot(read_api, number, policy, policy_hash, now, require_successor_only=True) == first, 'admission drift after approval; auto-merge not armed')
+    require(observe() == first, 'admission drift after approval; auto-merge not armed')
     if prior is not None:
         current_approval = (existing_approval(read_api, number, head, review_body) if portable
                             else existing_approval(read_api, number, head))
@@ -681,6 +699,7 @@ def deliver(read_api, write_api, number, policy, policy_hash, now, app_slug, ins
     # strict checks still arbitrate subsequent base races; the App has no bypass.
     inputs = {'pullRequestId': first['node_id'], 'expectedHeadOid': head, 'mergeMethod': 'SQUASH'}
     if latest['mergeable_state'] == 'clean':
+        require_current_deadline(first, 'squash')
         result = write_api.request('/graphql', 'POST', {
             'query': 'mutation($input:MergePullRequestInput!){mergePullRequest(input:$input){pullRequest{id merged mergeCommit{oid}}}}',
             'variables': {'input': inputs}})

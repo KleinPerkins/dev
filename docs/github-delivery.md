@@ -290,12 +290,23 @@ selected producer, exact projection and retained normalized chain before its
 existing CI and squash checks. Legacy signed findings are still checked by
 the v2 gate.
 The selected policy's `max_age_seconds` bounds the current result from the
-start of the review both before signing and at App admission. The latest
-signed projection must match the current delivery rubric. Older projections
-retain their original signed rubric digest and keep their unresolved findings
-when the rubric changes.
+start of the review before signing, at App admission, and immediately before
+the App sends either approval or squash. The App samples a fresh clock at each
+normalized admission snapshot and checks the admitted deadline again after
+its final reads. A signed review never arms deferred merge. The latest signed
+projection must match the current delivery rubric and exact current tuple,
+including the current repository name. Older projections retain their signed
+rubric and repository name and keep unresolved findings across rubric and
+repository name changes. Historical ownership is bound to the immutable
+repository ID, PR number and PR node.
 The bridge issues no credential, writes no tag itself and does not start a
 review, establish an unattended signer transport or activate any repository.
+
+If reverting the freshness-aware App while the normalized route is dormant,
+restore the prior App bytes through ordinary protected delivery. Keep the
+published provenance entries for both App revisions so Doc Warden can still
+verify releases delivered under either one. Do not revert this deadline
+enforcement while the normalized route is active.
 
 ### Operator-only manual squash exception
 

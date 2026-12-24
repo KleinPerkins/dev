@@ -551,6 +551,76 @@ class DeliveryTests(unittest.TestCase):
         self.assertIn('mergePullRequest(input:$input)',writes[1][2]['query'])
         self.assertNotIn('enablePullRequestAutoMerge',writes[1][2]['query'])
         self.assertEqual(writes[1][2]['variables']['input'],{'pullRequestId':'PR_node','expectedHeadOid':'a'*40,'mergeMethod':'SQUASH'})
+
+    def test_normalized_delivery_refreshes_snapshots_and_checks_deadline_after_final_reads(self):
+        review = gate._review_helper()
+        policy = {'enabled': True, 'portable_review': 'v2',
+                  'portable_review_signers': {review.NATIVE_SELECTION: {}}}
+        proof = dict(self.proof(), receipt={'normalized': {}},
+                     native_review_deadline=NOW + dt.timedelta(seconds=300))
+        for label, approval_age, squash_age, blocked, expected in (
+            ('fresh', 299, 299, False, None),
+            ('exact boundary', 300, 300, False, None),
+            ('after final approval lookup', 301, 300, False, 'before App approval'),
+            ('after final main read', 299, 301, False, 'before App squash'),
+            ('blocked stays unarmed', 299, 299, True, 'remaining GitHub gate'),
+        ):
+            with self.subTest(label):
+                read, write, writes = self.clean_apis()
+                request, pages, mutate = read.request, read.pages, write.request
+                age, observations = 299, []
+
+                def clock():
+                    return NOW + dt.timedelta(seconds=age)
+
+                def read_pages(path):
+                    nonlocal age
+                    result = pages(path)
+                    if path.endswith('/reviews'):
+                        age = approval_age
+                    return result
+
+                def read_request(path):
+                    nonlocal age
+                    result = request(path)
+                    if len(writes) == 1 and path.endswith('/git/ref/heads/main'):
+                        age = squash_age
+                    if blocked and len(writes) == 1 and path.endswith('/pulls/1'):
+                        result['mergeable_state'] = 'blocked'
+                    return result
+
+                def write_request(path, method, data):
+                    nonlocal age
+                    result = mutate(path, method, data)
+                    age = 300
+                    return result
+
+                def snapshot(api, number, policy, policy_hash, now, **kwargs):
+                    observations.append((now - NOW).total_seconds())
+                    self.assertLessEqual(now, proof['native_review_deadline'])
+                    return proof
+
+                read.request, read.pages, write.request = read_request, read_pages, write_request
+                with patch.object(gate, 'snapshot', side_effect=snapshot):
+                    if expected:
+                        with self.assertRaisesRegex(gate.Rejected, expected):
+                            gate.deliver(read, write, 1, policy, 'hash', NOW, gate.APP_SLUG, '123', clock=clock)
+                    else:
+                        result = gate.deliver(read, write, 1, policy, 'hash', NOW, gate.APP_SLUG, '123',
+                                              clock=clock)
+                        self.assertTrue(result['merged'])
+                if approval_age > 300:
+                    self.assertEqual(observations, [299, 299])
+                    self.assertEqual(writes, [])
+                else:
+                    self.assertEqual(observations, [299, 299, 300])
+                    self.assertEqual(writes[0][2]['event'], 'APPROVE')
+                    if expected:
+                        self.assertEqual(len(writes), 1)
+                    else:
+                        self.assertEqual(len(writes), 2)
+                        self.assertIn('mergePullRequest', writes[1][2]['query'])
+
     def test_portable_delivery_binds_approval_to_review_and_never_prearms(self):
         policy = {'enabled': True, 'portable_review': 'v2'}
         receipt = {'schema': 'dev-review/v2', 'report': {'coverage': 'complete'}}

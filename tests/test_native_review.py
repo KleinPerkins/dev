@@ -422,7 +422,7 @@ class ImmutableScopeTests(unittest.TestCase):
         def enroll(binding, settings):
             selected = {key: binding[key] for key in ('provider', 'workflow_ref', 'instructions_sha256',
                                                        'rubric_sha256', 'policy_sha256')}
-            return {'repository_id': 23, 'portable_review': 'v2',
+            return {'repository_id': binding['repository_id'], 'portable_review': 'v2',
                     'portable_review_signers': {'fixture': public, signed_review.NATIVE_SELECTION:
                                                 dict(selected, policy=settings)},
                     'portable_review_tag_ruleset': 12, 'portable_review_tag_writer': 21,
@@ -599,6 +599,49 @@ class ImmutableScopeTests(unittest.TestCase):
                                  revised[0])
                 self.assertEqual(annotations['/git/tags/' + f'{1:040x}'], original_tag)
 
+        with self.subTest('signed rename retains findings and requires the exact latest name'):
+            def named(original, name):
+                return dict(original, repository=name, repository_id=1459458379,
+                            workflow_ref=name + '/' + original['workflow_ref'].split('/', 2)[2])
+
+            refs.clear()
+            old = named(binding, 'KleinPerkins/dev-temp')
+            historic = E.parse_json(publication.project(**payload))
+            historic['binding'] = old
+            old_policy = enroll(old, criteria['policy'])
+            old_target = target(old, payload['scope'], old_policy)
+            historical = signed_review.prepare_normalized_review(
+                read, old_policy, old_target, E._time(criteria['now']), binding=old,
+                evaluate=lambda h, t: E.evaluate(E.canonical(historic), expected=old,
+                    inventory=criteria['inventory'], policy=criteria['policy'],
+                    history=h, history_tip=t, now=criteria['now']))
+            self.assertEqual(historical[0]['normalized']['outcome'], 'blocked')
+            publish(historical, criteria['now'])
+            original_tag = deepcopy(annotations['/git/tags/' + f'{1:040x}'])
+
+            alternate = named(alternate, 'KleinPerkins/dev')
+            alternate_policy = enroll(alternate, alternate_settings)
+            new = target(alternate, successor['scope'], alternate_policy)
+            data.update(binding=alternate, resolutions=[])
+            with self.assertRaisesRegex(signed_review.Invalid, 'review binding differs'):
+                signed_review.admit_signed_review(read, alternate_policy, new, now)
+            foreign = dict(alternate, repository_id=1459458380)
+            foreign_policy = enroll(foreign, alternate_settings)
+            with self.assertRaisesRegex(ValueError, 'foreign history'):
+                signed_review.check_normalized_intake(
+                    read, foreign_policy, target(foreign, successor['scope'], foreign_policy), now,
+                    binding=foreign)
+            self.assertEqual(prepare()[0]['normalized']['outcome'], 'blocked')
+            prior = E._active(historical[0]['normalized']['findings'][0], old)
+            resolution = dict(resolution, id=prior['finding']['id'], prior_sha256=prior['finding_sha256'])
+            data['resolutions'] = [resolution]
+            self.assertIsNone(prepare())
+            renamed = prepare(verified)
+            self.assertEqual(renamed[1], 2)
+            publish(renamed, fresh['now'])
+            self.assertEqual(signed_review.admit_signed_review(read, alternate_policy, new, now), renamed[0])
+            self.assertEqual(annotations['/git/tags/' + f'{1:040x}'], original_tag)
+
     def assert_sparse_normalized_app(self, read, sources, source_ref, canonical, current, now, policy, record):
         root = Path(__file__).resolve().parents[1]
         workflow = json.loads((root / '.github/workflows/reviewer-app.yml').read_bytes())
@@ -669,6 +712,9 @@ class ImmutableScopeTests(unittest.TestCase):
                 accepted = app.snapshot(api, pr['number'], policy, current['policy_sha256'], now)
                 self.assertEqual(accepted['receipt'], record)
                 self.assertEqual(accepted['ci'], (15, 1))
+                settings = policy['portable_review_signers'][signed_review.NATIVE_SELECTION]['policy']
+                self.assertEqual(accepted['native_review_deadline'], E._time(record['started_at'])
+                                 + timedelta(seconds=settings['max_age_seconds']))
                 ci.assert_called_once_with(api, prefix, pr, merge_sha, strict=True)
                 self.assertEqual(api.source_calls, [source_ref] * 3)
 

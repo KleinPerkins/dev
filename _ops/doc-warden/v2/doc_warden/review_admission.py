@@ -20,7 +20,9 @@ PORTABLE_WORKFLOW_DIGEST = "sha256:33b1a766f758d2e082565aefb26d6993388bba5e21fd3
 IMMUTABLE_PARENT_WORKFLOW_DIGEST = "sha256:3047b3dbbe0a0d1ea067168fbc7947be656e386a06e9609d48e4a70461a4dd8e"
 PR_HEAD_SCRIPT_DIGEST = "sha256:d8945a9dff0f19b5530d0f341c32eb94a8801d21a7ed29f8be9fecf18a122df1"
 PR_HEAD_WORKFLOW_DIGEST = "sha256:c84ce01532fd3f42fe3ea2896c61252644dac1ab4e5f3971b82e4babb502f57b"
+FRESHNESS_SCRIPT_DIGEST = "sha256:fab5b4b7862997baf237b4671d84ab497f800a5f88afb7d4e8dd48f8c674a1e3"
 PORTABLE_CONTRACT_DIGEST = "sha256:02b4f406b5f3aaa53239f92c2e474c299acebf246365c5442b1ecc5eed3f1d96"
+_PR_HEAD_SCRIPT_DIGESTS = (PR_HEAD_SCRIPT_DIGEST, FRESHNESS_SCRIPT_DIGEST)
 PORTABLE_MARKER = "<!-- dev-review:v2 -->\n"
 PORTABLE_APPROVAL = "Dev independent review v2 "
 
@@ -266,7 +268,7 @@ def verify_dev_review(
             raise ValueError("release_delivery_review_unverified")
         base = parents[0]
         app_digest = digest_ref(_historical_source(read, APP_SCRIPT_PATH, base))
-        if app_digest not in (APP_SCRIPT_DIGEST, PORTABLE_SCRIPT_DIGEST, PR_HEAD_SCRIPT_DIGEST):
+        if app_digest not in (APP_SCRIPT_DIGEST, PORTABLE_SCRIPT_DIGEST, *_PR_HEAD_SCRIPT_DIGESTS):
             raise ValueError("release_delivery_review_unverified")
         approved_at = _timestamp(approval["submitted_at"])
         if approved_at > _timestamp(pull["merged_at"]):
@@ -286,7 +288,7 @@ def verify_dev_review(
             workflow_digest = (PORTABLE_WORKFLOW_DIGEST, IMMUTABLE_PARENT_WORKFLOW_DIGEST,)
             if digest_ref(_historical_source(read, "scripts/review_contract.py", base)) != PORTABLE_CONTRACT_DIGEST:
                 raise ValueError("release_delivery_review_unverified")
-        elif app_digest == PR_HEAD_SCRIPT_DIGEST:
+        elif app_digest in _PR_HEAD_SCRIPT_DIGESTS:
             workflow_digest = (PR_HEAD_WORKFLOW_DIGEST,)
             if digest_ref(_historical_source(read, "scripts/review_contract.py", base)) != PORTABLE_CONTRACT_DIGEST:
                 raise ValueError("release_delivery_review_unverified")
@@ -294,7 +296,7 @@ def verify_dev_review(
         if any(field in policy for field in _SIGNING_POLICY_FIELDS):
             raise ValueError("release_delivery_review_unverified")
         if policy.get("portable_review") == "v2":
-            if app_digest not in (PORTABLE_SCRIPT_DIGEST, PR_HEAD_SCRIPT_DIGEST) or armed:
+            if app_digest not in (PORTABLE_SCRIPT_DIGEST, *_PR_HEAD_SCRIPT_DIGESTS) or armed:
                 raise ValueError("release_delivery_review_unverified")
             current.update(pr=pull["number"], pr_node_id=pull["node_id"])
             origin = {"github_user_id": pull["user"]["id"], "pr_node_id": pull["node_id"]}

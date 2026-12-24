@@ -480,8 +480,10 @@ def _selected_native(policy, current, binding, evidence):
 
 
 def _require_native_fresh(record, now, max_age_seconds):
-    require(now - timestamp(record['started_at']) <= timedelta(seconds=max_age_seconds),
+    deadline = timestamp(record['started_at']) + timedelta(seconds=max_age_seconds)
+    require(now <= deadline,
             'normalized review expired under the selected evidence policy')
+    return deadline
 
 
 def _native_report(row):
@@ -525,7 +527,7 @@ def _native_history(records, current, evidence):
     legacy_blockers = {}
     for _, record, published in records:
         target = validate_tuple(record.get('tuple'))
-        require(all(target[key] == current[key] for key in ('repository', 'repository_id', 'pr', 'pr_node_id')),
+        require(all(target[key] == current[key] for key in ('repository_id', 'pr', 'pr_node_id')),
                 'review belongs to a different target')
         validate_record(record, target, published, historical=True)
         if 'normalized' in record:
@@ -596,15 +598,21 @@ def prepare_normalized_review(read, policy, current, now, *, binding, evaluate):
     return record, sequence
 
 
-def admit_signed_review(read, policy, current, now):
-    """Validate the latest result through the existing protected tag admission."""
+def signed_review_admission(read, policy, current, now):
+    """Return the complete admitted record and, for a normalized result, its verified deadline."""
     records = _verified_tags(read, policy, current, now)
     accepted, _ = _choose_verified(records, current, now)
+    deadline = None
     if NATIVE_SELECTION in policy['portable_review_signers'] or 'normalized' in accepted:
         require('normalized' in accepted, 'selected route has no normalized signed result')
         evidence = _protected_normalizer(read, current['base_sha'])
         max_age_seconds = _selected_native(policy, current, accepted['normalized']['evidence']['binding'], evidence)
-        _require_native_fresh(accepted, now, max_age_seconds)
+        deadline = _require_native_fresh(accepted, now, max_age_seconds)
         _native_history(records, current, evidence)
         require(accepted['normalized']['outcome'] == 'pass', 'normalized review has unresolved blockers')
-    return accepted
+    return accepted, deadline
+
+
+def admit_signed_review(read, policy, current, now):
+    """Validate the latest result through the existing protected tag admission."""
+    return signed_review_admission(read, policy, current, now)[0]
