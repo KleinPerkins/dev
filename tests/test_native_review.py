@@ -437,7 +437,7 @@ class ImmutableScopeTests(unittest.TestCase):
         def publish(prepared, stamp):
             record, sequence = prepared
             name, oid = f'dev-review/4/{sequence}', f'{sequence:040x}'
-            body = signed_review.sign_record(record, 'fixture', key, sequence)
+            body = signed_review._sign_record(record, 'fixture', key, sequence)
             annotations[f'/git/tags/{oid}'] = {
                 'sha': oid, 'tag': name, 'tagger': {'date': stamp},
                 'message': signed_review.MARKER + signed_review.canonical(body).decode(),
@@ -451,7 +451,7 @@ class ImmutableScopeTests(unittest.TestCase):
         now = E._time(criteria['now'])
         consume = lambda history, tip: self.use_readback(payload, criteria, history=history, history_tip=tip)
         prepared = signed_review.prepare_normalized_review(read, first_policy, current, now,
-                                                           binding=binding, evaluate=consume)
+                                                           binding=binding, evaluate=consume, clock=lambda: now)
         blocked, first_sequence = prepared
         self.assertEqual(first_sequence, 1)
         self.assertEqual(blocked['normalized']['outcome'], 'blocked')
@@ -466,13 +466,14 @@ class ImmutableScopeTests(unittest.TestCase):
         with self.assertRaisesRegex(signed_review.Invalid, 'legacy signed blockers'):
             signed_review.prepare_normalized_review(
                 read, first_policy, current, now, binding=binding,
-                evaluate=lambda history, tip: self.fail('normalized evaluation ran despite a legacy blocker'))
+                evaluate=lambda history, tip: self.fail('normalized evaluation ran despite a legacy blocker'),
+                clock=lambda: now)
         refs.pop()
         publish(prepared, criteria['now'])
         with self.assertRaisesRegex(signed_review.Invalid, 'blockers'):
             signed_review.admit_signed_review(read, first_policy, current, now)
         self.assertIsNone(signed_review.prepare_normalized_review(read, first_policy, current, now,
-                                                                 binding=binding, evaluate=consume))
+                                                                 binding=binding, evaluate=consume, clock=lambda: now))
 
         successor, fresh = self.sticky_followup(payload)
         alternate = deepcopy(successor['binding'])
@@ -504,7 +505,7 @@ class ImmutableScopeTests(unittest.TestCase):
 
         def prepare(evaluate=assess):
             return signed_review.prepare_normalized_review(read, alternate_policy, new, now,
-                                                           binding=alternate, evaluate=evaluate)
+                                                           binding=alternate, evaluate=evaluate, clock=lambda: now)
 
         # Even a clean alternate publication cannot clear a retained blocker by omission.
         alternative = prepare()
@@ -524,7 +525,8 @@ class ImmutableScopeTests(unittest.TestCase):
         with self.assertRaisesRegex(signed_review.Invalid, 'normalized review expired'):
             signed_review.prepare_normalized_review(
                 read, alternate_policy, new, start + timedelta(seconds=301), binding=alternate,
-                evaluate=lambda history, tip: {'record': stale, 'outcome': 'pass', 'tip': E.digest(stale)})
+                evaluate=lambda history, tip: {'record': stale, 'outcome': 'pass', 'tip': E.digest(stale)},
+                clock=lambda: start + timedelta(seconds=301))
         wrong_policy = deepcopy(alternate_policy)
         wrong_policy['portable_review_signers'][signed_review.NATIVE_SELECTION]['policy']['max_age_seconds'] = 301
         with self.assertRaisesRegex(signed_review.Invalid, 'policy digest differs'):
@@ -614,7 +616,7 @@ class ImmutableScopeTests(unittest.TestCase):
                 read, old_policy, old_target, E._time(criteria['now']), binding=old,
                 evaluate=lambda h, t: E.evaluate(E.canonical(historic), expected=old,
                     inventory=criteria['inventory'], policy=criteria['policy'],
-                    history=h, history_tip=t, now=criteria['now']))
+                    history=h, history_tip=t, now=criteria['now']), clock=lambda: E._time(criteria['now']))
             self.assertEqual(historical[0]['normalized']['outcome'], 'blocked')
             publish(historical, criteria['now'])
             original_tag = deepcopy(annotations['/git/tags/' + f'{1:040x}'])
@@ -641,6 +643,181 @@ class ImmutableScopeTests(unittest.TestCase):
             publish(renamed, fresh['now'])
             self.assertEqual(signed_review.admit_signed_review(read, alternate_policy, new, now), renamed[0])
             self.assertEqual(annotations['/git/tags/' + f'{1:040x}'], original_tag)
+
+    def test_normalized_publication_rechecks_live_scope_and_both_write_deadlines(self):
+        key = self.repo / 'fixture-key'
+        subprocess.run([signed_review.SSH_KEYGEN, '-q', '-t', 'ed25519', '-N', '', '-f', str(key)],
+                       check=True, timeout=15)
+        public = ' '.join(key.with_suffix('.pub').read_text().split()[:2])
+        payload, criteria = self.publication_input()
+        data = E.parse_json(publication.project(**payload))
+        settings = dict(criteria['policy'], max_age_seconds=300)
+        binding = dict(data['binding'], policy_sha256=E.digest(E.canonical(settings)))
+        data['binding'] = binding
+        selected = {name: binding[name] for name in ('provider', 'workflow_ref', 'instructions_sha256',
+                                                     'rubric_sha256', 'policy_sha256')}
+        stamp = criteria['now']
+        policy = {'schema': 'g1-review-enrollments/v1', 'enabled': True, 'repository_id': binding['repository_id'],
+                  'portable_review': 'v2', 'portable_review_tag_ruleset': 12, 'portable_review_tag_writer': 21,
+                  'portable_review_tag_ruleset_revision': stamp,
+                  'portable_review_signers': {'fixture': public, signed_review.NATIVE_SELECTION:
+                                              dict(selected, policy=settings)}}
+        policy_bytes = E.canonical(policy)
+        current = {name: binding[name] for name in signed_review.NATIVE_TARGET_KEYS} | {
+            'merge_base_sha': payload['scope']['merge_base_sha'], 'diff_sha256': payload['scope']['diff_sha256'],
+            'policy_sha256': E.digest(policy_bytes)}
+        rule = {'id': 12, 'target': 'tag', 'enforcement': 'active', 'updated_at': stamp,
+                'conditions': {'ref_name': {'include': ['refs/tags/dev-review/*/*'], 'exclude': []}},
+                'rules': [{'type': name} for name in ('creation', 'update', 'deletion')],
+                'bypass_actors': [{'actor_id': 21, 'actor_type': 'Integration', 'bypass_mode': 'always'}]}
+        old_name, old_oid = 'dev-review/4/1', '7' * 40
+        old = {'schema': signed_review.SCHEMA, 'id': 'e' * 32, 'tuple': current, 'route': 'retained-broker',
+               'started_at': data['started_at'], 'completed_at': data['completed_at'],
+               'rubric_sha256': E.digest(signed_review.RUBRIC.encode()), 'capture_sha256': '4' * 64,
+               'report': {'coverage': 'complete', 'summary': 'Authenticated prior result',
+                          'findings': [], 'resolutions': []}, 'p3': []}
+        original = signed_review.sign_record(old, 'fixture', key, 1)
+        updated = signed_review.sign_record(dict(old, id='f' * 32), 'fixture', key, 1)
+        first_ref = {'ref': 'refs/tags/' + old_name, 'object': {'type': 'tag', 'sha': old_oid}}
+        start = E._time(data['started_at'])
+        deadline = start + timedelta(seconds=300)
+        real_sign = signed_review._sign_record
+        for scenario, error, signs, posts in (
+            ('fresh', None, 1, ['tags', 'refs']),
+            ('at deadline', None, 1, ['tags', 'refs']),
+            ('evaluation delay', 'normalized review expired', 0, []),
+            ('final sign read delay', 'normalized review expired', 0, []),
+            ('key check delay', 'normalized review expired', 1, []),
+            ('signing delay', 'normalized review expired', 1, []),
+            ('annotation token refresh', 'normalized review expired', 1, []),
+            ('ref token refresh', 'normalized review expired', 1, ['tags']),
+            ('changed head', 'target or protected enrollment changed', 0, []),
+            ('changed enrollment', 'protected enrollment bytes differ', 0, []),
+            ('replaced enrollment', 'target or protected enrollment changed', 0, []),
+            ('changed signed prefix', 'signed prefix or sequence changed', 1, ['tags']),
+            ('occupied sequence', 'signed prefix or sequence changed', 1, []),
+            ('unconfirmed annotation', 'annotation unconfirmed', 1, ['tags']),
+            ('uncertain ref reconciles', None, 1, ['tags', 'refs']),
+            ('uncertain ref holds', 'ref unconfirmed', 1, ['tags', 'refs']),
+        ):
+            with self.subTest(scenario):
+                observed, requests, handed_deadlines = [], [], []
+                age = 300 if scenario == 'at deadline' else 299
+                refs = [first_ref] if scenario == 'changed signed prefix' else []
+                body = original
+                published = {}
+
+                class KeyWithDelay:
+                    def stat(self):
+                        return key.stat()
+
+                    def is_file(self):
+                        nonlocal age
+                        age = 301
+                        return key.is_file()
+
+                    def __str__(self):
+                        return str(key)
+
+                signing_key = KeyWithDelay() if scenario == 'key check delay' else key
+
+                def clock():
+                    return start + timedelta(seconds=age)
+
+                def read(path):
+                    nonlocal age
+                    if path == '/rulesets/12':
+                        if scenario == 'final sign read delay' and len(observed) == 2:
+                            age = 301
+                        return rule
+                    if path == '/git/matching-refs/tags/dev-review/4/':
+                        return refs
+                    if path == '/git/tags/' + old_oid:
+                        return {'sha': old_oid, 'tag': old_name, 'tagger': {'date': stamp},
+                                'object': {'type': 'commit', 'sha': current['head_sha']},
+                                'message': signed_review.MARKER + signed_review.canonical(body).decode()}
+                    return published[path]
+
+                def observe():
+                    observed.append(clock())
+                    if len(observed) == 2 and scenario == 'changed head':
+                        return read, policy_bytes, dict(current, head_sha='3' * 40)
+                    if len(observed) == 2 and scenario == 'changed enrollment':
+                        return read, E.canonical(dict(policy, governance={})), current
+                    if len(observed) == 2 and scenario == 'replaced enrollment':
+                        changed = E.canonical(dict(policy, governance={}))
+                        return read, changed, dict(current, policy_sha256=E.digest(changed))
+                    return read, policy_bytes, current
+
+                def evaluate(history, tip):
+                    nonlocal age
+                    result = E.evaluate(E.canonical(data), expected=binding, inventory=criteria['inventory'],
+                                        policy=settings, history=history, history_tip=tip, now=clock().isoformat())
+                    self.assertEqual(result['outcome'], 'pass')
+                    if scenario == 'evaluation delay':
+                        age = 301
+                    return result
+
+                def sign(*args, **kwargs):
+                    nonlocal age
+                    result = real_sign(*args, **kwargs)
+                    if scenario == 'signing delay':
+                        age = 301
+                    return result
+
+                def prepare_post(path, request, *, deadline):
+                    nonlocal age, body
+                    handed_deadlines.append(deadline)
+                    endpoint = path.rsplit('/', 1)[1]
+                    self.assertEqual(path, '/repos/' + current['repository'] + '/git/' + endpoint)
+                    if scenario == 'annotation token refresh' and endpoint == 'tags':
+                        age = 301
+                    if scenario == 'ref token refresh' and endpoint == 'refs':
+                        age = 301
+                    if scenario == 'changed signed prefix' and endpoint == 'refs':
+                        body = updated
+                    if scenario == 'occupied sequence' and endpoint == 'tags':
+                        refs.append(first_ref)
+
+                    def send():
+                        requests.append(endpoint)
+                        if endpoint == 'tags':
+                            if scenario == 'unconfirmed annotation':
+                                raise OSError('fixture lost annotation response')
+                            self.assertEqual(request['object'], current['head_sha'])
+                            decoded = signed_review.decode_record(request['message'], {'fixture': public},
+                                                                  2 if refs else 1)
+                            self.assertEqual(decoded['normalized']['evidence']['binding'], binding)
+                            with self.assertRaisesRegex(signed_review.Invalid, 'protected publication'):
+                                signed_review.sign_record(decoded, 'fixture', key, 1)
+                            return {'tag': request['tag'], 'sha': '8' * 40}
+                        found = {'ref': request['ref'], 'object': {'type': 'tag', 'sha': request['sha']}}
+                        if scenario == 'uncertain ref holds':
+                            raise OSError('fixture lost ref response')
+                        if scenario == 'uncertain ref reconciles':
+                            published['/git/ref/tags/' + request['ref'].removeprefix('refs/tags/')] = found
+                            raise OSError('fixture lost ref response')
+                        return found
+
+                    return send
+
+                with patch.object(signed_review, '_sign_record', side_effect=sign) as signer, \
+                     patch.object(signed_review.subprocess, 'run', wraps=subprocess.run) as process:
+                    if error:
+                        with self.assertRaisesRegex(signed_review.Invalid, error):
+                            signed_review.publish_normalized_review(
+                                observe, binding=binding, evaluate=evaluate, identity='fixture',
+                                private_key=signing_key, prepare_post=prepare_post, clock=clock)
+                    else:
+                        result = signed_review.publish_normalized_review(
+                            observe, binding=binding, evaluate=evaluate, identity='fixture',
+                            private_key=signing_key, prepare_post=prepare_post, clock=clock)
+                        self.assertEqual(result['ref'], 'refs/tags/dev-review/4/1')
+                    self.assertEqual(signer.call_count, signs)
+                    self.assertEqual(sum(call.args[0][1:3] == ['-Y', 'sign'] for call in process.call_args_list),
+                                     0 if scenario == 'key check delay' else signs)
+                self.assertEqual(requests, posts)
+                self.assertTrue(all(edge == deadline for edge in handed_deadlines))
 
     def assert_sparse_normalized_app(self, read, sources, source_ref, canonical, current, now, policy, record):
         root = Path(__file__).resolve().parents[1]

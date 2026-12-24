@@ -268,11 +268,19 @@ def envelope_payload(record, identity, sequence):
 
 
 def sign_record(record, identity, private_key, sequence):
+    require('normalized' not in record, 'normalized reviews require protected publication')
+    return _sign_record(record, identity, private_key, sequence)
+
+
+def _sign_record(record, identity, private_key, sequence, *, before_sign=None):
     info = private_key.stat()
     require(private_key.is_file() and info.st_uid == os.getuid()
             and info.st_mode & 0o077 == 0, 'runner signing key must be private')
+    payload = envelope_payload(record, identity, sequence)
+    if before_sign is not None:
+        before_sign()
     signed = subprocess.run([SSH_KEYGEN, '-Y', 'sign', '-f', str(private_key), '-n', SIGNATURE_NAMESPACE],
-                            input=envelope_payload(record, identity, sequence), capture_output=True, timeout=15)
+                            input=payload, capture_output=True, timeout=15)
     require(signed.returncode == 0 and len(signed.stdout) <= 2048, 'runner could not sign review')
     return {'key_id': identity, 'record': record, 'sequence': sequence,
             'signature': signed.stdout.decode('ascii')}
@@ -331,10 +339,15 @@ def tag_prefix(number):
 
 def signed_records(read, number):
     # Callers use only these protected refs for signed admission, never mutable comments.
+    return _signed_records(read, number)[0]
+
+
+def _signed_records(read, number):
     prefix = tag_prefix(number)
     refs = read('/git/matching-refs/tags/' + prefix)
     require(isinstance(refs, list) and len(refs) <= 99, 'review history exceeds supported bound')
     records = []
+    identities = []
     for ref in refs:
         name = ref['ref'].removeprefix('refs/tags/')
         require(name.startswith(prefix) and matching(name[len(prefix):], r'[1-9][0-9]?'),
@@ -356,10 +369,11 @@ def signed_records(read, number):
         records.append({'id': sequence, 'body': body,
                         'created_at': annotation['tagger']['date'],
                         'updated_at': annotation['tagger']['date']})
+        identities.append((sequence, target['sha']))
     records.sort(key=lambda row: row['id'])
     require([row['id'] for row in records] == list(range(1, len(records) + 1)),
             'protected review history has missing entries')
-    return records
+    return records, sorted(identities)
 
 
 def published_records(comments, now, sender_id, keys=None):
@@ -544,13 +558,24 @@ def _native_history(records, current, evidence):
     return history, tip, queue
 
 
-def _verified_tags(read, policy, current, now):
+def _verified_tag_keys(read, policy, current):
     keys = review_keys(policy)
     require(keys is not None and policy.get('portable_review') == 'v2',
             'signed review is not active')
     require(policy.get('repository_id') == current['repository_id'],
             'review policy belongs to a different repository')
     verify_review_ref_guard(read, policy)
+    return keys
+
+
+def _verified_prefix(read, policy, current, now):
+    keys = _verified_tag_keys(read, policy, current)
+    rows, identities = _signed_records(read, current['pr'])
+    return published_records(rows, now, None, keys), digest(canonical([identities, rows])), keys
+
+
+def _verified_tags(read, policy, current, now):
+    keys = _verified_tag_keys(read, policy, current)
     return published_records(signed_records(read, current['pr']), now, None, keys)
 
 
@@ -561,8 +586,8 @@ def _native_intake(read, policy, current, now, binding):
     require(all(binding[key] == current[key] for key in NATIVE_TARGET_KEYS),
             'normalized assignment does not name the current target')
     max_age_seconds = _selected_native(policy, current, binding, evidence)
-    records = _verified_tags(read, policy, current, now)
-    return evidence, records, _native_history(records, current, evidence), max_age_seconds
+    records, prefix, keys = _verified_prefix(read, policy, current, now)
+    return evidence, len(records) + 1, _native_history(records, current, evidence), max_age_seconds, prefix, keys
 
 
 def check_normalized_intake(read, policy, current, now, *, binding):
@@ -570,15 +595,10 @@ def check_normalized_intake(read, policy, current, now, *, binding):
     _native_intake(read, policy, current, now, binding)
 
 
-def prepare_normalized_review(read, policy, current, now, *, binding, evaluate):
-    """Prepare one record; the protected signer supplies independently read inputs.
-
-    evaluate(history, tip) calls the chosen adapter and canonical validator.
-    Before writing, the existing signer must recheck the live target, selection
-    and tag prefix and publish only at this unused sequence. No I/O writes here.
-    """
-    evidence, records, (history, tip, queue), max_age_seconds = _native_intake(
+def _prepare_normalized_review(read, policy, current, now, binding, evaluate, clock):
+    evidence, sequence, (history, tip, queue), max_age_seconds, prefix, _ = _native_intake(
         read, policy, current, now, binding)
+    binding = dict(binding)
     decision = evaluate(tuple(history), tip)
     raw = decision['record']
     if raw is None:
@@ -589,13 +609,109 @@ def prepare_normalized_review(read, policy, current, now, *, binding, evaluate):
             'normalized evaluator returned a different binding or outcome')
     evidence._read_history([*history, raw], decision['tip'], binding)
     record = _native_projection(row, current, queue, rubric_sha256=digest(RUBRIC.encode()))
-    validate_record(record, current, now)
-    _require_native_fresh(record, now, max_age_seconds)
-    sequence = len(records) + 1
     # Keep headroom for the existing signature envelope; do not truncate findings.
     require(sequence <= 99 and len(canonical(record)) <= MAX_RECORD - 4096,
             'normalized review exceeds protected tag capacity')
-    return record, sequence
+    sampled = clock()
+    validate_record(record, current, sampled)
+    deadline = _require_native_fresh(record, sampled, max_age_seconds)
+    return record, sequence, prefix, deadline
+
+
+def _utc_now():
+    return datetime.now(timezone.utc)
+
+
+def prepare_normalized_review(read, policy, current, now, *, binding, evaluate, clock=_utc_now):
+    """Prepare a read-only preview under the selected policy, without authorizing a signature."""
+    prepared = _prepare_normalized_review(read, policy, current, now, binding, evaluate, clock)
+    return None if prepared is None else prepared[:2]
+
+
+def _observable_target(observe):
+    read, raw_policy, current = observe()
+    validate_tuple(current)
+    require(type(raw_policy) is bytes and digest(raw_policy) == current['policy_sha256'],
+            'protected enrollment bytes differ from the current target')
+    policy = parse(raw_policy)
+    require(type(policy) is dict and policy.get('schema') == 'g1-review-enrollments/v1'
+            and policy.get('enabled') is True, 'protected publication enrollment is not active')
+    return read, policy, dict(current)
+
+
+def publish_normalized_review(observe, *, binding, evaluate, identity, private_key, prepare_post, clock=_utc_now):
+    """Use the enrolled signer and existing protected writer to publish a normalized result once.
+
+    observe() reads the live target, raw protected enrollment and repository reader.
+    evaluate() authenticates the selected evidence, not a caller-supplied verdict.
+    prepare_post() prepares one existing writer request, including token refresh,
+    and returns its synchronous send callback without making the request.
+    """
+    read, policy, current = _observable_target(observe)
+    prepared = _prepare_normalized_review(read, policy, current, clock(), binding, evaluate, clock)
+    if prepared is None:
+        return None
+    record, sequence, prefix, deadline = prepared
+
+    def require_fresh():
+        require(clock() <= deadline, 'normalized review expired before publication')
+
+    def recheck():
+        live_read, live_policy, live = _observable_target(observe)
+        require(live == record['tuple'], 'normalized publication target or protected enrollment changed')
+        _, next_sequence, _, max_age, live_prefix, keys = _native_intake(
+            live_read, live_policy, live, clock(), record['normalized']['evidence']['binding'])
+        require(next_sequence == sequence and live_prefix == prefix,
+                'normalized publication signed prefix or sequence changed')
+        require(identity in keys, 'normalized signer is not enrolled')
+        sampled = clock()
+        require(_require_native_fresh(record, sampled, max_age) == deadline,
+                'normalized publication deadline changed')
+        return keys
+
+    keys = recheck()
+    envelope = _sign_record(record, identity, private_key, sequence, before_sign=require_fresh)
+    require_fresh()
+    body = MARKER + canonical(envelope).decode()
+    require(len(body.encode()) <= MAX_RECORD and
+            canonical(decode_record(body, keys, sequence)) == canonical(record),
+            'normalized signature or tag size differs')
+
+    def ready_post(path, payload):
+        send = prepare_post('/repos/' + record['tuple']['repository'] + path, payload, deadline=deadline)
+        recheck()
+        return send
+
+    tag = tag_prefix(record['tuple']['pr']) + str(sequence)
+    send = ready_post('/git/tags', {'tag': tag, 'message': body, 'object': record['tuple']['head_sha'],
+                                   'type': 'commit'})
+    require_fresh()
+    try:
+        annotation = send()
+        sha = annotation['sha']
+        require(matching(sha, '[0-9a-f]{40}') and annotation['tag'] == tag,
+                'normalized annotation differs from request')
+    except Exception as exc:
+        raise Invalid('normalized annotation unconfirmed; reconcile without retry') from exc
+
+    ref = 'refs/tags/' + tag
+
+    def confirms(value):
+        return (type(value) is dict and value.get('ref') == ref and type(value.get('object')) is dict
+                and value['object'].get('type') == 'tag' and value['object'].get('sha') == sha)
+
+    send = ready_post('/git/refs', {'ref': ref, 'sha': sha})
+    require_fresh()
+    try:
+        observed = send()
+        require(confirms(observed), 'normalized ref differs from request')
+    except Exception:
+        try:
+            observed = read('/git/ref/tags/' + tag)
+            require(confirms(observed), 'normalized ref differs from expected publication')
+        except Exception as exc:
+            raise Invalid('normalized ref unconfirmed; reconcile without retry') from exc
+    return observed
 
 
 def signed_review_admission(read, policy, current, now):

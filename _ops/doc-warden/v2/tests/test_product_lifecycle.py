@@ -1568,7 +1568,8 @@ class TestDevReviewV2Integration(unittest.TestCase):
         self.assertEqual(len(result), 7 + 64)
 
     def test_exact_freshness_successor_preserves_historical_pair_for_rollback(self):
-        candidate = self._load_root("scripts/reviewer_app.py")
+        candidate = subprocess.check_output(
+            ["git", "-C", str(ROOT), "cat-file", "blob", "878f6a3a6e84af9c2959075037bef8c5cd9ae2a8"])
         workflow = _pr_head_source(".github/workflows/reviewer-app.yml")
         contract = _pr_head_source("scripts/review_contract.py")
         self.assertEqual(digest_ref(candidate),
@@ -1576,6 +1577,10 @@ class TestDevReviewV2Integration(unittest.TestCase):
         self.assertEqual(workflow, self._load_root(".github/workflows/reviewer-app.yml"))
         self.assertEqual(contract, self._load_root("scripts/review_contract.py"))
         prior = _pr_head_source("scripts/reviewer_app.py")
+        self.assertEqual(digest_ref(prior),
+                         "sha256:d8945a9dff0f19b5530d0f341c32eb94a8801d21a7ed29f8be9fecf18a122df1")
+        self.assertIn(digest_ref(self._load_root("scripts/reviewer_app.py")),
+                      {digest_ref(candidate), digest_ref(prior)})
         for script in (candidate, prior):
             self.assertTrue(self._run_verify(script, workflow, contract).startswith("sha256:"))
         different_workflow = self._load_git_blob("c049641", ".github/workflows/reviewer-app.yml")

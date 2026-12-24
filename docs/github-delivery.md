@@ -273,15 +273,22 @@ transition off that PR. Resolve them under the existing selected procedure on a
 different verified head before transitioning; never retry a failed normalized
 review on a backup route or translate an old finding into new evidence.
 
-The existing protected signer calls `prepare_normalized_review` with an
-independently read assignment and a callback to the selected adapter and
-Dev evaluator. The callback takes the verified history and tip from
-protected signed tags. Keep both the complete normalized record and its
-deterministic v2 projection in the signed tag. Before writing, re-read the
-current assignment, enrollment and tag prefix. Use the existing signature
-and the next unused sequence; a duplicate, missing result or conflict
-cannot mint another receipt. If full evidence does not fit the existing tag
-limit, hold rather than truncate it. The signer loads the byte-pinned local
+The existing protected signer uses `publish_normalized_review` with a live
+tuple and raw protected enrollment reader, the selected adapter and Dev
+evaluator, and the existing writer. The evaluator takes the verified history
+and tip from protected signed tags. `prepare_normalized_review` is only a
+read-only preview; the legacy signer refuses raw normalized records. The
+publication boundary binds the canonical record, authenticated deadline,
+enrollment, exact signed prefix and unused sequence. It rechecks them before
+signing and at both write edges. The writer prepares each request, including
+its token refresh, before returning a synchronous one-shot send. The signer
+checks live UTC after preparation and protected reads, immediately before the
+annotation POST and again before the ref POST. If time runs out after the
+annotation, do not create a ref. For an uncertain write, hold or reconcile the
+exact ref without replay. The existing consumer must preserve that hold across
+restarts. Neither the producer nor a retry may supply a substitute deadline.
+If full evidence does not fit the existing tag limit, hold rather than truncate
+it. The signer loads the byte-pinned local
 Dev normalizer. The App uses its existing repository-scoped reader to load
 the same canonical source from the exact verified protected base, checks the
 release digest before loading it, and refuses missing or different bytes.
@@ -299,8 +306,8 @@ including the current repository name. Older projections retain their signed
 rubric and repository name and keep unresolved findings across rubric and
 repository name changes. Historical ownership is bound to the immutable
 repository ID, PR number and PR node.
-The bridge issues no credential, writes no tag itself and does not start a
-review, establish an unattended signer transport or activate any repository.
+The bridge issues no credential and does not start a review, establish a
+transport or activate any repository.
 
 If reverting the freshness-aware App while the normalized route is dormant,
 restore the prior App bytes through ordinary protected delivery. Keep the
