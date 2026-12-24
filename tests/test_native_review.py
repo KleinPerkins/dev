@@ -26,6 +26,7 @@ material_codec = sys.modules['native_review_material']
 publication = load('native_review_publication')
 sys.modules['native_review_publication'] = publication
 readback = load('native_review_readback')
+signed_review = load('delivery_v1/review')
 
 
 class PortablePackageTests(unittest.TestCase):
@@ -383,6 +384,131 @@ class ImmutableScopeTests(unittest.TestCase):
         self.assertEqual(expired['outcome'], 'invalid')
         payload['summary']['body'] = payload['summary']['body'].replace(publication.CLEAN_VERDICT, '### Changes')
         self.assertEqual(E.evaluate(publication.project(**payload), **criteria)['outcome'], 'incomplete')
+
+    def test_factory_and_alternate_use_the_same_signed_admission_with_retained_blocker(self):
+        key = self.repo / 'fixture-key'
+        subprocess.run([signed_review.SSH_KEYGEN, '-q', '-t', 'ed25519', '-N', '', '-f', str(key)],
+                       check=True, timeout=15)
+        public = ' '.join(key.with_suffix('.pub').read_text().split()[:2])
+        refs, annotations = [], {}
+        rule = {'id': 12, 'target': 'tag', 'enforcement': 'active',
+                'updated_at': '2026-12-16T12:00:00Z',
+                'conditions': {'ref_name': {'include': ['refs/tags/dev-review/*/*'], 'exclude': []}},
+                'rules': [{'type': name} for name in ('creation', 'update', 'deletion')],
+                'bypass_actors': [{'actor_id': 21, 'actor_type': 'Integration', 'bypass_mode': 'always'}]}
+
+        def read(path):
+            if path == '/rulesets/12':
+                return rule
+            if path == '/git/matching-refs/tags/dev-review/4/':
+                return refs
+            return annotations[path]
+
+        def enroll(binding):
+            return {'repository_id': 23, 'portable_review': 'v2',
+                    'portable_review_signers': {'fixture': public, signed_review.NATIVE_SELECTION: {
+                        key: binding[key] for key in ('provider', 'workflow_ref', 'instructions_sha256',
+                                                     'rubric_sha256', 'policy_sha256')}},
+                    'portable_review_tag_ruleset': 12, 'portable_review_tag_writer': 21,
+                    'portable_review_tag_ruleset_revision': rule['updated_at']}
+
+        def target(binding, scope, policy):
+            return {key: binding[key] for key in ('repository', 'repository_id', 'pr', 'pr_node_id',
+                                                   'head_sha', 'base_sha')} | {
+                       'merge_base_sha': scope['merge_base_sha'], 'diff_sha256': scope['diff_sha256'],
+                       'policy_sha256': E.digest(E.canonical(policy))}
+
+        def publish(prepared, stamp):
+            record, sequence = prepared
+            name, oid = f'dev-review/4/{sequence}', f'{sequence:040x}'
+            body = signed_review.sign_record(record, 'fixture', key, sequence)
+            annotations[f'/git/tags/{oid}'] = {
+                'sha': oid, 'tag': name, 'tagger': {'date': stamp},
+                'message': signed_review.MARKER + signed_review.canonical(body).decode(),
+                'object': {'type': 'commit', 'sha': record['tuple']['head_sha']}}
+            refs.append({'ref': f'refs/tags/{name}', 'object': {'type': 'tag', 'sha': oid}})
+
+        payload, criteria = self.publication_input('P2')
+        binding = payload['binding']
+        first_policy = enroll(binding)
+        current = target(binding, payload['scope'], first_policy)
+        now = E._time(criteria['now'])
+        consume = lambda history, tip: self.use_readback(payload, criteria, history=history, history_tip=tip)
+        prepared = signed_review.prepare_normalized_review(read, first_policy, current, now,
+                                                           binding=binding, evaluate=consume)
+        blocked, first_sequence = prepared
+        self.assertEqual(first_sequence, 1)
+        self.assertEqual(blocked['normalized']['outcome'], 'blocked')
+        self.assertEqual(blocked['report']['findings'][0]['severity'], 'P2')
+        publish(prepared, criteria['now'])
+        with self.assertRaisesRegex(signed_review.Invalid, 'blockers'):
+            signed_review.admit_signed_review(read, first_policy, current, now)
+        self.assertIsNone(signed_review.prepare_normalized_review(read, first_policy, current, now,
+                                                                 binding=binding, evaluate=consume))
+
+        successor, fresh = self.sticky_followup(payload)
+        alternate = deepcopy(successor['binding'])
+        alternate.update(provider='fixture-native', workflow_ref=binding['workflow_ref'].replace('native.yml', 'alt.yml'),
+                         rubric_sha256='9' * 64)
+        alternate_settings = dict(fresh['policy'], required_passes=['assessment'],
+                                  allowed_pairs=[{'model': 'fixture-model', 'effort': 'high'}],
+                                  severity_maps={'fixture-native': {'major': {'material': 'P2'}}})
+        alternate['policy_sha256'] = E.digest(E.canonical(alternate_settings))
+        alternate_policy = enroll(alternate)
+        new = target(alternate, successor['scope'], alternate_policy)
+        now = E._time(fresh['now'])
+        prior = E._active(blocked['normalized']['findings'][0], binding)
+        resolution = {'id': prior['finding']['id'], 'prior_sha256': prior['finding_sha256'],
+                      'head_sha': alternate['head_sha'], 'source_ref': 'https://example.test/verified/new-head',
+                      'evidence': 'The new timer value matches the documented five seconds.'}
+        data = {'schema': E.SCHEMA, 'binding': alternate, 'source_ref': 'https://example.test/alternate-result',
+                'status': 'completed', 'coverage': {'state': 'complete', 'limitations': []},
+                'started_at': successor['producer']['started_at'],
+                'completed_at': successor['producer']['completed_at'],
+                'requested': [{'pass': 'assessment', 'model': 'fixture-model', 'effort': 'high'}],
+                'observed': [{'pass': 'assessment', 'model': 'fixture-model', 'effort': 'high'}],
+                'findings': [], 'resolutions': []}
+
+        def assess(history, tip, verified=()):
+            return E.evaluate(E.canonical(data), expected=alternate, inventory=fresh['inventory'],
+                              policy=alternate_settings, history=history, history_tip=tip,
+                              now=fresh['now'], verified_resolutions=verified)
+
+        def prepare(evaluate=assess):
+            return signed_review.prepare_normalized_review(read, alternate_policy, new, now,
+                                                           binding=alternate, evaluate=evaluate)
+
+        # Even a clean alternate publication cannot clear a retained blocker by omission.
+        alternative = prepare()
+        self.assertEqual(alternative[0]['normalized']['outcome'], 'blocked')
+        publish(alternative, fresh['now'])
+        with self.assertRaisesRegex(signed_review.Invalid, 'earlier blocking'):
+            signed_review.admit_signed_review(read, alternate_policy, new, now)
+        refs.pop()
+        data['resolutions'] = [resolution]
+        self.assertIsNone(prepare())  # Unverified explicit resolutions cannot mint a receipt.
+        verified = lambda history, tip: assess(history, tip, [resolution])
+        passing = prepare(verified)
+        self.assertEqual(passing[1], 2)
+        self.assertEqual(passing[0]['normalized']['outcome'], 'pass')
+        publish(passing, fresh['now'])
+        self.assertEqual(signed_review.admit_signed_review(read, alternate_policy, new, now), passing[0])
+        self.assertIsNone(prepare(verified))
+        data['source_ref'] += '?changed'
+        self.assertIsNone(prepare(verified))  # Same attempt/run, different bytes.
+        self.assertEqual(len(refs), 2)
+        with self.assertRaisesRegex(signed_review.Invalid, 'selected protected producer'):
+            signed_review.admit_signed_review(read, first_policy, new, now)
+        selector = signed_review.NATIVE_SELECTION
+        with self.assertRaisesRegex(signed_review.Invalid, 'one exact protected normalized route'):
+            signed_review.admit_signed_review(
+                read, dict(alternate_policy, portable_review_signers={'fixture': public, selector: []}), new, now)
+        with self.assertRaisesRegex(signed_review.Invalid, 'invalid review signing policy'):
+            signed_review.admit_signed_review(
+                read, dict(alternate_policy, portable_review_signers={selector: {}}), new, now)
+        refs.pop(0)
+        with self.assertRaisesRegex(signed_review.Invalid, 'history has missing entries'):
+            signed_review.admit_signed_review(read, alternate_policy, new, now)
 
     def test_producer_completion_and_publication_each_use_their_own_clock(self):
         payload, criteria = self.publication_input()

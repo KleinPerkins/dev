@@ -253,6 +253,30 @@ a separately verified producer that binds actual source consumption to
 immutable revisions and isolates candidate content. Do not use native as a
 fallback when the incumbent independent review is unavailable.
 
+For opt-in signed admission, the protected enrollment reserves `@native-v1`
+inside `portable_review_signers`. It is a selection, not a signer identity
+or key, and selects one `provider`, `workflow_ref`,
+`instructions_sha256`, `rubric_sha256` and canonical evidence `policy_sha256`.
+It requires the existing v2 signer and tag guard. The workflow ref must name
+that repository's protected workflow on `main`, with its actual source SHA
+equal to the current base and the original run attempt. The separate signed
+delivery tuple still binds the raw enrollment, exact base and head, PR,
+merge base and diff.
+
+The existing protected signer calls `prepare_normalized_review` with an
+independently read assignment and a callback to the selected adapter and
+Dev evaluator. The callback takes the verified history and tip from
+protected signed tags. Keep both the complete normalized record and its
+deterministic v2 projection in the signed tag. Before writing, re-read the
+current assignment, enrollment and tag prefix. Use the existing signature
+and the next unused sequence; a duplicate, missing result or conflict
+cannot mint another receipt. If full evidence does not fit the existing tag
+limit, hold rather than truncate it. The App verifies the selected producer,
+exact projection and retained normalized chain before its existing CI and
+squash checks. Legacy signed findings are still checked by the v2 gate.
+The bridge issues no credential, writes no tag itself and does not start a
+review, establish an unattended signer transport or activate any repository.
+
 ### Operator-only manual squash exception
 
 Agents never invoke the exception, approve manually, or bypass the App.
