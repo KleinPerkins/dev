@@ -455,20 +455,33 @@ def _protected_normalizer(read, base):
     return _load_normalizer(raw)
 
 
-def _selected_native(policy, current, binding):
+def _selected_native(policy, current, binding, evidence):
     # A selection is part of signed enrollment, so it cannot fall into owner-comment mode.
     signing = policy.get('portable_review_signers')
     selected = signing.get(NATIVE_SELECTION) if type(signing) is dict else None
     pins = ('instructions_sha256', 'rubric_sha256', 'policy_sha256')
-    require(type(selected) is dict and set(selected) == {'provider', 'workflow_ref', *pins}
+    require(type(selected) is dict and set(selected) == {'provider', 'workflow_ref', 'policy', *pins}
             and all(matching(selected[key], '[0-9a-f]{64}') for key in pins)
             and matching(selected['provider'], r'[a-z][a-z0-9-]{0,47}')
             and matching(selected['workflow_ref'], re.escape(current['repository'])
                          + r'/\.github/workflows/[A-Za-z0-9_-]+\.(?:yml|yaml)@refs/heads/main'),
             'one exact protected normalized route is required')
-    require(all(binding[key] == selected[key] for key in selected)
+    require(all(binding[key] == selected[key] for key in ('provider', 'workflow_ref', *pins))
             and binding['workflow_sha'] == current['base_sha'] and binding['run_attempt'] == 1,
             'normalized publication is not from the selected protected producer')
+    settings = selected['policy']
+    try:
+        evidence._policy(settings)
+        require(evidence.digest(evidence.canonical(settings)) == selected['policy_sha256'],
+                'selected normalized evidence policy digest differs')
+    except evidence.Invalid as exc:
+        raise Invalid('invalid selected normalized evidence policy') from exc
+    return settings['max_age_seconds']
+
+
+def _require_native_fresh(record, now, max_age_seconds):
+    require(now - timestamp(record['started_at']) <= timedelta(seconds=max_age_seconds),
+            'normalized review expired under the selected evidence policy')
 
 
 def _native_report(row):
@@ -490,7 +503,7 @@ def _native_report(row):
                 {key: fix[key] for key in ('id', 'evidence')} for fix in row['applied_resolutions']]}
 
 
-def _native_projection(row, target, queue):
+def _native_projection(row, target, queue, *, rubric_sha256):
     data = row['evidence']
     binding = data['binding']
     require(all(binding[key] == target[key] for key in NATIVE_TARGET_KEYS),
@@ -500,7 +513,7 @@ def _native_projection(row, target, queue):
     return {'schema': SCHEMA, 'id': capture[:32], 'tuple': target,
             'route': 'normalized-v1-' + binding['provider'],
             'started_at': data['started_at'], 'completed_at': data['completed_at'],
-            'rubric_sha256': digest(RUBRIC.encode()), 'capture_sha256': capture,
+            'rubric_sha256': rubric_sha256, 'capture_sha256': capture,
             'report': report, 'p3': pending_p3(queue, report), 'normalized': row}
 
 
@@ -517,7 +530,9 @@ def _native_history(records, current, evidence):
         validate_record(record, target, published, historical=True)
         if 'normalized' in record:
             require(not legacy_blockers, 'resolve legacy signed blockers before normalized review')
-            require(canonical(record) == canonical(_native_projection(record['normalized'], target, queue)),
+            projection = _native_projection(record['normalized'], target, queue,
+                                            rubric_sha256=record['rubric_sha256'])
+            require(canonical(record) == canonical(projection),
                     'signed review report differs from normalized evidence')
         else:
             _advance_blockers(legacy_blockers, record)
@@ -543,9 +558,9 @@ def _native_intake(read, policy, current, now, binding):
     evidence._binding(binding)
     require(all(binding[key] == current[key] for key in NATIVE_TARGET_KEYS),
             'normalized assignment does not name the current target')
-    _selected_native(policy, current, binding)
+    max_age_seconds = _selected_native(policy, current, binding, evidence)
     records = _verified_tags(read, policy, current, now)
-    return evidence, records, _native_history(records, current, evidence)
+    return evidence, records, _native_history(records, current, evidence), max_age_seconds
 
 
 def check_normalized_intake(read, policy, current, now, *, binding):
@@ -560,7 +575,8 @@ def prepare_normalized_review(read, policy, current, now, *, binding, evaluate):
     Before writing, the existing signer must recheck the live target, selection
     and tag prefix and publish only at this unused sequence. No I/O writes here.
     """
-    evidence, records, (history, tip, queue) = _native_intake(read, policy, current, now, binding)
+    evidence, records, (history, tip, queue), max_age_seconds = _native_intake(
+        read, policy, current, now, binding)
     decision = evaluate(tuple(history), tip)
     raw = decision['record']
     if raw is None:
@@ -570,8 +586,9 @@ def prepare_normalized_review(read, policy, current, now, *, binding, evaluate):
             and row['outcome'] == decision['outcome'] and digest(raw) == decision['tip'],
             'normalized evaluator returned a different binding or outcome')
     evidence._read_history([*history, raw], decision['tip'], binding)
-    record = _native_projection(row, current, queue)
+    record = _native_projection(row, current, queue, rubric_sha256=digest(RUBRIC.encode()))
     validate_record(record, current, now)
+    _require_native_fresh(record, now, max_age_seconds)
     sequence = len(records) + 1
     # Keep headroom for the existing signature envelope; do not truncate findings.
     require(sequence <= 99 and len(canonical(record)) <= MAX_RECORD - 4096,
@@ -585,7 +602,9 @@ def admit_signed_review(read, policy, current, now):
     accepted, _ = _choose_verified(records, current, now)
     if NATIVE_SELECTION in policy['portable_review_signers'] or 'normalized' in accepted:
         require('normalized' in accepted, 'selected route has no normalized signed result')
-        _selected_native(policy, current, accepted['normalized']['evidence']['binding'])
-        _native_history(records, current, _protected_normalizer(read, current['base_sha']))
+        evidence = _protected_normalizer(read, current['base_sha'])
+        max_age_seconds = _selected_native(policy, current, accepted['normalized']['evidence']['binding'], evidence)
+        _require_native_fresh(accepted, now, max_age_seconds)
+        _native_history(records, current, evidence)
         require(accepted['normalized']['outcome'] == 'pass', 'normalized review has unresolved blockers')
     return accepted

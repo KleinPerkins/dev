@@ -257,6 +257,9 @@ For opt-in signed admission, the protected enrollment reserves `@native-v1`
 inside `portable_review_signers`. It is a selection, not a signer identity
 or key, and selects one `provider`, `workflow_ref`,
 `instructions_sha256`, `rubric_sha256` and canonical evidence `policy_sha256`.
+Include the exact evidence `policy` in that protected selection; its
+canonical digest must match `policy_sha256`. Do not source it from the PR or
+allow the signer and App to use different freshness settings.
 It requires the existing v2 signer and tag guard. The workflow ref must name
 that repository's protected workflow on `main`, with its actual source SHA
 equal to the current base and the original run attempt. The separate signed
@@ -286,6 +289,11 @@ It does not read an alternate ref or candidate code. The App verifies the
 selected producer, exact projection and retained normalized chain before its
 existing CI and squash checks. Legacy signed findings are still checked by
 the v2 gate.
+The selected policy's `max_age_seconds` bounds the current result from the
+start of the review both before signing and at App admission. The latest
+signed projection must match the current delivery rubric. Older projections
+retain their original signed rubric digest and keep their unresolved findings
+when the rubric changes.
 The bridge issues no credential, writes no tag itself and does not start a
 review, establish an unattended signer transport or activate any repository.
 

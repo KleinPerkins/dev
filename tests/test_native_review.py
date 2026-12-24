@@ -3,6 +3,7 @@ import importlib.util
 import json
 from pathlib import Path
 from copy import deepcopy
+from datetime import timedelta
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -418,11 +419,12 @@ class ImmutableScopeTests(unittest.TestCase):
                         'encoding': 'base64', 'content': base64.b64encode(raw).decode()}
             return annotations[path]
 
-        def enroll(binding):
+        def enroll(binding, settings):
+            selected = {key: binding[key] for key in ('provider', 'workflow_ref', 'instructions_sha256',
+                                                       'rubric_sha256', 'policy_sha256')}
             return {'repository_id': 23, 'portable_review': 'v2',
-                    'portable_review_signers': {'fixture': public, signed_review.NATIVE_SELECTION: {
-                        key: binding[key] for key in ('provider', 'workflow_ref', 'instructions_sha256',
-                                                     'rubric_sha256', 'policy_sha256')}},
+                    'portable_review_signers': {'fixture': public, signed_review.NATIVE_SELECTION:
+                                                dict(selected, policy=settings)},
                     'portable_review_tag_ruleset': 12, 'portable_review_tag_writer': 21,
                     'portable_review_tag_ruleset_revision': rule['updated_at']}
 
@@ -444,7 +446,7 @@ class ImmutableScopeTests(unittest.TestCase):
 
         payload, criteria = self.publication_input('P2')
         binding = payload['binding']
-        first_policy = enroll(binding)
+        first_policy = enroll(binding, criteria['policy'])
         current = target(binding, payload['scope'], first_policy)
         now = E._time(criteria['now'])
         consume = lambda history, tip: self.use_readback(payload, criteria, history=history, history_tip=tip)
@@ -476,11 +478,11 @@ class ImmutableScopeTests(unittest.TestCase):
         alternate = deepcopy(successor['binding'])
         alternate.update(provider='fixture-native', workflow_ref=binding['workflow_ref'].replace('native.yml', 'alt.yml'),
                          rubric_sha256='9' * 64)
-        alternate_settings = dict(fresh['policy'], required_passes=['assessment'],
+        alternate_settings = dict(fresh['policy'], max_age_seconds=300, required_passes=['assessment'],
                                   allowed_pairs=[{'model': 'fixture-model', 'effort': 'high'}],
                                   severity_maps={'fixture-native': {'major': {'material': 'P2'}}})
         alternate['policy_sha256'] = E.digest(E.canonical(alternate_settings))
-        alternate_policy = enroll(alternate)
+        alternate_policy = enroll(alternate, alternate_settings)
         new = target(alternate, successor['scope'], alternate_policy)
         now = E._time(fresh['now'])
         prior = E._active(blocked['normalized']['findings'][0], binding)
@@ -517,10 +519,27 @@ class ImmutableScopeTests(unittest.TestCase):
         passing = prepare(verified)
         self.assertEqual(passing[1], 2)
         self.assertEqual(passing[0]['normalized']['outcome'], 'pass')
+        stale = E.canonical(passing[0]['normalized'])
+        start = E._time(data['started_at'])
+        with self.assertRaisesRegex(signed_review.Invalid, 'normalized review expired'):
+            signed_review.prepare_normalized_review(
+                read, alternate_policy, new, start + timedelta(seconds=301), binding=alternate,
+                evaluate=lambda history, tip: {'record': stale, 'outcome': 'pass', 'tip': E.digest(stale)})
+        wrong_policy = deepcopy(alternate_policy)
+        wrong_policy['portable_review_signers'][signed_review.NATIVE_SELECTION]['policy']['max_age_seconds'] = 301
+        with self.assertRaisesRegex(signed_review.Invalid, 'policy digest differs'):
+            signed_review.check_normalized_intake(read, wrong_policy, new, now, binding=alternate)
         publish(passing, fresh['now'])
         source_ref = f"/contents/{signed_review.NORMALIZER_PATH}?ref={new['base_sha']}"
         published_sources[source_ref] = canonical
         self.assertEqual(signed_review.admit_signed_review(read, alternate_policy, new, now), passing[0])
+        with self.subTest('selected policy freshness at admission'):
+            for age in (299, 300):
+                self.assertEqual(signed_review.admit_signed_review(
+                    read, alternate_policy, new, start + timedelta(seconds=age)), passing[0])
+            with self.assertRaisesRegex(signed_review.Invalid, 'normalized review expired'):
+                signed_review.admit_signed_review(read, alternate_policy, new,
+                                                 start + timedelta(seconds=301))
         self.assert_sparse_normalized_app(read, published_sources, source_ref, canonical, new, now,
                                           alternate_policy, passing[0])
         self.assertIsNone(prepare(verified))
@@ -560,6 +579,25 @@ class ImmutableScopeTests(unittest.TestCase):
         self.assertEqual(allowed[0]['normalized']['previous'], E.GENESIS)
         publish(allowed, fresh['now'])
         self.assertEqual(signed_review.admit_signed_review(read, alternate_policy, new, now), allowed[0])
+
+        with self.subTest('historical delivery rubric changes without rewriting signed evidence'):
+            refs.clear()
+            publish(prepared, criteria['now'])
+            original_tag = deepcopy(annotations['/git/tags/' + f'{1:040x}'])
+            publish(passing, fresh['now'])
+            with patch.object(signed_review, 'RUBRIC', 'A new delivery rubric for the follow-up'):
+                with self.assertRaisesRegex(signed_review.Invalid, 'review binding differs'):
+                    signed_review.admit_signed_review(read, alternate_policy, new, now)
+                refs.pop()
+                self.assertEqual(prepare()[0]['normalized']['outcome'], 'blocked')
+                data['resolutions'] = [resolution]
+                self.assertIsNone(prepare())
+                revised = prepare(verified)
+                self.assertNotEqual(revised[0]['rubric_sha256'], blocked['rubric_sha256'])
+                publish(revised, fresh['now'])
+                self.assertEqual(signed_review.admit_signed_review(read, alternate_policy, new, now),
+                                 revised[0])
+                self.assertEqual(annotations['/git/tags/' + f'{1:040x}'], original_tag)
 
     def assert_sparse_normalized_app(self, read, sources, source_ref, canonical, current, now, policy, record):
         root = Path(__file__).resolve().parents[1]
