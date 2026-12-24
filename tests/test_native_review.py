@@ -9,6 +9,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from reviewer_app_fixtures import load_freshness_app
 
 
 def load(name):
@@ -644,14 +645,9 @@ class ImmutableScopeTests(unittest.TestCase):
             self.assertEqual(signed_review.admit_signed_review(read, alternate_policy, new, now), renamed[0])
             self.assertEqual(annotations['/git/tags/' + f'{1:040x}'], original_tag)
 
-    def test_normalized_publication_rechecks_live_scope_and_both_write_deadlines(self):
-        key = self.repo / 'fixture-key'
-        subprocess.run([signed_review.SSH_KEYGEN, '-q', '-t', 'ed25519', '-N', '', '-f', str(key)],
-                       check=True, timeout=15)
-        public = ' '.join(key.with_suffix('.pub').read_text().split()[:2])
-        payload, criteria = self.publication_input()
+    def normalized_signing_fixture(self, public, payload, criteria, max_age_seconds):
         data = E.parse_json(publication.project(**payload))
-        settings = dict(criteria['policy'], max_age_seconds=300)
+        settings = dict(criteria['policy'], max_age_seconds=max_age_seconds)
         binding = dict(data['binding'], policy_sha256=E.digest(E.canonical(settings)))
         data['binding'] = binding
         selected = {name: binding[name] for name in ('provider', 'workflow_ref', 'instructions_sha256',
@@ -670,6 +666,18 @@ class ImmutableScopeTests(unittest.TestCase):
                 'conditions': {'ref_name': {'include': ['refs/tags/dev-review/*/*'], 'exclude': []}},
                 'rules': [{'type': name} for name in ('creation', 'update', 'deletion')],
                 'bypass_actors': [{'actor_id': 21, 'actor_type': 'Integration', 'bypass_mode': 'always'}]}
+        return data, policy, policy_bytes, current, rule
+
+    def test_normalized_publication_rechecks_live_scope_and_both_write_deadlines(self):
+        key = self.repo / 'fixture-key'
+        subprocess.run([signed_review.SSH_KEYGEN, '-q', '-t', 'ed25519', '-N', '', '-f', str(key)],
+                       check=True, timeout=15)
+        public = ' '.join(key.with_suffix('.pub').read_text().split()[:2])
+        payload, criteria = self.publication_input()
+        data, policy, policy_bytes, current, rule = self.normalized_signing_fixture(public, payload, criteria, 300)
+        binding = data['binding']
+        settings = policy['portable_review_signers'][signed_review.NATIVE_SELECTION]['policy']
+        stamp = criteria['now']
         old_name, old_oid = 'dev-review/4/1', '7' * 40
         old = {'schema': signed_review.SCHEMA, 'id': 'e' * 32, 'tuple': current, 'route': 'retained-broker',
                'started_at': data['started_at'], 'completed_at': data['completed_at'],
@@ -819,6 +827,91 @@ class ImmutableScopeTests(unittest.TestCase):
                 self.assertEqual(requests, posts)
                 self.assertTrue(all(edge == deadline for edge in handed_deadlines))
 
+    def test_maximum_age_signed_tag_admits_and_replays_at_whole_second_precision(self):
+        key = self.repo / 'boundary-key'
+        subprocess.run([signed_review.SSH_KEYGEN, '-q', '-t', 'ed25519', '-N', '', '-f', str(key)],
+                       check=True, timeout=15)
+        public = ' '.join(key.with_suffix('.pub').read_text().split()[:2])
+        source = (Path(__file__).resolve().parents[1] / signed_review.NORMALIZER_PATH).read_bytes()
+        refs, annotations, posts = [], {}, []
+
+        def read(path):
+            if path == '/rulesets/12':
+                return rule
+            if path == '/git/matching-refs/tags/dev-review/4/':
+                return refs
+            if path == f"/contents/{signed_review.NORMALIZER_PATH}?ref={current['base_sha']}":
+                return {'type': 'file', 'path': signed_review.NORMALIZER_PATH, 'size': len(source),
+                        'encoding': 'base64', 'content': base64.b64encode(source).decode()}
+            return annotations[path.removeprefix('/git/tags/')]
+
+        def prepare_post(path, payload, *, deadline):
+            self.assertEqual(deadline, E._time(data['started_at']) + timedelta(seconds=86400))
+
+            def send():
+                posts.append(path.rsplit('/', 1)[1])
+                if path.endswith('/git/tags'):
+                    oid = f'{len(annotations)+1:040x}'
+                    annotations[oid] = {'sha': oid, 'tag': payload['tag'], 'message': payload['message'],
+                                        'object': {'type': 'commit', 'sha': payload['object']},
+                                        'tagger': {'date': now.isoformat(timespec='seconds')}}
+                    return annotations[oid]
+                self.assertTrue(path.endswith('/git/refs'))
+                found = {'ref': payload['ref'], 'object': {'type': 'tag', 'sha': payload['sha']}}
+                refs.append(found)
+                return found
+
+            return send
+
+        def publish(expected, history_size):
+            binding = data['binding']
+            settings = policy['portable_review_signers'][signed_review.NATIVE_SELECTION]['policy']
+
+            def evaluate(history, tip):
+                self.assertEqual(len(history), history_size)
+                result = E.evaluate(E.canonical(data), expected=binding, inventory=criteria['inventory'],
+                                    policy=settings, history=history, history_tip=tip, now=now.isoformat())
+                self.assertEqual(result['outcome'], expected)
+                return result
+
+            return signed_review.publish_normalized_review(
+                lambda: (read, policy_bytes, current), binding=binding, evaluate=evaluate,
+                identity='fixture', private_key=key, prepare_post=prepare_post, clock=lambda: now)
+
+        payload, criteria = self.publication_input()
+        data, policy, policy_bytes, current, rule = self.normalized_signing_fixture(public, payload, criteria, 86400)
+        deadline = E._time(data['started_at']) + timedelta(seconds=86400)
+        now = deadline
+        self.assertEqual(publish('pass', 0)['ref'], 'refs/tags/dev-review/4/1')
+        first, admitted_deadline = signed_review.signed_review_admission(read, policy, current, now)
+        self.assertEqual(admitted_deadline, deadline)
+        self.assertEqual(first['normalized']['evidence'], data)
+        with self.assertRaisesRegex(signed_review.Invalid, 'expired'):
+            signed_review.signed_review_admission(read, policy, current, deadline + timedelta(microseconds=1))
+
+        first_annotation = annotations[refs[0]['object']['sha']]
+        for run, expected in ((124, 'pass'), (125, 'incomplete')):
+            payload, criteria = self.publication_input(run=run)
+            data, policy, policy_bytes, current, rule = self.normalized_signing_fixture(public, payload, criteria, 86400)
+            now = deadline + timedelta(seconds=run - 120, microseconds=500000)
+            data['started_at'] = (now - timedelta(seconds=1)).isoformat()
+            data['completed_at'] = (now - timedelta(microseconds=250000)).isoformat()
+            if expected == 'incomplete':
+                data['coverage']['limitations'] = ['The validator could not cover the entire changed scope.']
+            self.assertEqual(publish(expected, run - 123)['ref'], f'refs/tags/dev-review/4/{run-122}')
+            if expected == 'pass':
+                accepted, _ = signed_review.signed_review_admission(read, policy, current, now)
+                self.assertEqual(accepted['normalized']['evidence'], data)
+                for seconds in (1, -86399):
+                    with self.subTest(historical_offset=seconds), patch.dict(
+                            first_annotation['tagger'], date=(deadline + timedelta(seconds=seconds)).isoformat()):
+                        with self.assertRaisesRegex(signed_review.Invalid, 'expired or future-dated'):
+                            signed_review.signed_review_admission(read, policy, current, now)
+            else:
+                with self.assertRaisesRegex(signed_review.Invalid, 'incomplete'):
+                    signed_review.signed_review_admission(read, policy, current, now)
+        self.assertEqual(posts, ['tags', 'refs'] * 3)
+
     def assert_sparse_normalized_app(self, read, sources, source_ref, canonical, current, now, policy, record):
         root = Path(__file__).resolve().parents[1]
         workflow = json.loads((root / '.github/workflows/reviewer-app.yml').read_bytes())
@@ -862,14 +955,8 @@ class ImmutableScopeTests(unittest.TestCase):
 
         with TemporaryDirectory() as directory:
             sparse = Path(directory)
-            for relpath in paths:
-                path = sparse / relpath
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes((root / relpath).read_bytes())
+            app = load_freshness_app(sparse, paths)
             self.assertFalse((sparse / signed_review.NORMALIZER_PATH).exists())
-            spec = importlib.util.spec_from_file_location('sparse_app', sparse / 'scripts/reviewer_app.py')
-            app = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(app)
             api = Read()
             with (
                 patch.object(app, 'REPOSITORY', current['repository']),

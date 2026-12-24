@@ -214,7 +214,8 @@ def utc():
     return datetime.now(timezone.utc).isoformat()
 
 
-def validate_record(record, current, now, *, passing=False, historical=False):
+def validate_record(record, current, now, *, passing=False, historical=False,
+                    _normalized_tag_publication=False):
     require(isinstance(record, dict) and set(record) - {'p3_actions', 'normalized'} == {'schema', 'id', 'tuple', 'route',
             'started_at', 'completed_at', 'rubric_sha256', 'capture_sha256', 'report', 'p3'}, 'invalid review record')
     require(record['schema'] == SCHEMA and validate_tuple(record['tuple']) == current
@@ -224,7 +225,13 @@ def validate_record(record, current, now, *, passing=False, historical=False):
             and (matching(record['rubric_sha256'], '[0-9a-f]{64}') if historical
                  else record['rubric_sha256'] == digest(RUBRIC.encode())), 'review binding differs')
     start, end = timestamp(record['started_at']), timestamp(record['completed_at'])
-    require(start <= end <= now and now - start <= timedelta(hours=24), 'review expired or future-dated')
+    if _normalized_tag_publication:
+        # GitHub truncates tagger time. Use the start of that second for age
+        # and its exclusive end for completion, not the live admission clock.
+        require(start <= end < now and now - timedelta(seconds=1) - start <= timedelta(hours=24),
+                'review expired or future-dated')
+    else:
+        require(start <= end <= now and now - start <= timedelta(hours=24), 'review expired or future-dated')
     report = validate_report(record['report'])
     validate_report({'coverage': 'complete', 'summary': 'P3 queue', 'findings': record['p3'], 'resolutions': []})
     require(all(finding['severity'] == 'P3' for finding in record['p3']), 'invalid P3 queue')
@@ -416,6 +423,11 @@ def _advance_blockers(unresolved, record):
             unresolved[finding['id']] = (review_head, finding)
 
 
+def _validate_published_record(record, target, published, *, passing=False):
+    return validate_record(record, target, published, passing=passing, historical=True,
+                           _normalized_tag_publication='normalized' in record)
+
+
 def _choose_verified(records, current, now, *, passing=True, historical=False):
     for _, record, _ in records:
         target = validate_tuple(record.get('tuple'))
@@ -426,13 +438,13 @@ def _choose_verified(records, current, now, *, passing=True, historical=False):
     queued = []
     # Carry prior blockers across changes. A new route must independently resolve them.
     for _, record, published in records:
-        validate_record(record, record['tuple'], published, historical=True)
+        _validate_published_record(record, record['tuple'], published)
         queued = pending_p3(queued, record['report'])
         require(record['p3'] == queued, 'P3 queue differs from review history')
         _advance_blockers(unresolved, record)
     _, latest, published = records[-1]
-    result = validate_record(latest, current, published if historical else now,
-                             passing=passing, historical=historical)
+    result = (_validate_published_record(latest, current, published, passing=passing) if historical
+              else validate_record(latest, current, now, passing=passing))
     if passing:
         require(not unresolved, 'earlier blocking findings remain open')
     return result, [dict(finding, reviewed_head=head) for head, finding in unresolved.values()]
@@ -543,7 +555,7 @@ def _native_history(records, current, evidence):
         target = validate_tuple(record.get('tuple'))
         require(all(target[key] == current[key] for key in ('repository_id', 'pr', 'pr_node_id')),
                 'review belongs to a different target')
-        validate_record(record, target, published, historical=True)
+        _validate_published_record(record, target, published)
         if 'normalized' in record:
             require(not legacy_blockers, 'resolve legacy signed blockers before normalized review')
             projection = _native_projection(record['normalized'], target, queue,

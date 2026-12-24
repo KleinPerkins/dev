@@ -305,7 +305,10 @@ projection must match the current delivery rubric and exact current tuple,
 including the current repository name. Older projections retain their signed
 rubric and repository name and keep unresolved findings across rubric and
 repository name changes. Historical ownership is bound to the immutable
-repository ID, PR number and PR node.
+repository ID, PR number and PR node. For a normalized tag, historical age is
+checked against the start of its recorded UTC second, and completion must
+precede that second's end. The timestamp precision allowance never extends
+the live signing, publication or App deadline.
 The bridge issues no credential and does not start a review, establish a
 transport or activate any repository.
 

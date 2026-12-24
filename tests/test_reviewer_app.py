@@ -8,8 +8,10 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from reviewer_app_fixtures import load_freshness_app
 
 SPEC = importlib.util.spec_from_file_location('reviewer_app', Path(__file__).resolve().parents[1] / 'scripts/reviewer_app.py')
 gate = importlib.util.module_from_spec(SPEC)
@@ -553,7 +555,10 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(writes[1][2]['variables']['input'],{'pullRequestId':'PR_node','expectedHeadOid':'a'*40,'mergeMethod':'SQUASH'})
 
     def test_normalized_delivery_refreshes_snapshots_and_checks_deadline_after_final_reads(self):
-        review = gate._review_helper()
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        app = load_freshness_app(directory, ('scripts/reviewer_app.py', 'scripts/review_contract.py',
+                                             'scripts/delivery_v1/review.py'))
+        review = app._review_helper()
         policy = {'enabled': True, 'portable_review': 'v2',
                   'portable_review_signers': {review.NATIVE_SELECTION: {}}}
         proof = dict(self.proof(), receipt={'normalized': {}},
@@ -601,13 +606,12 @@ class DeliveryTests(unittest.TestCase):
                     return proof
 
                 read.request, read.pages, write.request = read_request, read_pages, write_request
-                with patch.object(gate, 'snapshot', side_effect=snapshot):
+                with patch.object(app, 'snapshot', side_effect=snapshot):
                     if expected:
-                        with self.assertRaisesRegex(gate.Rejected, expected):
-                            gate.deliver(read, write, 1, policy, 'hash', NOW, gate.APP_SLUG, '123', clock=clock)
+                        with self.assertRaisesRegex(app.Rejected, expected):
+                            app.deliver(read, write, 1, policy, 'hash', NOW, app.APP_SLUG, '123', clock=clock)
                     else:
-                        result = gate.deliver(read, write, 1, policy, 'hash', NOW, gate.APP_SLUG, '123',
-                                              clock=clock)
+                        result = app.deliver(read, write, 1, policy, 'hash', NOW, app.APP_SLUG, '123', clock=clock)
                         self.assertTrue(result['merged'])
                 if approval_age > 300:
                     self.assertEqual(observations, [299, 299])
