@@ -60,7 +60,7 @@ from .receipts import (
     prepare_remote_identity_observation,
     runnerless_delivery_preview,
 )
-from .scaffold import greenfield_v2, verify_born_v2
+from .scaffold import greenfield_v2, verify_born_v2, verify_publication_package
 from .transactions import apply_transaction
 from .triggers import (
     dispatch_trigger,
@@ -651,6 +651,8 @@ def build_parser() -> argparse.ArgumentParser:
     scaffold.add_argument("--name", required=True)
     scaffold.add_argument("--repository-key", required=True)
     scaffold.add_argument("--operation-id", required=True)
+    scaffold.add_argument("--review-package", default="")
+    scaffold.add_argument("--recovery-action-digest", default="")
     scaffold.add_argument("--preview", action="store_true")
 
     observe_remote = greenfield_sub.add_parser("observe-remote")
@@ -666,6 +668,10 @@ def build_parser() -> argparse.ArgumentParser:
     verify_greenfield.add_argument("--authority-root", type=Path, required=True)
     verify_greenfield.add_argument("--repository-key")
     verify_greenfield.add_argument("--repository-id", type=int)
+    verify_greenfield.add_argument("--review-package", default="")
+    verify_greenfield.add_argument("--package-repository", default="")
+    verify_greenfield.add_argument("--publication-commit")
+    verify_greenfield.add_argument("--creation-operation-id")
 
     delivery = greenfield_sub.add_parser("delivery-preview")
     delivery.add_argument("--authority-root", type=Path, required=True)
@@ -840,6 +846,8 @@ def _run(argv: list[str] | None = None) -> int:
                 args.repository_key,
                 authority_root=args.authority_root,
                 operation_id=args.operation_id,
+                review_package=args.review_package,
+                recovery_action_digest=args.recovery_action_digest,
             )
             value = _transaction_json(preview)
             value.update(
@@ -890,11 +898,20 @@ def _run(argv: list[str] | None = None) -> int:
             print(canonical_json(value).decode("utf-8"), end="")
             return 0
         if args.greenfield_action == "verify":
+            if args.publication_commit is not None:
+                verify_publication_package(
+                    args.repo, args.authority_root, args.package_repository,
+                    args.review_package, args.publication_commit, args.repository_key,
+                    args.creation_operation_id,
+                )
+                return 0
             value = verify_born_v2(
                 args.repo,
                 authority_root=args.authority_root,
                 repository_key=args.repository_key,
                 github_repository_id=args.repository_id,
+                review_package=args.review_package,
+                package_repository=args.package_repository,
             )
             print(canonical_json(value).decode("utf-8"), end="")
             return 0

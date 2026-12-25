@@ -182,9 +182,6 @@ def prepare_remote_identity_observation(
             ):
                 raise ValueError("remote_identity_receipt_mismatch")
             bindings["repository_identity"] = existing["bindings"]["repository_identity"]
-            recovery_preimages = {
-                relative: existing["preimages"].get(relative)
-            }
     request = MutationRequest(
         repo=repo,
         repository_key=config["repository_key"],
