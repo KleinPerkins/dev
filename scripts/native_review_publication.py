@@ -383,36 +383,90 @@ def stock_reviewed(state, head):
     return reviewed
 
 
-def observable_open(state, binding, prior_state):
-    """Separate new threads from retained findings in independently acquired sticky states."""
+def observable_inline_rows(inline, head):
+    current, historical = [], {}
+    for key, row in index(inline).items():
+        if row['original_commit_id'] == head:
+            current.append(row)
+        else:
+            historical[key] = row
+    return current, historical
+
+
+def observable_relocations(state, prior_state, origin_line):
+    """Select historical single-line display changes, including those carried to a later head."""
+    if prior_state is None:
+        return
+    current = stock_rows(state)
+    for ident, before in stock_rows(prior_state).items():
+        if before['state'] != 'resolved':
+            continue
+        after = current.get(ident)
+        origin = origin_line(before)
+        if before['finding']['line'] != origin or (after and after['finding']['line'] != origin):
+            need(after is not None and after['state'] == 'resolved', 'located historical resolution is missing')
+            yield ident, before, after, origin
+
+
+def stock_line_witness(row, wrapper, origin_line, source):
+    """Corroborate the display line with a protected inline observation; reconstruct its immutable root."""
+    detail = wrapper['finding']
+    need(E._positive(row['id']) and row['id'] == wrapper['commentId']
+         and row['html_url'] == wrapper['url'] and row['path'] == detail['path']
+         and row['side'] == detail['side'] == 'RIGHT'
+         and E._positive(row['original_line']) and row['original_line'] == origin_line
+         and E._hex(row['original_commit_id'], 40) and row['commit_id'] == row['original_commit_id']
+         and E._positive(row['line']) and E._positive(detail['line']) and row['line'] == detail['line']
+         and detail.get('startLine') is None
+         and all(row.get(k) is None for k in ('start_line', 'start_side', 'original_start_line'))
+         and row['line'] <= len(git_lines(source(row['path']))),
+         'stock display line lacks its exact protected inline location')
+    return dict(row, line=origin_line)
+
+
+def observable_transitions(state, binding, prior_state, *, located=()):
+    """Classify exact stock transitions; callers independently authenticate the predecessor."""
     h, base = binding['head_sha'], binding['base_sha']
     reviewed = [h]
     prior = {}
     if prior_state is not None:
         old = prior_state['head']
         previous = stock_reviewed(prior_state, old)
-        need(h not in previous and prior_state['base'] == base,
-             'invalid stock predecessor')
+        need(h not in previous, 'invalid stock predecessor')
         reviewed = (previous + reviewed)[-STOCK_REVIEWED_LIMIT:]
         prior = stock_rows(prior_state)
     need(state['head'] == h and state['base'] == base and state['reviewed'] == reviewed,
          'stock publication lacks its exact reviewed history')
-    fresh, retained = {}, {}
+    fresh, retained, resolved = {}, {}, {}
     for ident, wrapper in stock_rows(state).items():
         detail = wrapper['finding']
         if ident in prior:
-            need(prior[ident]['state'] == 'open', 'predecessor finding was not open')
-            stock_retained_identity(wrapper, prior[ident], observable=True)
-            if wrapper['state'] == 'open':
-                need(detail.get('isNew') is False and detail.get('fixedIn') is None
-                     and detail.get('pendingThreadAction') is None, 'invalid open predecessor')
-                retained[ident] = wrapper
+            before = prior[ident]
+            compared = wrapper
+            if ident in located:
+                need(before['state'] == wrapper['state'] == 'resolved', 'not a historical stock resolution')
+                compared = dict(wrapper, finding=dict(detail, line=before['finding']['line']))
+            stock_retained_identity(compared, before, observable=True)
+            fixed = detail.get('fixedIn')
+            action = detail.get('pendingThreadAction')
+            if before['state'] == 'resolved':
+                need(wrapper['state'] == 'resolved' and E._hex(fixed, 40) and fixed != h
+                     and fixed == before['finding'].get('fixedIn') and action in (None, 'resolve'),
+                     'historical stock resolution differs from its predecessor')
             else:
-                need(wrapper['state'] == 'resolved', 'unexpected predecessor state')
+                need(before['state'] == 'open', 'unexpected predecessor state')
+                if wrapper['state'] == 'open':
+                    need(detail.get('isNew') is False and fixed is None and action is None,
+                         'invalid open predecessor')
+                    retained[ident] = wrapper
+                else:
+                    need(wrapper['state'] == 'resolved' and fixed == h and action in (None, 'resolve'),
+                         'stock resolution names a different head or action')
+                    resolved[ident] = wrapper
         else:
             need(wrapper['state'] == 'open' and detail.get('isNew') is True, 'unattributed stock finding')
             fresh[ident] = wrapper
-    return fresh, retained
+    return fresh, retained, resolved
 
 
 def observable_inline(fresh, reviews, inline, binding, actor):
@@ -605,11 +659,16 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
                                observable)
     else:
         need('sticky_update' not in producer, 'new publication contradicts independently observed sticky selection')
+    locations = {}
+    current_inline = inline
+    if observable:
+        current_inline, locations = observable_inline_rows(inline, h)
+        need(origin is not None or not locations, 'unexpected historical inline locations')
     open_rows = state['findings']
     if state.get('reviewed') != [h] or (observable and origin is not None) or (
             attempt_observation_at is not None and verified_resolutions):
         need(origin is not None and stock_history is not None, 'retained stock history is unverified')
-        open_rows = stock_history(state, origin)
+        open_rows = stock_history(state, origin, locations) if observable else stock_history(state, origin)
     inventory_set = set(inventory)
     need(len(files) == len(inventory_set) == len(inventory)
          and {row['filename'] for row in files} == inventory_set, 'publication file inventory differs')
@@ -641,7 +700,7 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
         except (KeyError, TypeError, ValueError):
             unsettled = True
             gaps.append('A changed patch differs from the complete immutable source.')
-    parents, comments = index(reviews), index(inline)
+    parents, comments = index(reviews), index(current_inline)
     parents = {key: row for key, row in parents.items() if row.get('commit_id') == h and exact_actor(row, actor)}
     comments = {key: row for key, row in comments.items() if row.get('commit_id') == h and exact_actor(row, actor)}
     parents, comments, thread_gaps = selected_threads(producer.get('threads'), binding, begin, parents, comments,
@@ -709,7 +768,9 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
             raise
 
     if observable:
-        resolved = [row['finding'] for row in state['findings'] if row.get('state') == 'resolved']
+        # Stock renders a historical fix again only while its thread resolution is pending.
+        resolved = [row['finding'] for row in state['findings'] if row.get('state') == 'resolved'
+                    and (row['finding']['fixedIn'] == h or row['finding'].get('pendingThreadAction') == 'resolve')]
         opened = [row['finding'] for row in state['findings'] if row.get('state') == 'open']
         material_gaps, notes = observable_coverage(visible, lead, material, source, opened, resolved)
         unsettled |= any(gap in PUBLIC_SOURCE_GAPS for gap in material_gaps)
@@ -741,8 +802,8 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
                                     'diff_sha256': scope['diff_sha256'], 'configured_scope_sha256': configured,
                                     'threads': {
                                         'reviews': thread_digests({i: parents[i] for i in parent_claims}),
-                                        'inline': thread_digests({i: r for i, r in comments.items()
-                                                                  if r.get('html_url') in linked}),
+                                        'inline': thread_digests(locations | {i: r for i, r in comments.items()
+                                                                              if r.get('html_url') in linked}),
                                     },
                                     'assessment': notes, **({'pass_completion': passes} if passes is not None else {}),
                                     **({'sticky_origin': origin} if origin else {}),

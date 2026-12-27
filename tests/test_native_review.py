@@ -1334,9 +1334,10 @@ class ImmutableScopeTests(unittest.TestCase):
                 visible.append('- ' + link)
             visible.append('<sub>Reply to a finding with a question, or comment `@droid fix` to apply valid fixes.</sub>')
         for row in state['findings']:
-            if row['state'] == 'resolved':
+            if row['state'] == 'resolved' and (row['finding']['fixedIn'] == head
+                                               or row['finding'].get('pendingThreadAction') == 'resolve'):
                 visible += ['<details>', '<summary><strong>1 resolved since last review</strong></summary>',
-                            f"- ~~{row['finding']['title']}~~ · fixed in `{head[:7]}`", '</details>']
+                            f"- ~~{row['finding']['title']}~~ · fixed in `{row['finding']['fixedIn'][:7]}`", '</details>']
         lines = summary['body'].splitlines()
         summary['body'] = '\n'.join([*lines[:2], *visible, lines[-1]])
         self.store_stock_state(payload, state)
@@ -1347,14 +1348,22 @@ class ImmutableScopeTests(unittest.TestCase):
         blocker = self.use_readback(payload, criteria)
         self.assertEqual(blocker['outcome'], 'blocked')
         oid = payload['scope']['source_catalog']['head']['test_timer.py']
-        def unavailable(*args):
-            if args[-2:] == ('blob', oid):
-                raise OSError('selected fixture unavailable')
-            return self.read(*args)
-        held = self.use_readback(payload, criteria, git_reader=unavailable)
-        self.assertEqual((held['outcome'], held['record'], held['tip'], held['open_blockers']),
-                         ('incomplete', None, E.GENESIS, []))
-        self.assertEqual(held['provisional_blockers'], blocker['open_blockers'])
+        for failure in (OSError, scope.ScopeError):
+            with self.subTest(failure=failure):
+                def unavailable(*args):
+                    if args[-2:] == ('blob', oid):
+                        raise failure('selected fixture unavailable')
+                    return self.read(*args)
+                held = self.use_readback(payload, criteria, git_reader=unavailable)
+                self.assertEqual((held['outcome'], held['record'], held['tip'], held['open_blockers']),
+                                 ('incomplete', None, E.GENESIS, []))
+                self.assertEqual(held['provisional_blockers'], blocker['open_blockers'])
+        def altered(*args):
+            value = self.read(*args)
+            return (b'X' + value[1:]) if args[-2:] == ('blob', oid) else value
+        rejected = self.use_readback(payload, criteria, git_reader=altered)
+        self.assertIsNone(rejected['record'])
+        self.assertFalse(rejected.get('provisional_blockers'))
         self.assertEqual(self.use_readback(payload, criteria)['record'], blocker['record'])
 
     def test_public_sticky_resolution_keeps_the_origin_across_a_retained_open_head(self):
@@ -1389,6 +1398,35 @@ class ImmutableScopeTests(unittest.TestCase):
         self.assertEqual(E.parse_json(three['record'])['applied_resolutions'], [fix])
         self.assertEqual(E.parse_json(three['record'])['previous'], two['tip'])
         self.assertEqual((one['tip'], two['tip']), tuple(map(E.digest, history)))
+
+        fourth, criteria = self.sticky_followup(third, new_value=10, run=126, minute=3)
+        state = self.stock_state(fourth)
+        state.update(reviewed=[*self.stock_state(third)['reviewed'], fourth['binding']['head_sha']],
+                     findings=[older])
+        self.public_citations(fourth, state=state)
+        history += (three['record'],)
+        four = self.use_readback(fourth, criteria, history=history, history_tip=three['tip'])
+        self.assertEqual(four['outcome'], 'pass', four)
+        self.assertEqual(E.parse_json(four['record'])['applied_resolutions'], [])
+        older['finding']['fixedIn'] = second['binding']['head_sha']
+        self.public_citations(fourth, state=state)
+        refused = self.use_readback(fourth, criteria, history=history, history_tip=three['tip'])
+        self.assertIsNone(refused['record'])
+        self.assertEqual(refused['tip'], three['tip'])
+
+    def test_public_sticky_clean_predecessor_still_needs_authenticated_complete_history(self):
+        first, criteria = self.publication_input()
+        self.public_citations(first)
+        one = self.use_readback(first, criteria)
+        self.assertEqual(one['outcome'], 'pass', one)
+        second, criteria = self.sticky_followup(first, new_value=9)
+        state = self.stock_state(second)
+        state['reviewed'] = [first['binding']['head_sha'], second['binding']['head_sha']]
+        self.public_citations(second, state=state)
+        two = self.use_readback(second, criteria, history=(one['record'],), history_tip=one['tip'])
+        self.assertEqual(two['outcome'], 'pass', two)
+        self.assertEqual(E.parse_json(two['record'])['previous'], one['tip'])
+        self.assertIsNone(self.use_readback(second, criteria)['record'])
 
     def test_optional_annotation_preserves_only_corroborated_blockers(self):
         for priority in ('P0', 'P1', 'P2'):
