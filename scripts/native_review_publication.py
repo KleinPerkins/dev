@@ -466,6 +466,8 @@ def observable_transitions(state, binding, prior_state, *, located=()):
         else:
             need(wrapper['state'] == 'open' and detail.get('isNew') is True, 'unattributed stock finding')
             fresh[ident] = wrapper
+    need({ident for ident, wrapper in prior.items() if wrapper['state'] == 'open'}
+         == retained.keys() | resolved.keys(), 'missing prior open stock finding')
     return fresh, retained, resolved
 
 

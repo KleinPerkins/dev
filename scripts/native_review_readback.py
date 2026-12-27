@@ -143,6 +143,9 @@ def observable_history(state, old_state, chain, by_source, binding, active, fixe
                  'predecessor finding is not active')
             expected[ident] = (normalized, digest)
         matched.add(normalized)
+    active_origins = {(original['finding']['id'], original['finding_sha256'])
+                      for original in by_source.values() if active.get(original['finding']['id']) == original}
+    need(set(expected.values()) == active_origins, 'active stock finding missing from its signed predecessor')
     verified = {fix['id']: fix for fix in fixes}
     need(len(verified) == len(fixes) and verified.keys() == {expected[k][0] for k in resolved},
          'stock resolutions are unverified or missing')
