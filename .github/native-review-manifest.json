@@ -16,11 +16,11 @@
     },
     {
       "path": "scripts/native_review_publication.py",
-      "sha256": "c1c725c5e23607c791500155b50edf89314a0b228cca8a92ff5b15028c23904f"
+      "sha256": "b63ac5f4548e95c703a3e3425837cb1b4737cde185a1b0dbc0cabaeb207a5f8e"
     },
     {
       "path": "scripts/native_review_readback.py",
-      "sha256": "15bd6e54963a1d10d51528e2d96c0128502682ea388d9e87bc1b654f45df4f4d"
+      "sha256": "b30762ae8cf9faa3a3ea3de947f901bd8733cea40e735ee23d357ac37eb633fa"
     },
     {
       "path": "scripts/native_review_scope.py",

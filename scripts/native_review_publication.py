@@ -227,13 +227,13 @@ def sticky_origin(witness, binding, summary, actor, begin, posted, marker_end, o
              and sum(COMPLETION.fullmatch(line) is not None for line in lines) == 1,
              'previous sticky publication is not independently distinguishable')
     state = marker(lines[1], 'droid-review-state:v1')
-    earlier = state.get('head') if observable else end[1]
+    earlier = state.get('head')
     if observable:
-        need(len(lines) >= 5 and lines[0] == SUMMARY and end is not None and end[1] == earlier
+        need(len(lines) >= 5 and lines[0] == SUMMARY and end is not None
              and lines[-1] != marker_end
              and len(re.findall(r'droid-review-(?:active|completed):', original, re.I)) == 1,
              'previous stock terminal marker differs')
-    need(E._hex(earlier, 40) and (not observable or earlier != binding['head_sha'])
+    need(earlier == end[1] and E._hex(earlier, 40) and (not observable or earlier != binding['head_sha'])
          and (stock_reviewed(state, earlier) if observable else state.get('reviewed') == [earlier])
          and E._hex(state.get('base'), 40),
          'previous sticky state disagrees with its completion')

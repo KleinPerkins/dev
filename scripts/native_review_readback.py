@@ -273,8 +273,9 @@ def evaluate(git, *, binding, producer, summary, reviews, inline, files, brief_t
             try:
                 return read(*args)
             except ScopeError as error:
-                # Only the caller's selected blob read may fail before verification receives bytes.
-                if observable and args == ('--no-replace-objects', 'cat-file', 'blob', oid):
+                # Catch reader failures before blob() validates the returned size and content.
+                if observable and args in (('--no-replace-objects', 'cat-file', '-s', oid),
+                                           ('--no-replace-objects', 'cat-file', 'blob', oid)):
                     raise CitationSourceUnavailable('exact selected Git blob could not be read') from error
                 raise
         return blob(selected, oid)
@@ -313,6 +314,7 @@ def evaluate(git, *, binding, producer, summary, reviews, inline, files, brief_t
                              history=prefix, active=active, fixes=verified_resolutions, locations=locations,
                              source=source)
 
+    relocation_unavailable = False
     try:
         observation = {}
         if attempt_observation:
@@ -324,6 +326,9 @@ def evaluate(git, *, binding, producer, summary, reviews, inline, files, brief_t
                       requested=requested,
                       verified_resolutions=verified_resolutions, stock_history=retained,
                       prior_history=prior_threads(producer, history, history_tip, binding), **observation)
+    except CitationSourceUnavailable:
+        # History could not establish the current wrappers' attribution, so none are provisional.
+        raw, relocation_unavailable = None, True
     except (ScopeError, evidence.Invalid, TypeError, KeyError, IndexError, AttributeError):
         raw = None
     def assess(observation):
@@ -331,8 +336,11 @@ def evaluate(git, *, binding, producer, summary, reviews, inline, files, brief_t
                                  history_tip=history_tip, now=now, verified_resolutions=verified_resolutions)
 
     result = assess(raw)
-    if stock_replay and raw is None and result['outcome'] == 'incomplete':
-        result.update(outcome='invalid', reason='conflicting stock attempt/run replay')
+    if raw is None and result['outcome'] == 'incomplete':
+        if relocation_unavailable:
+            result['reason'] = 'exact historical stock display source is unavailable'
+        elif stock_replay:
+            result.update(outcome='invalid', reason='conflicting stock attempt/run replay')
     try:
         projected = evidence.parse_json(raw) if raw is not None else None
     except evidence.Invalid:
