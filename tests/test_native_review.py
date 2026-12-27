@@ -1290,6 +1290,106 @@ class ImmutableScopeTests(unittest.TestCase):
         self.assert_attested_coverage_hold(
             payload, criteria, 'Published coverage lacks the exact typed context and inspected test evidence.')
 
+    def test_public_rejections_are_joined_to_distinct_candidates(self):
+        data, _ = self.publication_input()
+        binding, material = data['binding'], data['material']
+        assessment = publication.citation_sentence(material)
+        meta = dict(repo=binding['repository'], prNumber=binding['pr'], headSha=binding['head_sha'], baseRef='main')
+        locus = dict(path='timer.py', line=2, startLine=None, side='RIGHT', commit_id=binding['head_sha'])
+        one, two = dict(locus, id='one', body='First defect.'), dict(locus, id='two', body='Second defect.')
+        candidate = dict(version=1, meta=dict(meta, generatedAt=data['producer']['started_at']),
+                         comments=[one, two], reviewSummary=dict(body=assessment))
+        def reject(row):
+            return dict(status='rejected', reason='Not independently supported.',
+                        candidate={k: v for k, v in row.items() if k != 'id'})
+        def join(results):
+            validated = dict(version=1, meta=dict(meta, validatedAt=data['summary']['updated_at']),
+                             results=results, reviewSummary=dict(body=assessment, filesSkipped=[]))
+            return publication.observable_pass_pair(tuple(map(E.canonical, (candidate, validated))), binding,
+                                                    publication.rendered(assessment), material, max_bytes=40000,
+                                                    fresh={}, retained={})
+        self.assertEqual(join([reject(two), reject(one)])['count'], 2)
+        with self.assertRaisesRegex(scope.ScopeError, 'candidate/decision mismatch'):
+            join([reject(one), reject(one)])
+        two['body'] = one['body']
+        with self.assertRaisesRegex(scope.ScopeError, 'ambiguous rejection'):
+            join([reject(one), reject(two)])
+
+    def public_citations(self, payload, *, state=None):
+        state = self.stock_state(payload) if state is None else state
+        payload['producer'].update(coverage_format='public-citations/v1',
+                                   fallback_scan=publication.OBSERVABLE_FALLBACK_SCAN)
+        head, summary = payload['binding']['head_sha'], payload['summary']
+        opened = [row['finding'] for row in state['findings'] if row['state'] == 'open']
+        sentence = publication.rendered(publication.citation_sentence(payload['material']))
+        visible = [publication.CLEAN_VERDICT, f'No issues found in `{head[:7]}`. ' + sentence]
+        if opened:
+            found, = opened
+            link = f"[{found['title']}]({found['threadUrl']})"
+            visible = ['### 🟡 Changes recommended', sentence, '**1 open finding** · `P2: 1`']
+            if found.get('isNew') is False:
+                visible += [f'- `P2` {link}', '<details>', '<summary>Still open from earlier reviews</summary>',
+                            f'- `P2` {link}', '</details>']
+            else:
+                visible.append('- ' + link)
+            visible.append('<sub>Reply to a finding with a question, or comment `@droid fix` to apply valid fixes.</sub>')
+        for row in state['findings']:
+            if row['state'] == 'resolved':
+                visible += ['<details>', '<summary><strong>1 resolved since last review</strong></summary>',
+                            f"- ~~{row['finding']['title']}~~ · fixed in `{head[:7]}`", '</details>']
+        lines = summary['body'].splitlines()
+        summary['body'] = '\n'.join([*lines[:2], *visible, lines[-1]])
+        self.store_stock_state(payload, state)
+
+    def test_unavailable_public_test_citation_is_provisional_not_a_settled_record(self):
+        payload, criteria = self.publication_input('P2')
+        self.public_citations(payload)
+        blocker = self.use_readback(payload, criteria)
+        self.assertEqual(blocker['outcome'], 'blocked')
+        oid = payload['scope']['source_catalog']['head']['test_timer.py']
+        def unavailable(*args):
+            if args[-2:] == ('blob', oid):
+                raise OSError('selected fixture unavailable')
+            return self.read(*args)
+        held = self.use_readback(payload, criteria, git_reader=unavailable)
+        self.assertEqual((held['outcome'], held['record'], held['tip'], held['open_blockers']),
+                         ('incomplete', None, E.GENESIS, []))
+        self.assertEqual(held['provisional_blockers'], blocker['open_blockers'])
+        self.assertEqual(self.use_readback(payload, criteria)['record'], blocker['record'])
+
+    def test_public_sticky_resolution_keeps_the_origin_across_a_retained_open_head(self):
+        first, criteria = self.publication_input('P2')
+        self.public_citations(first)
+        one = self.use_readback(first, criteria)
+        self.assertEqual(one['outcome'], 'blocked')
+        second, criteria = self.sticky_followup(first, new_value=9)
+        state = self.stock_state(second)
+        older, = self.stock_state(first)['findings']
+        older['threadId'] = 'PRRT_fixture'
+        older['finding']['isNew'] = False
+        state.update(reviewed=[first['binding']['head_sha'], second['binding']['head_sha']], findings=[older])
+        self.public_citations(second, state=state)
+        two = self.use_readback(second, criteria, history=(one['record'],), history_tip=one['tip'])
+        self.assertEqual(two['open_blockers'], one['open_blockers'])
+        self.assertEqual(E.parse_json(two['record'])['findings'], [])
+        third, criteria = self.sticky_followup(second, run=125, minute=2)
+        state = self.stock_state(third)
+        head = third['binding']['head_sha']
+        older = deepcopy(older)
+        older.update(state='resolved', thread='PRRT_fixture')
+        older['finding'].update(state='resolved', fixedIn=head, threadId='PRRT_fixture')
+        state.update(reviewed=[*self.stock_state(second)['reviewed'], head], findings=[older])
+        self.public_citations(third, state=state)
+        original, = one['open_blockers']
+        fix = dict(id=original['finding']['id'], prior_sha256=original['finding_sha256'], head_sha=head,
+                   source_ref=third['summary']['html_url'], evidence='Exact changed source sets the verified delay.')
+        history = (one['record'], two['record'])
+        three = self.use_readback(third, criteria, history=history, history_tip=two['tip'], verified_resolutions=[fix])
+        self.assertEqual(three['outcome'], 'pass', three)
+        self.assertEqual(E.parse_json(three['record'])['applied_resolutions'], [fix])
+        self.assertEqual(E.parse_json(three['record'])['previous'], two['tip'])
+        self.assertEqual((one['tip'], two['tip']), tuple(map(E.digest, history)))
+
     def test_optional_annotation_preserves_only_corroborated_blockers(self):
         for priority in ('P0', 'P1', 'P2'):
             with self.subTest(priority=priority):
@@ -1356,20 +1456,21 @@ class ImmutableScopeTests(unittest.TestCase):
         return readback.evaluate(git_reader or self.read, git_unavailable=local.CaptureError,
                                  **review, **dict(evaluator, **kwargs))
 
-    def sticky_followup(self, previous, priority=None, new_value=5, **options):
-        current, criteria = self.publication_input(priority, new_value=new_value, run=124, comment=15, **options)
+    def sticky_followup(self, previous, priority=None, new_value=5, *, run=124, minute=1, **options):
+        current, criteria = self.publication_input(priority, new_value=new_value, run=run, comment=15, **options)
+        earlier, later = f'T12:{minute-1:02}:', f'T12:{minute:02}:'
         for row in (current['producer'], current['producer']['terminal'], current['summary'],
                     *current['reviews'], *current['inline']):
             for field in ('started_at', 'completed_at', 'created_at', 'updated_at', 'submitted_at'):
                 if field in row:
-                    row[field] = row[field].replace('T12:00:', 'T12:01:')
+                    row[field] = row[field].replace('T12:00:', later)
         for phase in ('candidates', 'validator'):
             result = current['producer']['pass_completion'][phase]
-            result['at'] = result['at'].replace('T12:00:', 'T12:01:')
-        criteria['now'] = criteria['now'].replace('T12:00:', 'T12:01:')
+            result['at'] = result['at'].replace('T12:00:', later)
+        criteria['now'] = criteria['now'].replace('T12:00:', later)
         current['summary']['created_at'] = previous['summary']['created_at']
         current['producer']['sticky_update'] = dict(
-            binding=deepcopy(current['binding']), observed_before='2026-12-16T12:00:40Z',
+            binding=deepcopy(current['binding']), observed_before=f'2026-12-16{earlier}40Z',
             previous=[deepcopy(previous['summary'])], current=[deepcopy(current['summary'])])
         self.attest_final(current)
         return current, criteria

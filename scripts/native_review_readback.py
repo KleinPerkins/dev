@@ -2,7 +2,9 @@
 from functools import lru_cache
 from subprocess import SubprocessError
 
-from native_review_publication import PRIORITY, body, marker, project, stock_retained_identity, stock_terminal
+from native_review_publication import (OBSERVABLE_FALLBACK_SCAN, PRIORITY, PUBLIC_SOURCE_GAPS,
+                                       STOCK_REVIEWED_LIMIT, CitationSourceUnavailable, body, marker, project,
+                                       stock_retained_identity, stock_reviewed, stock_rows, stock_terminal)
 from native_review_scope import ScopeError, UnsupportedScope, blob, discover, need
 import review_evidence as evidence
 
@@ -45,18 +47,61 @@ def prior_threads(producer, history, tip, binding):
     return result
 
 
+def observable_origins(history, binding, prior):
+    """Select the intact signed sticky sequence, not merely the latest record's new findings."""
+    keys = ('repository', 'repository_id', 'pr', 'pr_node_id', 'provider', 'workflow_ref')
+    rows, heads, by_source = [], set(), {}
+    previous = None
+    for raw in history:
+        row = evidence.parse_json(raw, max_bytes=evidence.MAX_RECORD_BYTES)
+        data = row['evidence']
+        publication = data.get('extensions', {}).get('publication', {})
+        if (publication.get('fallback_scan') != OBSERVABLE_FALLBACK_SCAN
+                or publication.get('summary_id') != prior['id'] or data['source_ref'] != prior['html_url']):
+            continue
+        old = data['binding']
+        link = publication.get('sticky_origin')
+        need(evidence._complete(data) and all(old[k] == binding[k] for k in keys)
+             and old['workflow_sha'] == old['base_sha'] and old['run_attempt'] == 1
+             and old['head_sha'] not in heads and old['head_sha'] != binding['head_sha']
+             and publication['created_at'] == prior['created_at']
+             and evidence._hex(publication['body_sha256'], 64)
+             and evidence._hex(publication['final_observation_sha256'], 64),
+             'invalid retained stock publication sequence')
+        if previous is None:
+            need(link is None, 'missing originating stock publication')
+        else:
+            need(type(link) is dict and link['body_sha256'] == previous['body_sha256']
+                 and link['updated_at'] == previous['updated_at']
+                 and evidence._time(previous['updated_at']) <= evidence._time(link['observed_at'])
+                 < evidence._time(data['started_at']) <= evidence._time(publication['updated_at']),
+                 'missing or out-of-order stock predecessor')
+        previous = publication
+        heads.add(old['head_sha'])
+        rows.append(row)
+        for finding in row['findings']:
+            need(finding['source_ref'] not in by_source, 'ambiguous originating stock thread')
+            by_source[finding['source_ref']] = evidence._active(finding, old)
+    need(bool(rows), 'missing retained stock publication')
+    return rows, by_source
+
+
 def stock_history(state, origin, *, binding, producer, summary, history, active, fixes):
     """Reconcile the designated original publication with its normalized history."""
     need(bool(history), 'missing retained stock predecessor')
-    row = evidence.parse_json(history[-1], max_bytes=evidence.MAX_RECORD_BYTES)
+    prior, = producer['sticky_update']['previous']
+    observable = producer.get('coverage_format') == 'public-citations/v1'
+    if observable:
+        chain, by_source = observable_origins(history, binding, prior)
+        row = chain[-1]
+    else:
+        row = evidence.parse_json(history[-1], max_bytes=evidence.MAX_RECORD_BYTES)
     data = row['evidence']
     old = data['binding']
     h, previous = binding['head_sha'], old['head_sha']
     publication = data['extensions']['publication']
-    prior, = producer['sticky_update']['previous']
     raw = body(prior)
     lines = [line for line in raw.splitlines() if line.strip()]
-    observable = producer.get('coverage_format') == 'public-citations/v1'
     if observable:
         stock_terminal(prior, old)
     keys = ('repository', 'repository_id', 'pr', 'pr_node_id', 'provider', 'workflow_ref')
@@ -64,7 +109,7 @@ def stock_history(state, origin, *, binding, producer, summary, history, active,
          and all(old[k] == binding[k] for k in keys)
          and old['workflow_sha'] == old['base_sha'] and old['run_attempt'] == 1
          and old['run_id'] != binding['run_id'] and old['attempt_id'] != binding['attempt_id']
-         and h != previous and state['reviewed'] == [previous, h]
+         and h != previous and (observable or state['reviewed'] == [previous, h])
          and (observable or lines[-1] ==
               f"<!-- droid-review-completed:v1 head={previous} run={old['run_id']} attempt=1 -->")
          and data['source_ref'] == prior['html_url'] == summary['html_url']
@@ -76,17 +121,38 @@ def stock_history(state, origin, *, binding, producer, summary, history, active,
          'stock predecessor differs from the designated retained publication')
     old_state = marker(lines[1], 'droid-review-state:v1')
     need(old_state['head'] == previous and old_state['base'] == old['base_sha'] and type(old_state['findings']) is list
-         and 0 < len(old_state['findings']) == len(row['findings']) <= evidence.MAX_REPORT_ROWS,
+         and len(old_state['findings']) <= evidence.MAX_REPORT_ROWS,
          'unaccounted predecessor findings')
-    by_source = {finding['source_ref']: finding for finding in row['findings']}
+    if observable:
+        heads = [entry['evidence']['binding']['head_sha'] for entry in chain]
+        need(stock_reviewed(old_state, previous) == heads[-STOCK_REVIEWED_LIMIT:]
+             and stock_reviewed(state, h) == (heads + [h])[-STOCK_REVIEWED_LIMIT:],
+             'stock reviewed heads differ from retained history')
+        predecessors = stock_rows(old_state).values()
+        current = stock_rows(state).values()
+    else:
+        need(0 < len(old_state['findings']) == len(row['findings']), 'unaccounted predecessor findings')
+        by_source = {finding['source_ref']: evidence._active(finding, old) for finding in row['findings']}
+        predecessors, current = old_state['findings'], state['findings']
     expected, matched = {}, set()
-    for wrapper in old_state['findings']:
+    for wrapper in predecessors:
         detail = wrapper['finding']
-        finding = by_source[wrapper['url']]
+        original = by_source[wrapper['url']]
+        finding = original['finding']
         ident = finding['id']
         need(wrapper['id'] not in expected and ident not in matched
              and detail['state'] == wrapper['state'] == 'open'
-             and active.get(ident) == evidence._active(finding, old), 'predecessor finding is not active')
+             and active.get(ident) == original, 'predecessor finding is not active')
+        if observable:
+            need(detail['threadUrl'] == wrapper['url']
+                 and detail['threadId'] == wrapper['thread']
+                 and wrapper['thread'] in (wrapper['commentId'], wrapper.get('threadId'))
+                 and detail['severity'] == finding['source_label']
+                 and (detail['path'] == finding['path'] or
+                      (detail['side'] == 'LEFT' and detail.get('oldPath') == finding['path']))
+                 and all(detail[k] == finding[k] for k in ('line', 'title'))
+                 and all(detail[k] == finding['combined_detail'][k] for k in ('body', 'why', 'verification')),
+                 'predecessor wrapper differs from its active originating finding')
         expected[wrapper['id']] = wrapper, ident
         matched.add(ident)
     verified = {fix['id']: fix for fix in fixes}
@@ -94,18 +160,19 @@ def stock_history(state, origin, *, binding, producer, summary, history, active,
          'stock resolutions are unverified')
     opened = []
     seen = set()
-    for wrapper in state['findings']:
+    for wrapper in current:
         ident = wrapper['id']
         need(ident not in seen, 'duplicate stock finding')
         seen.add(ident)
         if ident not in expected:
-            need(wrapper['state'] == 'open', 'unrelated historical stock finding')
+            need(wrapper['state'] == 'open' and (not observable or wrapper['url'] not in by_source),
+                 'unrelated historical stock finding')
             opened.append(wrapper)
             continue
         before, normalized = expected[ident]
         detail = wrapper['finding']
         # Stock fetches thread nodes before posting. The first post has only the REST comment ID.
-        stock_retained_identity(wrapper, before)
+        stock_retained_identity(wrapper, before, observable=observable)
         if observable and wrapper['state'] == detail['state'] == 'open':
             need(normalized not in verified and detail.get('fixedIn') is None
                  and detail.get('pendingThreadAction') is None, 'open predecessor contradicts verified resolution')
@@ -156,8 +223,12 @@ def evaluate(git, *, binding, producer, summary, reviews, inline, files, brief_t
 
     def source(at, name):
         oid = scope['source_catalog'][at].get(name)
-        need(oid is not None, 'exact source context is absent or not a regular file')
-        return fetch(oid)
+        if oid is None:
+            raise CitationSourceUnavailable('exact source context is absent or not a regular file')
+        try:
+            return fetch(oid)
+        except (GitUnavailable, UnsupportedScope) as error:
+            raise CitationSourceUnavailable(str(error)) from error
 
     need(all(policy['severity_maps']['factory'].get(label, {}).get(meaning) == label
              for label, meaning in PRIORITY.items()), 'native policy does not preserve review priorities')
@@ -214,7 +285,8 @@ def evaluate(git, *, binding, producer, summary, reviews, inline, files, brief_t
         known = {row['finding_sha256'] for row in retained['open_blockers']}
         retained['provisional_blockers'] = [row for row in result['open_blockers'] if row['finding_sha256'] not in known]
         if retained['outcome'] == 'incomplete':
-            retained['reason'] = 'terminal run or final publication collection is unverified'
+            retained['reason'] = next((g for g in projected['coverage']['limitations'] if g in PUBLIC_SOURCE_GAPS),
+                                      'terminal run or final publication collection is unverified')
         result = retained
     result['p3_history'] = result.pop('p3')
     return result
