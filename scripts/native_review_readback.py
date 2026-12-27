@@ -1,9 +1,8 @@
 """Shared read-side review decision; no provider call, persistence, or delivery."""
-import re
 from functools import lru_cache
 from subprocess import SubprocessError
 
-from native_review_publication import PRIORITY, body, marker, project
+from native_review_publication import PRIORITY, body, marker, project, stock_retained_identity, stock_terminal
 from native_review_scope import ScopeError, UnsupportedScope, blob, discover, need
 import review_evidence as evidence
 
@@ -46,17 +45,8 @@ def prior_threads(producer, history, tip, binding):
     return result
 
 
-def immutable_stock_fields(wrapper):
-    # Python equality treats JSON integers, floats and booleans with equal values alike.
-    return evidence.canonical([
-        {k: v for k, v in wrapper.items() if k not in ('state', 'finding', 'threadId')},
-        {k: v for k, v in wrapper['finding'].items()
-         if k not in ('state', 'fixedIn', 'isNew', 'pendingThreadAction')},
-    ])
-
-
 def stock_history(state, origin, *, binding, producer, summary, history, active, fixes):
-    """Recognize only the designated preceding publication's resolved wrappers."""
+    """Reconcile the designated original publication with its normalized history."""
     need(bool(history), 'missing retained stock predecessor')
     row = evidence.parse_json(history[-1], max_bytes=evidence.MAX_RECORD_BYTES)
     data = row['evidence']
@@ -66,13 +56,17 @@ def stock_history(state, origin, *, binding, producer, summary, history, active,
     prior, = producer['sticky_update']['previous']
     raw = body(prior)
     lines = [line for line in raw.splitlines() if line.strip()]
+    observable = producer.get('coverage_format') == 'public-citations/v1'
+    if observable:
+        stock_terminal(prior, old)
     keys = ('repository', 'repository_id', 'pr', 'pr_node_id', 'provider', 'workflow_ref')
     need(row['outcome'] == 'blocked' and evidence._complete(data)
          and all(old[k] == binding[k] for k in keys)
          and old['workflow_sha'] == old['base_sha'] and old['run_attempt'] == 1
          and old['run_id'] != binding['run_id'] and old['attempt_id'] != binding['attempt_id']
          and h != previous and state['reviewed'] == [previous, h]
-         and lines[-1] == f"<!-- droid-review-completed:v1 head={previous} run={old['run_id']} attempt=1 -->"
+         and (observable or lines[-1] ==
+              f"<!-- droid-review-completed:v1 head={previous} run={old['run_id']} attempt=1 -->")
          and data['source_ref'] == prior['html_url'] == summary['html_url']
          and publication['summary_id'] == prior['id'] and publication['created_at'] == prior['created_at']
          and publication['updated_at'] == origin['updated_at']
@@ -81,7 +75,7 @@ def stock_history(state, origin, *, binding, producer, summary, history, active,
          and evidence._time(data['completed_at']) <= evidence._time(origin['observed_at']),
          'stock predecessor differs from the designated retained publication')
     old_state = marker(lines[1], 'droid-review-state:v1')
-    need(old_state['base'] == old['base_sha'] and type(old_state['findings']) is list
+    need(old_state['head'] == previous and old_state['base'] == old['base_sha'] and type(old_state['findings']) is list
          and 0 < len(old_state['findings']) == len(row['findings']) <= evidence.MAX_REPORT_ROWS,
          'unaccounted predecessor findings')
     by_source = {finding['source_ref']: finding for finding in row['findings']}
@@ -96,7 +90,8 @@ def stock_history(state, origin, *, binding, producer, summary, history, active,
         expected[wrapper['id']] = wrapper, ident
         matched.add(ident)
     verified = {fix['id']: fix for fix in fixes}
-    need(len(verified) == len(fixes) and matched == verified.keys(), 'stock resolutions are unverified')
+    need(len(verified) == len(fixes) and (verified.keys() <= matched if observable else matched == verified.keys()),
+         'stock resolutions are unverified')
     opened = []
     seen = set()
     for wrapper in state['findings']:
@@ -108,19 +103,21 @@ def stock_history(state, origin, *, binding, producer, summary, history, active,
             opened.append(wrapper)
             continue
         before, normalized = expected[ident]
-        fix = verified[normalized]
-        evidence._resolution(fix)
         detail = wrapper['finding']
         # Stock fetches thread nodes before posting. The first post has only the REST comment ID.
-        node = wrapper.get('threadId')
+        stock_retained_identity(wrapper, before)
+        if observable and wrapper['state'] == detail['state'] == 'open':
+            need(normalized not in verified and detail.get('fixedIn') is None
+                 and detail.get('pendingThreadAction') is None, 'open predecessor contradicts verified resolution')
+            continue
+        fix = verified[normalized]
+        evidence._resolution(fix)
         need(fix['head_sha'] == h and fix['prior_sha256'] == active[normalized]['finding_sha256']
              and wrapper['state'] == detail['state'] == 'resolved' and detail['fixedIn'] == h
-             and detail.get('isNew', False) is False and detail.get('pendingThreadAction') is None
-             and type(node) is str and re.fullmatch(r'[A-Za-z0-9+/_-]{1,126}={0,2}', node)
-             and ('threadId' not in before or before['threadId'] == node)
-             and immutable_stock_fields(wrapper) == immutable_stock_fields(before),
-             'resolved stock finding differs from retained evidence or verified fix')
-    need(expected.keys() <= seen, 'missing resolved stock finding')
+             and detail.get('pendingThreadAction') in ((None, 'resolve') if observable else (None,)),
+             'resolved stock finding lacks independent verification')
+    must_see = {ident for ident, (_, normal) in expected.items() if normal in verified} if observable else expected.keys()
+    need(must_see <= seen, 'missing resolved stock finding')
     return opened
 
 

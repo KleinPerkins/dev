@@ -3,12 +3,13 @@ from collections import Counter
 import re
 
 import review_evidence as E
-from native_review_diff import loci
+from native_review_diff import git_lines, loci
 from native_review_material import CLEAN_VERDICT, assess, brief, covers_changes, material_request
 from native_review_scope import need, path
 
 
 ACTION_SHA = '035954f0d86a72304d87a75a8625aa34699e1274'
+OBSERVABLE_FALLBACK_SCAN = 'no-known-fallback-signal'
 SUMMARY = '<!-- droid-review-summary:v1 -->'
 COMPLETION = re.compile(r'<!-- droid-review-completed:v1 head=([0-9a-f]{40}) run=[1-9][0-9]* attempt=1 -->')
 INLINE_OWNER = '<!-- factory-pr-inline-comment: run-type=droid-review -->'
@@ -41,6 +42,22 @@ def body(row):
     return value
 
 
+def stock_terminal(summary, binding):
+    """Keep the original stock body intact; select only its uniquely attributed terminal rendering."""
+    raw = body(summary)
+    lines = [line for line in raw.splitlines() if line.strip()]
+    expected = (f"<!-- droid-review-completed:v1 head={binding['head_sha']} "
+                f"run={binding['run_id']} attempt={binding['run_attempt']} -->")
+    need(len(lines) >= 5 and lines[0] == SUMMARY and lines[-1] == expected
+         and len(re.findall(r'droid-review-(?:active|completed):', raw, re.I)) == 1, 'wrong stock terminal marker')
+    return lines
+
+
+def stock_stale_parent(previous, head):
+    return (f'<!-- droid-review:v1 head={previous} stale -->\n\n'
+            f'<sub>Superseded by the review of `{head[:7]}`.</sub>')
+
+
 def exact_actor(row, actor):
     user = row.get('user')
     return (type(user) is dict and type(user.get('id')) is int
@@ -52,6 +69,16 @@ def index(rows):
          and all(type(row) is dict and E._positive(row.get('id')) for row in rows)
          and len({row['id'] for row in rows}) == len(rows), 'bounded unique publication rows required')
     return {row['id']: row for row in rows}
+
+
+def stock_inline_content(row, detail, head):
+    lines = [line for line in body(row).splitlines() if line.strip()]
+    need(len(lines) == 4 and lines[-1] == INLINE_OWNER, 'unsupported stock inline layout')
+    m = marker(lines[2], 'droid-finding:v1')
+    need(m == {'id': detail['id'], 'sev': detail['severity'], 'cat': detail['category'],
+               'head': head, 'title': detail['title']}
+         and lines[0] == f"`{detail['severity']}` **{rendered(detail['title'])}**"
+         and lines[1] == rendered(detail['body']), 'stock inline content disagrees with its structured finding')
 
 
 def _finding(wrapped, inline, parent, sticky, h, trigger, actor, patches, begin, end, source_catalog):
@@ -88,13 +115,7 @@ def _finding(wrapped, inline, parent, sticky, h, trigger, actor, patches, begin,
          and wrapped['commentId'] == detail['threadId'] == row['id']
          and wrapped['url'] == detail['threadUrl'] == row['html_url'] == url,
          'finding does not belong to the exact current publication and changed locus')
-    lines = [line for line in body(row).splitlines() if line.strip()]
-    need(len(lines) == 4 and lines[-1] == INLINE_OWNER, 'unsupported stock inline layout')
-    m = marker(lines[2], 'droid-finding:v1')
-    need(m == {'id': detail['id'], 'sev': detail['severity'], 'cat': detail['category'],
-               'head': h, 'title': detail['title']}
-         and lines[0] == f"`{detail['severity']}` **{rendered(detail['title'])}**"
-         and lines[1] == rendered(detail['body']), 'stock inline content disagrees with its structured finding')
+    stock_inline_content(row, detail, h)
     anchor = source_catalog['base' if side == 'LEFT' else 'head'].get(part)
     need(E._hex(anchor, 40), 'missing immutable finding blob')
     need(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', detail['id']), 'unsupported stock finding ID')
@@ -174,7 +195,7 @@ def success_observation(terminal, binding, end, checked_at):
     return {key: terminal[key] for key in fields}
 
 
-def sticky_origin(witness, binding, summary, actor, begin, posted, marker_end):
+def sticky_origin(witness, binding, summary, actor, begin, posted, marker_end, observable=False):
     need(type(witness) is dict and witness.keys() == {'binding', 'observed_before', 'previous', 'current'},
          'missing independently observed sticky selection')
     E._binding(witness['binding'])
@@ -194,11 +215,19 @@ def sticky_origin(witness, binding, summary, actor, begin, posted, marker_end):
     original = body(prior)
     lines = [line for line in original.splitlines() if line.strip()]
     end = COMPLETION.fullmatch(lines[-1]) if len(lines) >= 4 else None
-    need(end is not None and lines[0] == SUMMARY and lines[-1] != marker_end
-         and sum(COMPLETION.fullmatch(line) is not None for line in lines) == 1,
-         'previous sticky publication is not independently distinguishable')
+    if not observable:
+        need(end is not None and lines[0] == SUMMARY and lines[-1] != marker_end
+             and sum(COMPLETION.fullmatch(line) is not None for line in lines) == 1,
+             'previous sticky publication is not independently distinguishable')
     state = marker(lines[1], 'droid-review-state:v1')
-    need(state.get('head') == end[1] and state.get('reviewed') == [end[1]] and E._hex(state.get('base'), 40),
+    earlier = state.get('head') if observable else end[1]
+    if observable:
+        need(len(lines) >= 5 and lines[0] == SUMMARY and end is not None and end[1] == earlier
+             and lines[-1] != marker_end
+             and len(re.findall(r'droid-review-(?:active|completed):', original, re.I)) == 1,
+             'previous stock terminal marker differs')
+    need(E._hex(earlier, 40) and (not observable or earlier != binding['head_sha']) and state.get('reviewed') == [earlier]
+         and E._hex(state.get('base'), 40),
          'previous sticky state disagrees with its completion')
     return {'body_sha256': E.digest(original.encode()), 'updated_at': prior['updated_at'],
             'observed_at': witness['observed_before']}
@@ -292,6 +321,183 @@ def selected_threads(selection, binding, begin, parents, comments, prior_history
             {key: comments[key] for key in current[1] & comments.keys()}, gaps)
 
 
+def citation_sentence(material):
+    return ' '.join(
+        f"Reviewed {criterion}: " + ', '.join(f"{row['path']}:{row['line']}" for row in material
+                                               if row['criterion'] == criterion) + '.'
+        for criterion in dict.fromkeys(row['criterion'] for row in material))
+
+
+def immutable_stock_fields(wrapper):
+    # Python equality treats JSON integers, floats and booleans with equal values alike.
+    return E.canonical([
+        {k: v for k, v in wrapper.items() if k not in ('state', 'finding', 'threadId')},
+        {k: v for k, v in wrapper['finding'].items()
+         if k not in ('state', 'fixedIn', 'isNew', 'pendingThreadAction')},
+    ])
+
+
+def stock_retained_identity(wrapper, before):
+    node = wrapper.get('threadId')
+    need(wrapper['finding'].get('isNew', False) is False
+         and type(node) is str and re.fullmatch(r'[A-Za-z0-9+/_-]{1,126}={0,2}', node)
+         and ('threadId' not in before or before['threadId'] == node)
+         and immutable_stock_fields(wrapper) == immutable_stock_fields(before),
+         'stock finding differs from retained evidence')
+
+
+def stock_rows(state):
+    rows = state['findings']
+    need(type(rows) is list and len(rows) <= E.MAX_REPORT_ROWS, 'invalid stock findings')
+    result = {}
+    for wrapper in rows:
+        ident, detail = wrapper['id'], wrapper['finding']
+        need(type(ident) is str and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', ident)
+             and ident not in result and detail['id'] == ident
+             and wrapper['state'] == detail['state']
+             and wrapper['sev'] == detail['severity'] in PRIORITY, 'ambiguous stock finding')
+        result[ident] = wrapper
+    return result
+
+
+def observable_open(state, binding, prior_state):
+    """Separate new threads from retained findings in independently acquired sticky states."""
+    h, base = binding['head_sha'], binding['base_sha']
+    reviewed = [h]
+    prior = {}
+    if prior_state is not None:
+        old = prior_state['head']
+        need(old != h and prior_state['base'] == base and prior_state['reviewed'] == [old],
+             'invalid stock predecessor')
+        reviewed.insert(0, old)
+        prior = stock_rows(prior_state)
+    need(state['head'] == h and state['base'] == base and state['reviewed'] == reviewed,
+         'stock publication lacks its exact reviewed history')
+    fresh, retained = {}, {}
+    for ident, wrapper in stock_rows(state).items():
+        detail = wrapper['finding']
+        if ident in prior:
+            need(prior[ident]['state'] == 'open', 'predecessor finding was not open')
+            stock_retained_identity(wrapper, prior[ident])
+            if wrapper['state'] == 'open':
+                need(detail.get('isNew') is False and detail.get('fixedIn') is None
+                     and detail.get('pendingThreadAction') is None, 'invalid open predecessor')
+                retained[ident] = wrapper
+            else:
+                need(wrapper['state'] == 'resolved', 'unexpected predecessor state')
+        else:
+            need(wrapper['state'] == 'open' and detail.get('isNew') is True, 'unattributed stock finding')
+            fresh[ident] = wrapper
+    return fresh, retained
+
+
+def observable_inline(fresh, reviews, inline, binding, actor):
+    """Join each genuinely new stock ID to exactly one current parent and inline locus."""
+    h = binding['head_sha']
+    pr_url = f"https://github.com/{binding['repository']}/pull/{binding['pr']}"
+    parents, comments = index(reviews), index(inline)
+    used = set()
+    for wrapper in fresh.values():
+        detail = wrapper['finding']
+        row = comments.pop(wrapper['thread'], None)
+        need(row is not None, 'missing exact new stock inline')
+        ident = row['id']
+        parent_id = row['pull_request_review_id']
+        parent = parents.get(parent_id)
+        need(parent is not None and exact_actor(row, actor) and exact_actor(parent, actor)
+             and row['original_commit_id'] == row['commit_id'] == parent['commit_id'] == h
+             and row['path'] == detail['path'] and row['side'] == detail['side']
+             and E._positive(row['line']) and row['original_line'] == row['line'] == detail['line']
+             and wrapper['commentId'] == detail['threadId'] == ident
+             and wrapper['url'] == detail['threadUrl'] == row['html_url'] == f'{pr_url}#discussion_r{ident}',
+             'new stock inline identity or locus differs')
+        stock_inline_content(row, detail, h)
+        used.add(parent_id)
+    need(not comments and parents.keys() == used, 'unaccounted new stock parent or inline')
+
+
+def observable_pass_pair(raw_pair, binding, assessment, material, *, max_bytes, fresh, retained):
+    """Compare transient stock pass files to the original public assessment and findings."""
+    values = [E.parse_json(raw, max_bytes=max_bytes) for raw in raw_pair]
+    candidate, validator = values
+    rows, decisions = candidate['comments'], validator['results']
+    need(type(rows) is type(decisions) is list and len(rows) == len(decisions) <= E.MAX_REPORT_ROWS
+         and validator['reviewSummary']['filesSkipped'] == [], 'skipped or incomplete passes')
+    identity = [r['id'] for r in rows]
+    need(all(type(value) is str for value in identity) and len(set(identity)) == len(identity), 'duplicate candidate')
+    expected = rendered(citation_sentence(material))
+    need(rendered(candidate['reviewSummary']['body']) == expected, 'candidate reports missing or different material')
+    assessed = rendered(validator['reviewSummary']['body'])
+    need(assessed == expected and assessment in (assessed, f"No issues found in `{binding['head_sha'][:7]}`. {assessed}"),
+         'validator assessment differs from publication')
+    need(not candidate.get('reviewSummary', {}).get('filesSkipped'), 'candidate-side skipped scope')
+    remaining = dict(fresh)
+    approved = 0
+    for row, choice in zip(rows, decisions, strict=True):
+        need(choice['status'] in ('approved', 'rejected'), 'invalid validator decision')
+        approved += int(choice['status'] == 'approved')
+        item = choice['comment' if choice['status'] == 'approved' else 'candidate']
+        need(all(row[k] == item[k] for k in ('path', 'line', 'side', 'commit_id'))
+             and item.get('id', row['id']) == row['id']
+             and row['commit_id'] == binding['head_sha'], 'candidate/decision mismatch')
+        if choice['status'] == 'approved':
+            wrapper = remaining.pop(item['id'], None) or retained.get(item['id'])
+            need(wrapper is not None, 'approval is not an open stock finding')
+            fields = ('path', 'line', 'side', 'title', 'body', 'category', 'severity', 'why', 'verification')
+            need(E.canonical([item[k] for k in fields]) == E.canonical([wrapper['finding'][k] for k in fields]),
+                 'published finding differs')
+        else:
+            need(type(choice['reason']) is str and choice['reason'].strip(), 'missing rejection reason')
+    need(not remaining, 'extra published finding')
+    result = {}
+    for data, phase, time in zip(values, ('candidates', 'validator'), ('generatedAt', 'validatedAt')):
+        meta = data['meta']
+        need(type(data['version']) is int and data['version'] == 1
+             and (meta['repo'], meta['prNumber'], meta['headSha'], meta['baseRef']) ==
+             (binding['repository'], binding['pr'], binding['head_sha'], 'main'), 'foreign pass')
+        E._time(meta[time])
+        result[phase] = meta[time]
+    return dict(result, count=len(rows), approved=approved, fresh=len(fresh))
+
+
+def observable_coverage(visible, lead, material, source, opened, resolved):
+    """Match stock sections enabled by the protected profile, including attributed retained findings."""
+    def title(row):
+        value = ' '.join(row['title'].split()).rstrip('.').strip()
+        return rendered(value if len(value) <= 70 else value[:69] + '…')
+
+    def link(row, compact=False):
+        return ('- ' + ('' if compact else f"`{row['severity']}` ")
+                + f"[{title(row)}]({row['threadUrl']})" + (' · New' if not compact and row.get('isNew') else ''))
+
+    sentence = rendered(citation_sentence(material))
+    expected = [CLEAN_VERDICT, f'{lead} {sentence}']
+    if opened:
+        counts = Counter(row['severity'] for row in opened)
+        compact = len(counts) == 1 and all(row.get('isNew') is not False for row in opened)
+        n = len(opened)
+        expected = ['### 🟡 Changes recommended', sentence,
+                    f"**{n} open finding{'s' if n != 1 else ''}**" +
+                    ''.join(f' · `{level}: {counts[level]}`' for level in PRIORITY if counts[level])]
+        expected.extend(link(row, compact) for row in opened)
+        old = [row for row in opened if row.get('isNew') is False]
+        if old:
+            expected += ['<details>', '<summary>Still open from earlier reviews</summary>',
+                         *(link(row) for row in old), '</details>']
+    if resolved:
+        expected += ['<details>', f'<summary><strong>{len(resolved)} resolved since last review</strong></summary>',
+                     *(f"- ~~{title(row)}~~ · fixed in `{row['fixedIn'][:7]}`" for row in resolved), '</details>']
+    if opened:
+        expected.append('<sub>Reply to a finding with a question, or comment `@droid fix` to apply valid fixes.</sub>')
+    if visible != expected:
+        return ['Missing or contradictory public scope assessment.'], []
+    for row in material:
+        content = git_lines(source(row['at'], row['path']))
+        need(row['line'] <= len(content) and content[row['line']-1].strip() == row['source_line'],
+             'selected citation differs from immutable Git')
+    return [], [dict(row, status='public-citation') for row in material]
+
+
 def project(*, binding, scope, producer, summary, reviews, inline, files, brief_text, material, source, requested,
             verified_resolutions=(), prior_history=None, attempt_observation_at=None, stock_history=None):
     """`producer`, `binding`, and `scope` must come from protected independent readers.
@@ -329,16 +535,20 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
          and type(producer.get('publisher_id')) is int and producer['publisher_id'] > 0,
          'producer or scope is not bound to the exact protected assignment')
     actor = producer['publisher_id']
+    observable = producer.get('coverage_format') == 'public-citations/v1'
     marker_end = f"<!-- droid-review-completed:v1 head={h} run={binding['run_id']} attempt=1 -->"
     lines = [line for line in body(summary).splitlines() if line.strip()]
+    if observable:
+        lines = stock_terminal(summary, binding)
+        need(producer.get('fallback_scan') == OBSERVABLE_FALLBACK_SCAN, 'original fallback scan is unverified')
     begin, end = E._time(producer['started_at']), E._time(producer['completed_at'])
     posted, updated = E._time(summary['created_at']), E._time(summary['updated_at'])
     need(E._positive(summary.get('id')) and exact_actor(summary, actor)
          and summary['issue_url'] == f'{api}/issues/{pr}'
          and summary['html_url'] == f"{pr_url}#issuecomment-{summary['id']}"
          and posted <= updated and begin <= updated <= end and len(lines) >= 4
-         and lines[0] == SUMMARY and lines[-1] == marker_end
-         and sum(COMPLETION.fullmatch(line) is not None for line in lines) == 1,
+         and lines[0] == SUMMARY
+         and lines[-1] == marker_end and sum(COMPLETION.fullmatch(line) is not None for line in lines) == 1,
          'summary is not the exact current producer publication')
     state = marker(lines[1], 'droid-review-state:v1')
     need(state.get('head') == h and state.get('base') == b
@@ -346,11 +556,13 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
          'stock structured state is stale or malformed')
     origin = None
     if posted < begin:
-        origin = sticky_origin(producer.get('sticky_update'), binding, summary, actor, begin, posted, marker_end)
+        origin = sticky_origin(producer.get('sticky_update'), binding, summary, actor, begin, posted, marker_end,
+                               observable)
     else:
         need('sticky_update' not in producer, 'new publication contradicts independently observed sticky selection')
     open_rows = state['findings']
-    if state.get('reviewed') != [h] or (attempt_observation_at is not None and verified_resolutions):
+    if state.get('reviewed') != [h] or (observable and origin is not None) or (
+            attempt_observation_at is not None and verified_resolutions):
         need(origin is not None and stock_history is not None, 'retained stock history is unverified')
         open_rows = stock_history(state, origin)
     inventory_set = set(inventory)
@@ -423,7 +635,7 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
     clean = bool(len(visible) > 1 and visible[0] == CLEAN_VERDICT
                  and (visible[1] == lead or visible[1].startswith(lead + ' '))
                  and visible.count(CLEAN_VERDICT) == 1 and not any(line in VERDICTS for line in visible))
-    if open_rows:
+    if not observable and open_rows:
         severity = Counter(row['source_label'] for row in findings)
         if visible[:1] == [BLOCKING_VERDICT] and not any(severity[level] for level in ('P0', 'P1', 'P2')):
             gaps.append('The blocking summary has no attributable blocking finding.')
@@ -435,7 +647,7 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
                 or any(line == CLEAN_VERDICT or line == lead or line.startswith(lead + ' ') for line in visible)
                 or set(links) != expected_links or len(links) != len(expected_links) or counts != [expected_count]):
             gaps.append('Visible findings do not match the selected inline findings.')
-    elif not clean or links or counts:
+    elif not observable and (not clean or links or counts):
         gaps.append('Explicit current-head clean assessment is missing.')
     if set(parents) != set(parent_claims) or len(comments) != len(findings):
         unsettled = True
@@ -451,8 +663,13 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
             unsettled = True
             raise
 
-    material_gaps, notes = assess(accepted_citations, '\n'.join(prose), material_source,
-                                  clean_lead=lead if clean and not open_rows else None)
+    if observable:
+        resolved = [row['finding'] for row in state['findings'] if row.get('state') == 'resolved']
+        opened = [row['finding'] for row in state['findings'] if row.get('state') == 'open']
+        material_gaps, notes = observable_coverage(visible, lead, material, material_source, opened, resolved)
+    else:
+        material_gaps, notes = assess(accepted_citations, '\n'.join(prose), material_source,
+                                      clean_lead=lead if clean and not open_rows else None)
     if not covers_changes(notes, manifest, patches):
         gaps.append('Published context lacks an exact changed locus or pure-rename destination citation, '
                     'or the change includes unsupported Git mode metadata.')
@@ -472,6 +689,7 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
         requested=requested, observed=producer.get('observed', []), findings=findings,
         resolutions=[] if gaps else list(verified_resolutions),
         extensions={'publication': {'summary_id': summary['id'], 'body_sha256': E.digest(body(summary).encode()),
+                                    **({'fallback_scan': OBSERVABLE_FALLBACK_SCAN} if observable else {}),
                                     'created_at': summary['created_at'], 'updated_at': summary['updated_at'],
                                     'final_observation_sha256': finalized,
                                     'diff_sha256': scope['diff_sha256'], 'configured_scope_sha256': configured,
