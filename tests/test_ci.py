@@ -20,11 +20,19 @@ def policy_fixture(root):
         for name in s['tests']:
             p=root/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text('# fixture source only\n')
     return ci.policy(root)
+
+def temporary_policy_root(test):
+    temp=tempfile.TemporaryDirectory()
+    test.addCleanup(temp.cleanup)
+    # macOS can put TMPDIR under /var, an alias for /private/var.
+    # Resolve the fixture root without relaxing the verifier's symlink checks.
+    return Path(temp.name).resolve(strict=True)
+
 def evidence(c,m,h):
     return {s['id']:{'result':'success','outputs':{'receipt':json.dumps({'schema':'dev-ci-shard/v1','shard':s['id'],'identity':ci.identity(ENV),'result':'success','measurement':{'commands':[x['id'] for x in c['commands'][s['id']]]+s['tests'],'tests':s['tests'],'case_count':2,'case_ids_sha256':'a'*64,'skips':[],'host_not_qualified':[],'logs_sha256':'b'*64,'contract_sha256':h}})}} for s in m['shards']}
 class Receipts(unittest.TestCase):
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.root=Path(self.temp.name);self.policy=policy_fixture(self.root)
+        self.root=temporary_policy_root(self);self.policy=policy_fixture(self.root)
         self.patcher=patch.object(ci,'policy',return_value=self.policy);self.patcher.start();self.addCleanup(self.patcher.stop)
     def test_exact_union_passes(self):ci.validate_aggregate(evidence(*self.policy),ci.identity(ENV))
     def test_native_aggregate_round_trip_through_shared_verifier(self):
@@ -251,7 +259,7 @@ class IdentityAndBounds(unittest.TestCase):
         self.assertIn('x'*15000,str(error.exception))
 class Inventory(unittest.TestCase):
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.root=Path(self.temp.name);policy_fixture(self.root)
+        self.root=temporary_policy_root(self);policy_fixture(self.root)
     def modify(self,path,change):
         p=self.root/path;v=json.loads(p.read_text());change(v);p.write_text(json.dumps(v))
     def test_baseline_97_plus_new_unique_test_inventory(self):

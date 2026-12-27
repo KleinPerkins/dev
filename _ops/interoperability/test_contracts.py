@@ -437,13 +437,17 @@ class OriginalSourceContinuity(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, 'redirection'):
                             sources.verify_checkout(root, owner)
                     self.assertEqual((runtime.read_bytes(), runtime.stat().st_mode), initial)
-                # Python3.12 resolve() reports a cyclic external override as
-                # RuntimeError; refuse through the same public error channel.
+                # Non-strict resolve() raises on the cycle in Python 3.12 and
+                # leaves an unresolved path in 3.13. Both must refuse it.
                 cycle = root.parent / (root.name + '-cyclic-environment')
                 try:
                     cycle.symlink_to(cycle)
                     with mock.patch.dict(os.environ, {'UV_PROJECT_ENVIRONMENT': str(cycle)}):
-                        with self.assertRaisesRegex(ValueError, 'verification unavailable; source preserved'):
+                        with self.assertRaisesRegex(
+                            ValueError,
+                            r'\A(?:original source verification unavailable; source preserved|'
+                            r'uv project/environment redirection refused; runtime preserved)\Z',
+                        ):
                             sources.verify_checkout(root, owner)
                     self.assertTrue(cycle.is_symlink())
                     self.assertEqual((runtime.read_bytes(), runtime.stat().st_mode), initial)
