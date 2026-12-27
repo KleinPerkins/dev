@@ -16,7 +16,7 @@
     },
     {
       "path": "scripts/native_review_publication.py",
-      "sha256": "a36c2e2c5039eb01ca6ca9c492739d47f9ea7b06f2a1b112c79a3c7401f49327"
+      "sha256": "0567ebe3a96518d3abbbadf3b03484300b5837664d05f1b4e3ba0ea8ff2a452d"
     },
     {
       "path": "scripts/native_review_readback.py",

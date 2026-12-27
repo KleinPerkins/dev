@@ -666,11 +666,12 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
     if observable:
         current_inline, locations = observable_inline_rows(inline, h)
         need(origin is not None or not locations, 'unexpected historical inline locations')
-    open_rows = state['findings']
     if state.get('reviewed') != [h] or (observable and origin is not None) or (
             attempt_observation_at is not None and verified_resolutions):
         need(origin is not None and stock_history is not None, 'retained stock history is unverified')
         open_rows = stock_history(state, origin, locations) if observable else stock_history(state, origin)
+    else:
+        open_rows = stock_rows(state).values()
     inventory_set = set(inventory)
     need(len(files) == len(inventory_set) == len(inventory)
          and {row['filename'] for row in files} == inventory_set, 'publication file inventory differs')
