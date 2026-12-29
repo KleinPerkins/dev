@@ -30,6 +30,11 @@ legacy = load('local_review')
 creation = load('create_review_pr')
 require = contract.require
 MAX_INPUT = 2 * 1024 * 1024
+ORDINARY_CONTEXT = ('\nIn context, a row with exactly "base" (text) and "shared_blob": true supplies that same '
+                    'regular-file text and mode at BOTH revisions; it is not a deletion. All other context rows '
+                    'supply only their explicit "base"/"head" sides; a missing side is absent. Do not normalize '
+                    'text or infer identical modes from equal explicit text. Review all supplied evidence; '
+                    'return incomplete coverage if you cannot interpret this format.\n')
 SHARED_CONTEXT = ('\nContext format shared-blob/v1: a context row with exactly "base" (text) and '
                   '"shared_blob": true supplies that same regular-file text and mode at BOTH revisions; '
                   'it is not a deletion. A row with exactly "base" (text) and "head_edge_edit": [p, middle, s] '
@@ -51,14 +56,14 @@ def _edge_edit(base, head):
     return {'base': base, 'head_edge_edit': [prefix, head[prefix:len(head)-suffix], suffix]}
 
 
-def expand_context(context):
+def expand_context(context, *, allow_edge_edits=True):
     require(isinstance(context, dict), 'invalid review context')
     expanded = {}
     for path, row in context.items():
         require(isinstance(row, dict) and row, 'invalid review context row')
         if set(row) == {'base', 'shared_blob'} and row['shared_blob'] is True:
             sides = {'base': row['base'], 'head': row['base']}
-        elif set(row) == {'base', 'head_edge_edit'}:
+        elif allow_edge_edits and set(row) == {'base', 'head_edge_edit'}:
             base, edit = row['base'], row['head_edge_edit']
             require(isinstance(base, str) and isinstance(edit, list) and len(edit) == 3,
                     'invalid review context edge edit')
@@ -175,6 +180,11 @@ def run_child(argv, *, cwd, input_data, timeout, env, on_start, on_chunk=None):
 
 def envelope(packet, instructions, schema):
     return contract.canonical({'instructions': instructions, 'packet': packet, 'response_schema': schema})
+
+
+def ordinary_logical_frame(packet):
+    context = expand_context(packet['context'], allow_edge_edits=False)
+    return envelope(dict(packet, context=context), contract.RUBRIC, contract.REPORT_SCHEMA)
 
 
 def invoke(route, packet, instructions, progress, *, schema=contract.REPORT_SCHEMA):
@@ -301,6 +311,10 @@ def _freeze(repo, name, pr, base, context, *, shared=False):
     ordinary = policy.get('enabled') is True and not any(key.startswith('portable_review_') for key in policy)
     if shared:
         require(name == 'KleinPerkins/dev' and ordinary, 'shared context requires ordinary Dev v2')
+    dedup = shared or (name == 'KleinPerkins/dev' and ordinary)
+    if dedup and not shared:
+        # A nested cwd can hide tracked gitlinks or narrow the diff despite root-relative context.
+        repo = Path(os.fsdecode(git('rev-parse', '--show-toplevel').removesuffix(b'\n')))
     max_input = MAX_INPUT if ordinary and not shared else legacy.MAX_INPUT
     remote = git('remote', 'get-url', 'origin').decode().strip()
     require(remote in (f'git@github.com:{name}.git', f'https://github.com/{name}.git', f'https://github.com/{name}'),
@@ -330,16 +344,16 @@ def _freeze(repo, name, pr, base, context, *, shared=False):
             entry = git('ls-tree', revision, '--', path)
             if entry:
                 require(entry.startswith((b'100644 blob ', b'100755 blob ')), 'context must be a regular file')
-                if shared:
+                if dedup:
                     require(re.fullmatch(rb'100(?:644|755) blob [a-f0-9]{40}\t' + re.escape(path.encode()) + rb'\n',
                                          entry) is not None, 'context must identify one exact regular path')
                     entries[side] = entry
                 revisions[side] = git('show', revision + ':' + path).decode()
         require(bool(revisions), 'context file is absent from both revisions')
-        if shared and entries.get('base') == entries.get('head'):
+        if len(entries) == 2 and entries['base'] == entries['head']:
             require(revisions['base'] == revisions['head'], 'same context blob returned different text')
             revisions = {'base': revisions['base'], 'shared_blob': True}
-        elif (len(entries) == 2 and entries['base'][:6] == entries['head'][:6]
+        elif (shared and len(entries) == 2 and entries['base'][:6] == entries['head'][:6]
               and revisions['base'] != revisions['head']):
             edge = _edge_edit(revisions['base'], revisions['head'])
             if len(contract.canonical(edge)) < len(contract.canonical(revisions)):
@@ -389,6 +403,8 @@ def capture(api, root, repo, name, number, routes, context, *, _shared=None):
             require(set(packet['context']) == set(context), 'incomplete review context')
             expand_context(packet['context'])
             instructions += SHARED_CONTEXT
+        elif context and any('shared_blob' in row for row in packet['context'].values()):
+            instructions += ORDINARY_CONTEXT
         current = packet['tuple']
         check = 'load prior review records'
         prefix = '/repos/' + name

@@ -44,7 +44,7 @@ coverage with zero P0–P2 findings. The runner records each attempt in a privat
 progress file. The App uses the published result to verify the current PR, head,
 base, diff and policy before it approves and merges.
 
-For enabled ordinary portable v2 review, the complete explicit-context JSON
+For enabled ordinary portable v2 review, the complete JSON
 envelope may be up to 2 MiB (2,097,152 UTF-8 bytes), inclusive. Count the full
 diff, supplied context, trusted policy, review history, rubric and response
 schema together. A larger envelope is refused before route dispatch. Do not cut
@@ -85,20 +85,23 @@ python3 -I -B scripts/review_runner.py ready --pr 123
 ```
 
 Use `--context path` to include another tracked text file from the frozen
-revisions when coverage requires it. The CLI still sends each available side
-explicitly. The separate `shared-blob/v1` capture path is not enabled by the
-CLI or by route configuration. Its single qualified ordinary Dev Codex route
-would receive `{ "base": "...", "shared_blob": true }` for an exact same-path
-match of regular-file text, mode and blob. The marker supplies both sides, not
-a deletion. A same-path regular file with changed text and the same mode can
-instead use `{ "base": "...", "head_edge_edit": [p, "middle", s] }` when that
-row uses fewer canonical JSON bytes than explicit sides. The head is the
+revisions when coverage requires it. Enabled ordinary Dev review automatically
+sends one copy as `{ "base": "...", "shared_blob": true }` only for an exact
+same-path match of regular-file text, mode and blob. The marker supplies both
+revisions, not a deletion. Changed text or mode keeps both complete sides
+explicit. Added and deleted paths supply only the applicable side. The runner
+does not normalize text or share content across paths.
+
+The separate `shared-blob/v1` capture path is not enabled by the CLI or by route
+configuration. Only that path can use `{ "base": "...", "head_edge_edit":
+[p, "middle", s] }` for a same-mode changed file when that row uses fewer
+canonical JSON bytes than explicit sides. The head is the
 first `p` Unicode code points of the base, the literal middle, then the last
 `s` base code points (none when `s` is zero), without overlap or normalization.
 Absent and mode-different sides stay explicit, as do changed rows without
 byte savings.
 
-This format needs an independently qualified verifier of the exact route,
+That separate path needs an independently qualified verifier of the exact route,
 attempt, canonical input and returned capture. Unverified interpretation
 cannot produce a witness. An attributed, valid incomplete report still
 preserves adverse findings without admitting the PR. Deliver the producer
