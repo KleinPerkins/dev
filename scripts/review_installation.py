@@ -1,5 +1,5 @@
 """Materialize the ordinary Dev route using owner-selected local Codex paths."""
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import importlib.util
 import os
 from pathlib import Path
@@ -28,55 +28,78 @@ def private_directory(home, *, create=False):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
     trusted = {0, os.getuid()}
     parent = os.open(home, flags)
+    created = fd = None
     try:
         try:
             fd = os.open(DIRECTORY, flags, dir_fd=parent)
         except FileNotFoundError:
             if not create:
                 raise
-            storage.check_acl(parent, trusted, ancestor=True, creating=True)
+            storage.check_acl(parent, trusted, ancestor=True, creating='directory')
             try:
                 os.mkdir(DIRECTORY, mode=0o700, dir_fd=parent)
             except FileExistsError:
                 pass
+            else:
+                created = os.stat(DIRECTORY, dir_fd=parent, follow_symlinks=False)
             fd = os.open(DIRECTORY, flags, dir_fd=parent)
-    finally:
-        os.close(parent)
-    try:
         if not private_mode(os.fstat(fd), stat.S_ISDIR):
             raise Invalid('the reviewer directory must be owner-only')
         storage.check_acl(fd, trusted)
         yield fd
+    except BaseException:
+        if created is not None:
+            # Leave pre-existing directories and concurrent placements alone.
+            with suppress(OSError):
+                if os.path.samestat(created, os.stat(DIRECTORY, dir_fd=parent, follow_symlinks=False)):
+                    os.rmdir(DIRECTORY, dir_fd=parent)
+        raise
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
+        os.close(parent)
 
 
-def read(home):
-    with private_directory(home) as directory:
-        fd = os.open(FILENAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-        with os.fdopen(fd, 'rb') as source:
-            if not private_mode(os.fstat(source.fileno()), stat.S_ISREG):
-                raise Invalid('the reviewer descriptor must be an owner-only regular file')
-            storage.check_acl(source.fileno(), {0, os.getuid()})
-            raw = source.read(MAX_BYTES + 1)
+def read_file(directory, name):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, 'rb') as source:
+        if not private_mode(os.fstat(source.fileno()), stat.S_ISREG):
+            raise Invalid('the reviewer descriptor must be an owner-only regular file')
+        storage.check_acl(source.fileno(), {0, os.getuid()})
+        raw = source.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:
         raise Invalid('the reviewer descriptor is too large')
     return raw
 
 
+def read(home):
+    with private_directory(home) as directory:
+        return read_file(directory, FILENAME)
+
+
 def publish(home, raw):
     with private_directory(home, create=True) as directory:
-        storage.check_acl(directory, {0, os.getuid()}, creating=True)
+        storage.check_acl(directory, {0, os.getuid()}, creating='file')
         temp = '.routes-' + uuid.uuid4().hex
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
         try:
             with os.fdopen(fd, 'wb') as output:
-                if not private_mode(os.fstat(output.fileno()), stat.S_ISREG):
+                info = os.fstat(output.fileno())
+                if not private_mode(info, stat.S_ISREG):
                     raise Invalid('the staged reviewer descriptor must be an owner-only regular file')
                 storage.check_acl(output.fileno(), {0, os.getuid()})
+                if info.st_mode & 0o600 != 0o600:
+                    raise Invalid('the staged reviewer descriptor must allow owner read and write')
                 output.write(raw)
                 output.flush()
                 os.fsync(output.fileno())
+            # The creating write handle can succeed even when inherited ACLs deny a fresh read.
+            try:
+                staged = read_file(directory, temp)
+            except PermissionError as exc:
+                raise Invalid('the staged reviewer descriptor is not readable with its inherited permissions') from exc
+            if staged != raw:
+                raise Invalid('the staged reviewer descriptor changed before publication')
             # Publish complete bytes without replacing a concurrently selected descriptor.
             os.link(temp, FILENAME, src_dir_fd=directory, dst_dir_fd=directory)
         finally:
@@ -104,8 +127,8 @@ def validate(raw, parse_config, expected):
     fixed = {key: val for key, val in route.items() if key not in ('cli', 'profile')}
     if fixed != expected:
         raise Invalid('descriptor is not the single ordinary Dev route; existing selection left unchanged')
-    cli, profile = Path(route['cli']), Path(route['profile'])
-    if not cli.is_file() or not os.access(cli, os.X_OK):
+    cli, profile = route['cli'], Path(route['profile'])
+    if not os.path.isfile(cli) or not os.access(cli, os.X_OK):
         raise Invalid('the selected Codex executable is missing or not executable')
     try:
         info = profile.stat()
