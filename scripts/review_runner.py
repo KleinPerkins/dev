@@ -95,7 +95,11 @@ def private_state(path):
 def config(path):
     require(path.is_file() and path.stat().st_uid == os.getuid()
             and path.stat().st_mode & 0o077 == 0, 'review configuration must be private')
-    value = contract.parse(path.read_bytes())
+    return parse_config(path.read_bytes())
+
+
+def parse_config(raw):
+    value = contract.parse(raw)
     require(isinstance(value, dict) and set(value) == {'scope', 'routes'}
             and value['scope'] == 'personal' and isinstance(value['routes'], list)
             and 0 < len(value['routes']) <= 8, 'invalid Personal review configuration')
@@ -467,17 +471,65 @@ def ready(api, repo, name, number):
                      'baseRefOid': base}, 'readiness changed concurrently or is unconfirmed')
 
 
+def local_configuration(action, config_path, repository, cli=None, profile=None):
+    if config_path is not None and action != 'install-config':
+        if action == 'request':
+            return config(config_path)
+        try:
+            routes = config(config_path)
+            require(all(route['repository_id'] == creation.REPOSITORY_ID for route in routes),
+                    'route is outside Dev')
+        except (OSError, ValueError, RecursionError) as exc:
+            raise contract.Invalid('explicit reviewer descriptor is invalid, inaccessible or outside Dev') from exc
+        print('Explicit reviewer descriptor is valid. Runtime and account are not verified.')
+        return None
+
+    installation = load('review_installation')
+    require(repository == 'KleinPerkins/dev' and config_path is None,
+            'standard reviewer installation is for KleinPerkins/dev only; use --config for an explicit request')
+    try:
+        home = Path.home()
+        if action == 'install-config':
+            installed = installation.install(home, cli, profile, parse_config, contract)
+            print('Installed the Dev reviewer descriptor.' if installed else 'Dev reviewer descriptor unchanged.')
+            return None
+        raw = installation.read(home)
+        _, fixed = installation.template(contract)
+        routes = installation.validate(raw, parse_config, fixed)
+    except FileNotFoundError as exc:
+        raise contract.Invalid('no standard Dev reviewer descriptor; see bootstrap.sh --reviewer install') from exc
+    except installation.Invalid as exc:
+        raise contract.Invalid(str(exc)) from exc
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise contract.Invalid('cannot use the private reviewer location or the selected prerequisites') from exc
+    if action == 'check-config':
+        print('Dev reviewer descriptor and local prerequisites are present. Runtime and account are not verified.')
+        return None
+    return routes
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('request', 'status', 'ready'))
+    parser.add_argument('action', choices=('request', 'status', 'ready', 'check-config', 'install-config'))
     parser.add_argument('--state', type=Path)
     parser.add_argument('--config', type=Path)
+    parser.add_argument('--cli', help='already qualified Codex executable for install-config')
+    parser.add_argument('--profile', help='existing approved Codex profile for install-config')
     parser.add_argument('--repo', type=Path, default=Path.cwd())
     parser.add_argument('--repository', choices=creation.NAME_PHASES, default='KleinPerkins/dev')
     parser.add_argument('--pr', type=int)
     parser.add_argument('--context', action='append', default=[])
     args = parser.parse_args()
     os.umask(0o077)
+    if args.action != 'install-config' and (args.cli is not None or args.profile is not None):
+        parser.error('--cli and --profile are only for install-config')
+    if args.action in ('check-config', 'install-config'):
+        try:
+            local_configuration(args.action, args.config, args.repository, args.cli, args.profile)
+            return 0
+        except contract.Invalid as exc:
+            print(f'Review configuration stopped: {exc}.', file=sys.stderr)
+            return 1
     try:
         if args.action == 'ready':
             require(args.pr and args.pr > 0, 'ready requires a PR number')
@@ -490,14 +542,19 @@ def main():
             path = root / 'progress.jsonl'
             print(path.read_text() if path.exists() else 'No review attempt recorded.')
             return 0
-        require(args.config and args.pr and args.pr > 0, 'request requires review configuration and PR number')
+        require(args.pr and args.pr > 0, 'request requires a PR number')
         with (root / 'lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            result = capture(creation.Github(), root, args.repo, args.repository, args.pr,
-                             config(args.config), args.context)
+            try:
+                routes = local_configuration(args.action, args.config, args.repository)
+            except (ValueError, OSError, RecursionError):
+                status_log(root, stage='preflight_rejected',
+                           reason='Dev could not load the reviewer descriptor. No reviewer was started.')
+                raise
+            result = capture(creation.Github(), root, args.repo, args.repository, args.pr, routes, args.context)
         print(result)
         return 0 if result == 'pass' else 1
-    except (ValueError, TypeError, KeyError, OSError, legacy.CaptureError, subprocess.SubprocessError):
+    except (ValueError, TypeError, KeyError, OSError, RecursionError, legacy.CaptureError, subprocess.SubprocessError):
         print('Review stopped. Check the private progress record and verify the PR, route configuration, and access.',
               file=sys.stderr)
         return 1
