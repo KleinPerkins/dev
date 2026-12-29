@@ -239,6 +239,45 @@ class CaptureOperation(unittest.TestCase):
         self.assertEqual(receipt['synthesis']['binding']['operation_id'], receipt['capture_operation_id'])
         self.assertFalse(receipt['authorizes_upload'])
 
+    def test_portable_malformed_codex_stops_before_second_route(self):
+        _, _, registry, contents, classification, request, frozen, checks = self.inputs()
+        repository_id = registry['repository_id']
+        registry['portable_review'] = 'v2'
+        request = dict(request, repository_id=repository_id)
+        frozen = dict(frozen, request=request)
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.object(b.ci, 'policy', return_value=check_policy()), \
+                patch.object(b, 'freeze', return_value=(frozen, contents)):
+            root = Path(temp)
+            marker = root / 'started'
+            cli = root / 'inert-codex'
+            cli.write_text(
+                '#!' + sys.executable + ' -I\n'
+                'import pathlib, sys\n'
+                'assert sys.stdin.buffer.read()\n'
+                f'pathlib.Path({str(marker)!r}).write_text("first\\n")\n'
+                'pathlib.Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text("{}")\n'
+                'print("not a JSON event")\n'
+            )
+            cli.chmod(0o700)
+            second = f'from pathlib import Path\nwith Path({str(marker)!r}).open("a") as f: f.write("second\\n")\n'
+            routes = [
+                {'kind': 'codex', 'name': 'first', 'repository_id': repository_id, 'timeout': 5,
+                 'cli': str(cli), 'profile': str(root), 'credential_store': 'file'},
+                {'kind': 'agent', 'name': 'second', 'repository_id': repository_id, 'timeout': 5,
+                 'argv': [sys.executable, '-I', '-B', '-c', second]},
+            ]
+            with self.assertRaises(Exception) as stopped:
+                b.portable_capture(ROOT, request, b'policy', b.canonical(registry).encode(), {},
+                                   classification, checks, routes, root)
+            rows = [json.loads(line) for line in (root / 'progress.jsonl').read_text().splitlines()]
+            self.assertEqual(marker.read_text().splitlines(), ['first'])
+            self.assertEqual([(row['route'], row['stage']) for row in rows],
+                             [('first', 'dispatch'), ('first', 'process_started')])
+            self.assertEqual(type(stopped.exception).__name__, 'CaptureError')
+            self.assertNotIsInstance(stopped.exception, b.review.CaptureError)
+            self.assertEqual(str(stopped.exception), 'invalid or truncated event stream')
+
     def test_account_change_and_incomplete_latest_report_refuse(self):
         account=self.inputs()[0];reads=[account,dict(account,email='changed@example.invalid')]
         with self.assertRaises(b.review.CaptureError):self.perform(account_override=lambda *a:reads.pop(0))

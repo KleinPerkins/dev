@@ -206,6 +206,245 @@ class ReviewRunnerTests(unittest.TestCase):
                           contract.RUBRIC, lambda stage: None)
         child.assert_not_called()
 
+    def frozen_ordinary_fixture(self, current, **values):
+        def freeze(*args, on_ordinary=None):
+            if on_ordinary is not None:
+                on_ordinary()
+            return dict(tuple=current, **values), runner.MAX_INPUT
+        return freeze
+
+    def assert_unavailable(self, root, route, failure_code, stages, **measurements):
+        current = target()
+        owner = {'id': runner.creation.OWNER_ID, 'type': 'User'}
+        api = Mock()
+        api.call.return_value = owner
+        route = dict(route, name='inert', repository_id=current['repository_id'])
+        state = root / 'state'
+        state.mkdir(mode=0o700)
+        freeze = (self.frozen_ordinary_fixture(current, fixture='private-input') if failure_code is not None
+                  else lambda *args, **kwargs: ({'tuple': current}, runner.legacy.MAX_INPUT))
+        with patch.object(runner, 'target', return_value=({'user': owner}, current['base_sha'])), \
+             patch.object(runner, '_freeze', side_effect=freeze), \
+             patch.object(runner, 'page_comments', return_value=[]):
+            self.assertEqual(runner.capture(api, state, root, current['repository'], 2, [route], []),
+                             'unavailable')
+        api.call.assert_called_once_with('GET', '/user')
+        log = (state / 'progress.jsonl').read_text()
+        events = [json.loads(line) for line in log.splitlines()]
+        self.assertEqual([row['stage'] for row in events],
+                         ['preflight_started', 'dispatch', *stages,
+                          'failed_to_return_a_usable_report', 'all_review_routes_unavailable'])
+        failure = events[-2]
+        keys = {'at', 'attempt', 'route', 'stage'}
+        if failure_code is not None:
+            keys |= {'failure_code', 'elapsed_ms', 'envelope_bytes', 'last_stage',
+                     'turn_observed', 'usable_result', 'publication_attempted', 'publication_confirmed'}
+            self.assertEqual(failure['last_stage'], (stages or ['dispatch'])[-1])
+            self.assertIs(failure['turn_observed'], 'review_turn_started' in stages)
+            self.assertIs(failure['usable_result'], False)
+            self.assertIs(failure['publication_attempted'], False)
+            self.assertIs(failure['publication_confirmed'], False)
+            self.assertGreater(failure['envelope_bytes'], 0)
+            self.assertGreaterEqual(failure['elapsed_ms'], 0)
+            self.assertEqual({key: failure[key] for key in measurements}, measurements)
+        self.assertEqual(set(failure) - {'exit_status', 'input_bytes', 'output_bytes', 'final_report_bytes'}, keys)
+        if failure_code is None:
+            self.assertEqual(set(failure), keys)
+        self.assertEqual(failure.get('failure_code'), failure_code)
+        self.assertEqual((failure['attempt'], failure['route']), (events[1]['attempt'], 'inert'))
+        self.assertTrue(all('failure_code' not in row for row in events[:-2] + events[-1:]))
+        self.assertNotIn('private-', log)
+        self.assertNotIn(str(root), log)
+        return log
+
+    def inert_codex(self, root, source):
+        cli = root / 'private-child'
+        if source is not None:
+            cli.write_text('#!' + sys.executable + ' -I\n' + source)
+            cli.chmod(0o700)
+        return {'kind': 'codex', 'cli': str(cli), 'profile': str(root / 'private-profile'),
+                'credential_store': 'file', 'timeout': 1}
+
+    def test_unavailable_distinguishes_known_child_failures(self):
+        cases = (
+            (None, 'child_start_failed', [], {}),
+            ("import sys; sys.stderr.write('private-stderr'); sys.exit(7)", 'child_nonzero',
+             ['process_started'], {'exit_status': 7, 'output_bytes': len('private-stderr')}),
+            ("import os; os.write(2, b'private-stderr' + b'x' * (2 * 1024 * 1024))",
+             'output_limit', ['process_started'], {}),
+            ('import time; time.sleep(30)', 'deadline', ['process_started'], {'output_bytes': 0}),
+            ('import os,time; os.close(1); os.close(2); time.sleep(30)', 'deadline', ['process_started'], {}),
+        )
+        for source, code, stages, measurements in cases:
+            with self.subTest(code=code, source=source), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                log = self.assert_unavailable(root, self.inert_codex(root, source), code, stages, **measurements)
+                status = subprocess.run([sys.executable, '-I', '-B', str(SCRIPTS / 'review_runner.py'), 'status',
+                                         '--state', str(root / 'state')], capture_output=True, text=True,
+                                        check=True, timeout=10)
+                self.assertEqual((status.stdout, status.stderr), (log + '\n', ''))
+
+    def test_unavailable_distinguishes_missing_capture_and_report_rejection(self):
+        setup = ("import json,pathlib,sys\n"
+                 "final=pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1])\n")
+        payload = json.dumps({'private-report': 'invalid schema'})
+        events = [{'type': 'thread.started', 'thread_id': 'private-thread'}, {'type': 'turn.started'},
+                  {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': payload}},
+                  {'type': 'turn.completed'}]
+        stream = '\n'.join(json.dumps(row) for row in events)
+        uncompleted = '\n'.join(json.dumps(row) for row in events[:-1])
+        del events[2]['item']['text']
+        missing_text = '\n'.join(json.dumps(row) for row in events)
+        cases = (
+            ('pass', 'final_report_missing', ['process_started']),
+            (setup + "with final.open('wb') as handle: handle.truncate(2 * 1024 * 1024 + 1)",
+             'output_limit', ['process_started']),
+            (setup + f'final.write_text({payload!r}); print("private-invalid-stream")',
+             'invalid_event_stream', ['process_started']),
+            (setup + f'final.write_text({payload!r}); print({missing_text!r})',
+             'invalid_event_stream', ['process_started', 'review_turn_started']),
+            (setup + f'final.write_text({payload!r}); print({uncompleted!r})',
+             'output_incomplete', ['process_started', 'review_turn_started']),
+            (setup + f'final.write_text({payload!r}); print({stream!r})',
+             'report_rejected', ['process_started', 'review_turn_started', 'report_returned']),
+        )
+        for source, code, stages in cases:
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.assert_unavailable(root, self.inert_codex(root, source), code, stages, exit_status=0)
+
+    def test_ordinary_preflight_reports_oversized_envelope_without_dispatch(self):
+        current = target()
+        owner = {'id': runner.creation.OWNER_ID, 'type': 'User'}
+        api = Mock()
+        api.call.return_value = owner
+        size = runner.MAX_INPUT + 1
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(runner, 'target', return_value=({'user': owner}, current['base_sha'])), \
+             patch.object(runner, '_freeze', side_effect=self.frozen_ordinary_fixture(current)), \
+             patch.object(runner, 'page_comments', return_value=[]), \
+             patch.object(runner, 'envelope', return_value=b'x' * size), \
+             patch.object(runner, '_invoke') as invoke:
+            root = Path(tmp)
+            with self.assertRaisesRegex(contract.Invalid, 'review packet exceeds limit'):
+                runner.capture(api, root, root, current['repository'], 2, [], [])
+            invoke.assert_not_called()
+            row = json.loads((root / 'progress.jsonl').read_bytes().splitlines()[-1])
+        self.assertEqual(row['stage'], 'preflight_rejected')
+        self.assertEqual(row['failure_code'], 'preparation_rejected')
+        self.assertEqual(row['envelope_bytes'], size)
+
+    def test_ordinary_publication_does_not_reroll_a_valid_completed_result(self):
+        current = target()
+        owner = {'id': runner.creation.OWNER_ID, 'type': 'User'}
+        routes = [{'name': name, 'repository_id': current['repository_id']} for name in ('first', 'second')]
+        for effect, posted, stage, code in (
+            ('stale', False, 'publication_stopped', 'publication_failed'),
+            ('transport', True, 'publication_stopped', 'publication_unconfirmed'),
+            ('github_command', True, 'publication_stopped', 'publication_unconfirmed'),
+            ('unconfirmed', True, 'publication_stopped', 'publication_unconfirmed'),
+            ('confirmed', True, 'published', None),
+        ):
+            failures = {'transport': OSError('private-transport'),
+                        'github_command': runner.creation.review.CaptureError('private-command')}
+
+            def request(method, path, payload=None):
+                if method == 'GET':
+                    return owner
+                if effect in failures:
+                    raise failures[effect]
+                return {'user': owner, 'body': payload['body'] if effect == 'confirmed' else 'private-ambiguous'}
+
+            api = Mock()
+            api.call.side_effect = request
+            with self.subTest(effect=effect), tempfile.TemporaryDirectory() as tmp, \
+                 patch.object(runner, 'target', return_value=({'user': owner}, current['base_sha'])), \
+                 patch.object(runner, '_freeze', side_effect=self.frozen_ordinary_fixture(current)), \
+                 patch.object(runner, 'page_comments', side_effect=[[], [{}] if effect == 'stale' else []]), \
+                 patch.object(runner, '_invoke', return_value=(report('P2'), b'private-capture')) as invoke:
+                root = Path(tmp)
+                if effect == 'confirmed':
+                    self.assertEqual(runner.capture(api, root, root, current['repository'], 2, routes, []), 'fail')
+                else:
+                    expected = type(failures[effect]) if effect in failures else contract.Invalid
+                    with self.assertRaises(expected) as stopped:
+                        runner.capture(api, root, root, current['repository'], 2, routes, [])
+                    if effect in failures:
+                        self.assertIs(stopped.exception, failures[effect])
+                invoke.assert_called_once()
+                log = (root / 'progress.jsonl').read_text()
+                self.assertNotIn('private-', log)
+                row = json.loads(log.splitlines()[-1])
+                self.assertEqual(row['stage'], stage)
+                self.assertEqual(row.get('failure_code'), code)
+                self.assertEqual(row['last_stage'], 'validated')
+                self.assertIs(row['usable_result'], True)
+                self.assertIs(row['turn_observed'], False)
+                self.assertIs(row['publication_attempted'], posted)
+                self.assertIs(row['publication_confirmed'], stage == 'published')
+                self.assertEqual([call.args[0] for call in api.call.call_args_list],
+                                 ['GET', 'POST'] if posted else ['GET'])
+
+    def test_unavailable_records_only_known_local_and_agent_failure_codes(self):
+        local = {'kind': 'local', 'port': 5123, 'model': 'fixture', 'timeout': 5}
+        opener = Mock()
+        opener.open.side_effect = runner.urllib.error.URLError('private-response-error')
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(runner.urllib.request, 'build_opener', return_value=opener):
+            self.assert_unavailable(Path(tmp), local, 'unknown', ['local_request_started'])
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.read.return_value = b'{"private-invalid-response":true}'
+        opener.open.side_effect = None
+        opener.open.return_value = response
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(runner.urllib.request, 'build_opener', return_value=opener):
+            self.assert_unavailable(Path(tmp), local, 'capture_rejected',
+                                    ['local_request_started', 'service_acknowledged'])
+        response.read.return_value = contract.canonical({'choices': [
+            {'finish_reason': 'length', 'message': {'content': 'private-partial-response'}}]})
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(runner.urllib.request, 'build_opener', return_value=opener):
+            self.assert_unavailable(Path(tmp), local, 'output_incomplete',
+                                    ['local_request_started', 'service_acknowledged'],
+                                    output_bytes=len(response.read.return_value))
+            with self.assertRaisesRegex(contract.Invalid, 'local model did not complete a no-tool report'):
+                runner.invoke(local, {}, contract.RUBRIC, lambda stage: None)
+        agent = {'kind': 'agent', 'argv': [sys.executable, '-c', 'print("private-nonjson-result")'], 'timeout': 5}
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assert_unavailable(Path(tmp), agent, 'capture_rejected', ['process_started'])
+
+    def test_unavailable_leaves_incumbent_cap_journal_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assert_unavailable(root, self.inert_codex(root, 'raise SystemExit(7)'), None,
+                                    ['process_started'])
+
+    def test_unscoped_invoke_preserves_transport_exception_types(self):
+        with self.subTest(boundary='spawn'), tempfile.TemporaryDirectory() as tmp:
+            missing = {'kind': 'agent', 'argv': [str(Path(tmp) / 'absent')], 'timeout': 5}
+            stages = []
+            with self.assertRaises(FileNotFoundError):
+                runner.invoke(missing, {}, contract.RUBRIC, stages.append)
+            self.assertEqual(stages, [])
+
+        agent = {'kind': 'agent', 'argv': [sys.executable, '-I', '-B', '-c', 'print("not json")'], 'timeout': 5}
+        with self.subTest(boundary='agent JSON'), self.assertRaises(json.JSONDecodeError):
+            runner.invoke(agent, {}, contract.RUBRIC, lambda stage: None)
+
+        local = {'kind': 'local', 'port': 5123, 'model': 'fixture', 'timeout': 5}
+        opener = Mock()
+        response = opener.open.return_value
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.read.return_value = b'{}'
+        with self.subTest(boundary='local response'):
+            with patch.object(runner.urllib.request, 'build_opener', return_value=opener), \
+                 self.assertRaises(KeyError) as stopped:
+                runner.invoke(local, {}, contract.RUBRIC, lambda stage: None)
+            self.assertEqual(stopped.exception.args, ('choices',))
+
     def test_local_adapter_uses_loopback_and_requires_completed_output(self):
         route = {'kind': 'local', 'port': 5123, 'model': 'fixture', 'timeout': 5}
         response = Mock()
@@ -237,7 +476,7 @@ class ReviewRunnerTests(unittest.TestCase):
             ([OSError(), OSError()], 'unavailable', 2)]:
             with self.subTest(expected=expected), tempfile.TemporaryDirectory() as tmp, \
                  patch.object(runner, 'target', return_value=({'user': owner}, current['base_sha'])), \
-                 patch.object(runner, '_freeze', side_effect=lambda *args: ({'tuple': current}, 1_048_576)), \
+                 patch.object(runner, '_freeze', side_effect=lambda *args, **kwargs: ({'tuple': current}, 1_048_576)), \
                  patch.object(runner, 'page_comments', return_value=[]), \
                  patch.object(runner, '_invoke', side_effect=attempts) as invoke:
                 self.assertEqual(runner.capture(api, Path(tmp), None, current['repository'], 2, routes, []),
@@ -817,6 +1056,91 @@ for event in (dict(type='thread.started',thread_id='fixture'),dict(type='turn.st
     def frame(self, packet, *, ordinary=False):
         return contract.canonical(dict(packet=packet, instructions=contract.RUBRIC + ('' if ordinary else runner.SHARED_CONTEXT),
                                        response_schema=contract.REPORT_SCHEMA))
+
+    def request_and_status(self, pr, context, *, malformed=False):
+        fixture_state = self.root / 'state'
+        config = self.root / 'explicit.json'
+        marker = self.root / 'unexpected-fallback'
+        fallback = dict(name='fallback', kind='agent', repository_id=self.route['repository_id'],
+                        timeout=5, argv=[sys.executable, '-c', f'open({str(marker)!r}, "w").close()'])
+        config.write_bytes(contract.canonical(dict(scope='personal', routes=[self.route, fallback])))
+        config.chmod(0o600)
+        api = Mock()
+        replies = {
+            '/user': self.owner,
+            '/repos/KleinPerkins/dev': dict(id=self.route['repository_id'], full_name='KleinPerkins/dev',
+                                          private=False, default_branch='main'),
+            '/repos/KleinPerkins/dev/pulls/2': pr,
+            '/repos/KleinPerkins/dev/git/ref/heads/main': {'object': {'sha': pr['base']['sha']}},
+            '/repos/KleinPerkins/dev/issues/2/comments?per_page=100&page=1': [],
+        }
+
+        def reply(method, path):
+            self.assertEqual(method, 'GET')
+            return replies[path]
+
+        api.call.side_effect = reply
+        argv = [str(SCRIPTS / 'review_runner.py'), 'request', '--repo', str(self.repo), '--pr', '2',
+                '--state', str(fixture_state), '--config', str(config), '--context', context]
+        with patch.object(sys, 'argv', argv), patch.object(runner.creation, 'Github', return_value=api):
+            previous_umask = os.umask(0o077)
+            try:
+                if malformed:
+                    with self.assertRaises(AttributeError) as original:
+                        runner.main()
+                    self.assertEqual((original.exception.name, original.exception.obj), ('strip', 7))
+                else:
+                    self.assertEqual(runner.main(), 1)
+            finally:
+                os.umask(previous_umask)
+        self.assertFalse(marker.exists())
+        status = subprocess.run([sys.executable, '-I', '-B', str(SCRIPTS / 'review_runner.py'), 'status',
+                                 '--state', str(fixture_state)], capture_output=True, text=True, check=True, timeout=10)
+        self.assertEqual(status.stderr, '')
+        self.assertNotIn('private-result', status.stdout)
+        self.assertNotIn(str(self.root), status.stdout)
+        return [contract.parse(line) for line in status.stdout.splitlines() if line]
+
+    def test_status_keeps_proven_ordinary_policy_after_real_context_preflight_failure(self):
+        for signed in (True, False):
+            with self.subTest(signed=signed):
+                enrollment = dict(self.ordinary_enrollment, **(self.signing_policy if signed else {}))
+                pr = self.source('fixture', enrollment=enrollment)
+                rows = self.request_and_status(pr, 'not-present')
+                self.assertEqual([r['stage'] for r in rows], ['preflight_started', 'preflight_rejected'])
+                self.assertEqual(rows[-1].get('failure_code'), None if signed else 'preparation_rejected')
+                self.assertIn('prepare the exact change', rows[-1]['reason'])
+                self.assertNotIn('envelope_bytes', rows[-1])
+                (self.root / 'state' / 'progress.jsonl').unlink()
+
+    def test_status_records_numeric_codex_text_then_preserves_original_error(self):
+        source = self.sink.read_text()
+        malformed = source.replace('text=body', 'text=7')
+        self.assertNotEqual(malformed, source)
+        self.sink.write_text(malformed)
+        (self.root / 'report.json').write_text('private-result')
+        for signed in (True, False):
+            with self.subTest(signed=signed):
+                enrollment = dict(self.ordinary_enrollment, **(self.signing_policy if signed else {}))
+                pr = self.source('fixture', enrollment=enrollment)
+                rows = self.request_and_status(pr, 'same', malformed=True)
+                stages = ['preflight_started', 'dispatch', 'process_started', 'review_turn_started']
+                self.assertEqual([r['stage'] for r in rows],
+                                 stages if signed else stages + ['failed_to_return_a_usable_report'])
+                if not signed:
+                    row = rows[-1]
+                    self.assertEqual(row['failure_code'], 'invalid_event_stream')
+                    self.assertEqual(row['last_stage'], 'review_turn_started')
+                    self.assertEqual(row['exit_status'], 0)
+                    self.assertGreater(row['output_bytes'], 0)
+                    self.assertGreater(row['input_bytes'], 0)
+                    self.assertGreaterEqual(row['elapsed_ms'], 0)
+                    self.assertEqual(row['final_report_bytes'], len('private-result'))
+                    self.assertIs(row['turn_observed'], True)
+                    self.assertIs(row['usable_result'], False)
+                    self.assertIs(row['publication_attempted'], False)
+                    self.assertIs(row['publication_confirmed'], False)
+                (self.root / 'state' / 'progress.jsonl').unlink()
 
     def capture_case(self, source, result, *, refusal=None, expected='pass', attestation='exact', drift=False,
                      routes=None, paths=None, repo=None, preflight_only=False, preflight_history=False,

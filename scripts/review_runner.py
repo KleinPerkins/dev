@@ -13,7 +13,9 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
 
 # Support Python isolated mode and imports from the workflow and test harness.
@@ -135,37 +137,79 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def run_child(argv, *, cwd, input_data, timeout, env, on_start, on_chunk=None):
+class FailureCode(Enum):
+    PREPARATION_REJECTED = 'preparation_rejected'
+    CHILD_START_FAILED = 'child_start_failed'
+    CHILD_NONZERO = 'child_nonzero'
+    DEADLINE = 'deadline'
+    OUTPUT_LIMIT = 'output_limit'
+    FINAL_REPORT_MISSING = 'final_report_missing'
+    OUTPUT_INCOMPLETE = 'output_incomplete'
+    INVALID_EVENT_STREAM = 'invalid_event_stream'
+    CAPTURE_REJECTED = 'capture_rejected'
+    REPORT_REJECTED = 'report_rejected'
+    PUBLICATION_FAILED = 'publication_failed'
+    PUBLICATION_UNCONFIRMED = 'publication_unconfirmed'
+    UNKNOWN = 'unknown'
+
+
+@contextmanager
+def classify_failure(code, *exceptions):
+    try:
+        yield
+    except exceptions as exc:
+        # Seed capture distinguishes exception types from separately loaded adapters.
+        exc._review_failure_code = code
+        raise
+
+
+def require_attempt(condition, message, code):
+    if not condition:
+        exc = contract.Invalid(message)
+        exc._review_failure_code = code
+        raise exc
+
+
+def run_child(argv, *, cwd, input_data, timeout, env, on_start, on_chunk=None, facts=None):
     # Bound stdout and stderr together. Only stdout reaches the report parser.
     with tempfile.TemporaryFile() as source, selectors.DefaultSelector() as selector:
         source.write(input_data)
         source.seek(0)
-        child = subprocess.Popen(argv, cwd=cwd, stdin=source, stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, env=env, start_new_session=True)
+        with classify_failure(FailureCode.CHILD_START_FAILED, OSError, ValueError):
+            child = subprocess.Popen(argv, cwd=cwd, stdin=source, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, env=env, start_new_session=True)
+        received = 0
         try:
             on_start()
             for stream in (child.stdout, child.stderr):
                 selector.register(stream, selectors.EVENT_READ)
             stdout = bytearray()
-            received = 0
             deadline = time.monotonic() + timeout
             while selector.get_map():
                 remaining = deadline - time.monotonic()
-                require(remaining > 0, 'review process deadline')
+                require_attempt(remaining > 0, 'review process deadline', FailureCode.DEADLINE)
                 for key, _ in selector.select(remaining):
                     chunk = os.read(key.fd, 65536)
                     if not chunk:
                         selector.unregister(key.fileobj)
                         continue
                     received += len(chunk)
-                    require(received <= legacy.MAX_OUTPUT, 'review process output limit')
+                    require_attempt(received <= legacy.MAX_OUTPUT, 'review process output limit',
+                                    FailureCode.OUTPUT_LIMIT)
                     if key.fileobj is child.stdout:
                         stdout.extend(chunk)
                         if on_chunk is not None:
                             on_chunk(chunk)
-            require(child.wait(timeout=max(0.1, deadline - time.monotonic())) == 0, 'review process failed')
+            with classify_failure(FailureCode.DEADLINE, subprocess.TimeoutExpired):
+                exit_code = child.wait(timeout=max(0.1, deadline - time.monotonic()))
+            require_attempt(exit_code == 0, 'review process failed', FailureCode.CHILD_NONZERO)
             return bytes(stdout)
         finally:
+            if facts is not None:
+                facts['output_bytes'] = received
+                # Cleanup may terminate the process. Report only a status observed before cleanup.
+                if child.returncode is not None:
+                    facts['exit_status'] = child.returncode
             try:
                 legacy.stop(child)
             finally:
@@ -181,7 +225,7 @@ def invoke(route, packet, instructions, progress, *, schema=contract.REPORT_SCHE
     return _invoke(route, packet, instructions, progress, schema, envelope(packet, instructions, schema))
 
 
-def _invoke(route, packet, instructions, progress, schema, data, *, max_input=legacy.MAX_INPUT):
+def _invoke(route, packet, instructions, progress, schema, data, *, max_input=legacy.MAX_INPUT, facts=None):
     require(len(data) <= max_input, 'review packet exceeds limit')
     if route['kind'] == 'local':
         body = contract.canonical({'model': route['model'], 'stream': False,
@@ -192,15 +236,27 @@ def _invoke(route, packet, instructions, progress, schema, data, *, max_input=le
         request = urllib.request.Request(f"http://127.0.0.1:{route['port']}/v1/chat/completions",
                                         data=body, headers={'Content-Type': 'application/json'})
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        if facts is not None:
+            facts['input_bytes'] = len(body)
         progress('local_request_started')
         with opener.open(request, timeout=route['timeout']) as response:
             progress('service_acknowledged')
             raw = response.read(legacy.MAX_OUTPUT + 1)
-        require(len(raw) <= legacy.MAX_OUTPUT, 'local response exceeds limit')
-        choice, = contract.parse(raw)['choices']
-        require(choice.get('finish_reason') == 'stop' and not choice['message'].get('tool_calls'),
-                'local model did not complete a no-tool report')
-        result = contract.parse(choice['message']['content'])
+        if facts is not None:
+            facts['output_bytes'] = len(raw)
+        require_attempt(len(raw) <= legacy.MAX_OUTPUT, 'local response exceeds limit', FailureCode.OUTPUT_LIMIT)
+        failure = FailureCode.CAPTURE_REJECTED
+        try:
+            choice, = contract.parse(raw)['choices']
+            finish = choice.get('finish_reason')
+            if finish == 'length':
+                failure = FailureCode.OUTPUT_INCOMPLETE
+            require(finish == 'stop' and not choice['message'].get('tool_calls'),
+                    'local model did not complete a no-tool report')
+            result = contract.parse(choice['message']['content'])
+        except (ValueError, KeyError, TypeError) as exc:
+            exc._review_failure_code = failure
+            raise
     elif route['kind'] == 'codex':
         with tempfile.TemporaryDirectory(prefix='dev-hosted-review-') as scratch:
             root = Path(scratch)
@@ -232,12 +288,20 @@ def _invoke(route, packet, instructions, progress, schema, data, *, max_input=le
                         continue
                     if isinstance(event, dict) and event.get('type') == 'turn.started':
                         progress('review_turn_started')
-            raw = run_child(argv, cwd=scratch, input_data=contract.canonical(packet),
+            input_data = contract.canonical(packet)
+            if facts is not None:
+                facts['input_bytes'] = len(input_data)
+            raw = run_child(argv, cwd=scratch, input_data=input_data,
                              timeout=route['timeout'], env=env, on_chunk=observe,
-                             on_start=lambda: progress('process_started'))
-            require(final.is_file() and final.stat().st_size <= legacy.MAX_OUTPUT,
-                    'hosted review has no final report')
-            _, result = legacy.captured_report(raw, final.read_text(), lambda value: value)
+                             on_start=lambda: progress('process_started'), facts=facts)
+            require_attempt(final.is_file(), 'hosted review has no final report', FailureCode.FINAL_REPORT_MISSING)
+            final_size = final.stat().st_size
+            if facts is not None:
+                facts['final_report_bytes'] = final_size
+            require_attempt(final_size <= legacy.MAX_OUTPUT, 'hosted review has no final report', FailureCode.OUTPUT_LIMIT)
+            with classify_failure(FailureCode.CAPTURE_REJECTED, UnicodeError):
+                last = final.read_text()
+            _, result = codex_report(raw, last)
     else:
         # Commands are configured in a private, trusted environment file. The adapter
         # owns provider auth and must run a fresh no-tool review from the packet alone.
@@ -247,11 +311,41 @@ def _invoke(route, packet, instructions, progress, schema, data, *, max_input=le
             for key in os.environ:
                 if key.startswith('DEV_REVIEW_AUTH_'):
                     env[key] = os.environ[key]
+            if facts is not None:
+                facts['input_bytes'] = len(data)
             raw = run_child(route['argv'], cwd=scratch, input_data=data, timeout=route['timeout'],
-                             env=env, on_start=lambda: progress('process_started'))
-        result = contract.parse(raw)
+                             env=env, on_start=lambda: progress('process_started'), facts=facts)
+        try:
+            result = contract.parse(raw)
+        except ValueError as exc:
+            exc._review_failure_code = FailureCode.CAPTURE_REJECTED if raw.strip() else FailureCode.OUTPUT_INCOMPLETE
+            raise
     progress('report_returned')
     return result, raw
+
+
+def codex_report(raw, last):
+    try:
+        return legacy.captured_report(raw, last, lambda value: value)
+    except AttributeError as exc:
+        # From the legacy parser's comparison of event message text with the final string.
+        if exc.name == 'strip' and not isinstance(exc.obj, str):
+            exc._review_failure_code = FailureCode.INVALID_EVENT_STREAM
+        raise
+    except (KeyError, legacy.CaptureError) as exc:
+        # Classify only exact parser-owned messages. Other errors may include runtime failures.
+        if exc.args in (('invalid or truncated event stream',), ('invalid event object',),
+                        ('thread start out of order',), ('turn start out of order',),
+                        ('turn completion out of order',), ('review item out of order',),
+                        ('startup notice lacks completed event',), ('item',), ('text',)):
+            code = FailureCode.INVALID_EVENT_STREAM
+        elif exc.args in (('definitive completion missing',), ('expected exactly one fresh turn',),
+                          ('fresh thread ID missing',)) or not last.strip():
+            code = FailureCode.OUTPUT_INCOMPLETE
+        else:
+            code = FailureCode.CAPTURE_REJECTED
+        exc._review_failure_code = code
+        raise
 
 
 def target(api, name, number):
@@ -286,7 +380,7 @@ def freeze(repo, name, pr, base, context, *, shared=False):
     return _freeze(repo, name, pr, base, context, shared=shared)[0]
 
 
-def _freeze(repo, name, pr, base, context, *, shared=False):
+def _freeze(repo, name, pr, base, context, *, shared=False, on_ordinary=None):
     git = lambda *args: legacy.git(repo, *args)
     head = pr['head']['sha']
     require(name in creation.NAME_PHASES and all(contract.matching(sha, '[0-9a-f]{40}') for sha in (base, head)),
@@ -301,6 +395,8 @@ def _freeze(repo, name, pr, base, context, *, shared=False):
     ordinary = policy.get('enabled') is True and not any(key.startswith('portable_review_') for key in policy)
     if shared:
         require(name == 'KleinPerkins/dev' and ordinary, 'shared context requires ordinary Dev v2')
+    elif ordinary and on_ordinary is not None:
+        on_ordinary()
     max_input = MAX_INPUT if ordinary and not shared else legacy.MAX_INPUT
     remote = git('remote', 'get-url', 'origin').decode().strip()
     require(remote in (f'git@github.com:{name}.git', f'https://github.com/{name}.git', f'https://github.com/{name}'),
@@ -366,6 +462,13 @@ def inherited(comments, current, sender_id):
 def capture(api, root, repo, name, number, routes, context, *, _shared=None):
     status_log(root, stage='preflight_started')
     check = 'verify GitHub access and the PR'
+    ordinary = False
+    data = None
+
+    def confirm_ordinary():
+        nonlocal ordinary
+        ordinary = True
+
     try:
         options = {}
         if _shared is not None:
@@ -383,7 +486,7 @@ def capture(api, root, repo, name, number, routes, context, *, _shared=None):
         pr, base = target(api, name, number)
         creation.owner(pr['user'])
         check = 'prepare the exact change and requested context'
-        packet, max_input = _freeze(repo, name, pr, base, context, **options)
+        packet, max_input = _freeze(repo, name, pr, base, context, on_ordinary=confirm_ordinary, **options)
         instructions = contract.RUBRIC
         if options:
             require(set(packet['context']) == set(context), 'incomplete review context')
@@ -401,44 +504,91 @@ def capture(api, root, repo, name, number, routes, context, *, _shared=None):
         data = envelope(packet, instructions, contract.REPORT_SCHEMA)
         require(len(data) <= max_input, 'review packet exceeds limit')
     except (ValueError, TypeError, KeyError, OSError, legacy.CaptureError, subprocess.SubprocessError):
-        status_log(root, stage='preflight_rejected', reason=f'Dev could not {check}. No reviewer was started.')
+        details = {}
+        if ordinary:
+            if data is not None:
+                details['envelope_bytes'] = len(data)
+            details['failure_code'] = FailureCode.PREPARATION_REJECTED.value
+        status_log(root, stage='preflight_rejected', reason=f'Dev could not {check}. No reviewer was started.', **details)
         raise
     for route in routes:
         attempt = uuid.uuid4().hex
-        progress = lambda stage: status_log(root, attempt=attempt, route=route['name'], stage=stage)
+        facts = None
+        if ordinary:
+            started_at = time.monotonic()
+            facts = dict(envelope_bytes=len(data), turn_observed=False, usable_result=False,
+                         publication_attempted=False, publication_confirmed=False)
+
+        def progress(stage, **fields):
+            status_log(root, attempt=attempt, route=route['name'], stage=stage, **fields)
+            if facts is not None:
+                facts['last_stage'] = stage
+                if stage == 'review_turn_started':
+                    facts['turn_observed'] = True
+
+        def terminal_fields():
+            return {} if facts is None else dict(facts, elapsed_ms=int((time.monotonic() - started_at) * 1000))
+
         started = contract.utc()
         progress('dispatch')
+        failure = FailureCode.UNKNOWN
         try:
             report, raw = _invoke(route, packet, instructions, progress, contract.REPORT_SCHEMA, data,
-                                  max_input=max_input)
+                                  max_input=max_input, facts=facts)
+            failure = FailureCode.REPORT_REJECTED
             contract.validate_report(report)
             require({row['id'] for row in report['resolutions']}
                     <= {row['id'] for row in packet['prior_blockers'] + packet['prior_p3']}, 'unknown resolution')
             if options:
                 require(attest(attempt, route_sha, contract.digest(data), contract.digest(raw)) is True,
                         'shared context interpretation is unverified')
-        except (ValueError, OSError, KeyError, TypeError, legacy.CaptureError, subprocess.SubprocessError):
-            progress('failed_to_return_a_usable_report')
+        except (ValueError, OSError, KeyError, TypeError, legacy.CaptureError, subprocess.SubprocessError) as exc:
+            details = terminal_fields()
+            if facts is not None:
+                code = getattr(exc, '_review_failure_code', None)
+                details['failure_code'] = (code if isinstance(code, FailureCode) else failure).value
+            progress('failed_to_return_a_usable_report', **details)
             if route is not routes[-1]:
                 progress('trying_fallback')
             continue
+        except AttributeError as exc:
+            if facts is not None and getattr(exc, '_review_failure_code', None) is FailureCode.INVALID_EVENT_STREAM:
+                # Observing an uncaught parser error must not make it eligible for the existing fallback.
+                with suppress(OSError):
+                    progress('failed_to_return_a_usable_report', failure_code=FailureCode.INVALID_EVENT_STREAM.value,
+                             **terminal_fields())
+            raise
         progress('validated')
-        record = {'schema': contract.SCHEMA, 'id': attempt, 'tuple': current, 'route': route['name'],
-                  'started_at': started, 'completed_at': contract.utc(), 'report': report,
-                  'p3': contract.pending_p3(packet['prior_p3'], report),
-                  'rubric_sha256': contract.digest(contract.RUBRIC.encode()), 'capture_sha256': contract.digest(raw)}
-        body = contract.MARKER + contract.canonical(record).decode()
-        require(len(body.encode()) <= contract.MAX_RECORD, 'review record exceeds publication limit')
-        # Recheck both frozen bytes and remote identity before publishing any review.
-        fresh, fresh_base = target(api, name, number)
-        require(_freeze(repo, name, fresh, fresh_base, context, **options) ==
-                ({k: v for k, v in packet.items() if k not in ('prior_blockers', 'prior_p3')}, max_input)
-                and page_comments(api, prefix, number) == comments,
-                'PR, context, or prior findings changed during review')
-        posted = api.call('POST', prefix + f'/issues/{number}/comments', {'body': body})
-        require(posted.get('body') == body and posted['user']['id'] == creation.OWNER_ID,
-                'review publication is unconfirmed')
-        progress('published')
+        if facts is not None:
+            facts['usable_result'] = True
+        try:
+            record = {'schema': contract.SCHEMA, 'id': attempt, 'tuple': current, 'route': route['name'],
+                      'started_at': started, 'completed_at': contract.utc(), 'report': report,
+                      'p3': contract.pending_p3(packet['prior_p3'], report),
+                      'rubric_sha256': contract.digest(contract.RUBRIC.encode()), 'capture_sha256': contract.digest(raw)}
+            body = contract.MARKER + contract.canonical(record).decode()
+            require(len(body.encode()) <= contract.MAX_RECORD, 'review record exceeds publication limit')
+            # Recheck both frozen bytes and remote identity before publishing any review.
+            fresh, fresh_base = target(api, name, number)
+            require(_freeze(repo, name, fresh, fresh_base, context, **options) ==
+                    ({k: v for k, v in packet.items() if k not in ('prior_blockers', 'prior_p3')}, max_input)
+                    and page_comments(api, prefix, number) == comments,
+                    'PR, context, or prior findings changed during review')
+            if facts is not None:
+                facts['publication_attempted'] = True
+            posted = api.call('POST', prefix + f'/issues/{number}/comments', {'body': body})
+            require(posted.get('body') == body and posted['user']['id'] == creation.OWNER_ID,
+                    'review publication is unconfirmed')
+        except Exception:
+            if facts is not None:
+                code = (FailureCode.PUBLICATION_UNCONFIRMED if facts['publication_attempted']
+                        else FailureCode.PUBLICATION_FAILED)
+                with suppress(OSError):
+                    progress('publication_stopped', failure_code=code.value, **terminal_fields())
+            raise
+        if facts is not None:
+            facts['publication_confirmed'] = True
+        progress('published', **terminal_fields())
         remaining = {row['id'] for row in packet['prior_blockers']}
         if report['coverage'] == 'complete':
             remaining.difference_update(row['id'] for row in report['resolutions']
