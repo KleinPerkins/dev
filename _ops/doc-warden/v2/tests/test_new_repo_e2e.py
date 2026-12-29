@@ -1,6 +1,7 @@
 import fcntl
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -8,6 +9,7 @@ import uuid
 from pathlib import Path
 
 from doc_warden.canonical import canonical_json, digest_ref, parse_artifact
+from doc_warden.scaffold import REVIEW_MANIFEST, REVIEW_PATHS, verify_publication_package
 from fixture_factory import ROOT
 
 
@@ -66,12 +68,13 @@ class NewRepositoryEndToEndTests(unittest.TestCase):
         *arguments: str,
         check: bool = True,
         extra_env=None,
+        script=SCRIPT,
     ) -> subprocess.CompletedProcess[str]:
         fake_gh = root / ".doc-warden-fixture-gh"
         fake_gh.write_text(FAKE_GH)
         fake_gh.chmod(0o700)
         return subprocess.run(
-            [str(SCRIPT), name, "--fixture-root", str(root), *arguments],
+            [str(script), name, "--fixture-root", str(root), *arguments],
             check=check,
             capture_output=True,
             text=True,
@@ -252,6 +255,432 @@ class NewRepositoryEndToEndTests(unittest.TestCase):
             foreign = self.run_scaffold(root, name, "--personal-codex", "--resume", check=False)
             self.assertNotEqual(foreign.returncode, 0)
             self.assertIn("origin or push URL changed", foreign.stderr)
+
+    def test_personal_operation_state_stays_in_checkout_when_child_changes_cwd(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            owner = root / "personal/src/KleinPerkins"
+            owner.mkdir(parents=True)
+            checkout = owner / "state-placement"
+            child_cwd = root / "child-cwd"
+            child_cwd.mkdir()
+            probe = root / "state-probe.json"
+            baseline = root / "baseline-probe.sh"
+            baseline.write_text(
+                """[ "$1" = apply ] && [ "$2" = . ] || exit 2
+python3 - <<'PY'
+import json, os
+from pathlib import Path
+
+before = Path.cwd()
+journal = Path(".git/doc-warden-new-repo.json").is_file()
+os.chdir(os.environ["STATE_TEST_CWD"])
+state = Path(os.environ["XDG_STATE_HOME"])
+state.resolve().relative_to(Path(os.environ["STATE_TEST_PROBE"]).parent)
+state.mkdir(parents=True, exist_ok=True)
+(state / "fixture-state").touch()
+Path(os.environ["STATE_TEST_PROBE"]).write_text(json.dumps({
+    "cwd": str(before),
+    "journal": journal,
+    "state": str(state),
+    "resolved": str(state.resolve()),
+}))
+PY
+[ "$?" -eq 0 ] || exit 2
+exit 42
+"""
+            )
+            result = self.run_scaffold(
+                root, checkout.name, "--personal-codex", check=False,
+                extra_env={
+                    "DOC_WARDEN_FIXTURE_REPO_BASELINE": str(baseline),
+                    "STATE_TEST_CWD": str(child_cwd),
+                    "STATE_TEST_PROBE": str(probe),
+                },
+            )
+            self.assertEqual(result.returncode, 42, result.stderr)
+            expected = checkout / ".git/doc-warden-operation-state"
+            self.assertFalse((child_cwd / ".git").exists(),
+                             "operation state followed the child's cwd")
+            self.assertEqual(json.loads(probe.read_bytes()), {
+                "cwd": str(checkout), "journal": True,
+                "state": str(expected), "resolved": str(expected),
+            })
+            self.assertTrue((checkout / ".git/doc-warden-new-repo.json").is_file())
+            self.assertFalse(expected.exists())
+
+    def package_creator(self, root, *, corrupt=False):
+        source = root / "creator-source"
+        source.mkdir()
+        tracked = subprocess.check_output(["git", "-C", str(ROOT), "ls-files", "-z"]).split(b"\0")
+        for raw in filter(None, tracked):
+            path = os.fsdecode(raw)
+            if (ROOT / path).is_file():
+                (source / path).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / path, source / path)
+        files = {path: ("fixture for " + path + "\n").encode() for path in REVIEW_PATHS}
+        for path, content in files.items():
+            (source / path).parent.mkdir(parents=True, exist_ok=True)
+            (source / path).write_bytes(content)
+        manifest = canonical_json({
+            "schema": "dev-native-review-package/v1", "activation": "inactive",
+            "files": [{"path": path, "sha256": digest_ref(content).removeprefix("sha256:")}
+                      for path, content in files.items()],
+        })
+        (source / REVIEW_MANIFEST).write_bytes(manifest)
+
+        def snapshot(parent=""):
+            self.git(source, "add", "--force", "--all")
+            return self.fixture_commit_object(source, parent)
+
+        self.git(source, "init", "--template=", "-b", "main")
+        release = snapshot()
+        pin = {"repository_id": 1459458379, "commit": release,
+               "manifest_sha256": digest_ref(manifest).removeprefix("sha256:")}
+        config = source / "_ops/baseline/delivery-policy.json"
+        policy = json.loads(config.read_bytes())
+        policy["native_review_scaffold"] = {
+            "default": pin,
+            "repositories": {"KleinPerkins/opt-out": None, "KleinPerkins/unavailable": {
+                **pin, "manifest_sha256": "f" * 64,
+            }},
+        }
+        config.write_bytes(canonical_json(policy))
+        if corrupt:
+            (source / REVIEW_PATHS[-1]).write_bytes(b"wrong bytes\n")
+        self.git(source, "update-ref", "refs/heads/main", snapshot(release))
+        creator = root / "creator-shallow"
+        self.git(root, "clone", "--quiet", "--depth=1", source.as_uri(), str(creator))
+        self.assertEqual(self.git(creator, "rev-parse", "--is-shallow-repository"), "true")
+        self.assertNotEqual(subprocess.run(
+            ["git", "-C", str(creator), "cat-file", "-e", release], capture_output=True,
+        ).returncode, 0)
+        return creator / SCRIPT.relative_to(ROOT), pin, files
+
+    def fixture_commit_object(self, repo, parent=""):
+        tree = self.git(repo, "write-tree")
+        header = f"tree {tree}\n" + (f"parent {parent}\n" if parent else "")
+        identity = "Scaffold fixture <fixture@example.invalid> 1 +0000\n"
+        return subprocess.check_output(
+            ["git", "-C", str(repo), "hash-object", "-w", "-t", "commit", "--stdin"],
+            input=(header + "author " + identity + "committer " + identity + "\nFixture object\n").encode(),
+        ).decode().strip()
+
+    def test_inactive_package_is_bound_into_first_personal_commit_and_resume(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            owner = root / "personal/src/KleinPerkins"
+            owner.mkdir(parents=True)
+            args = ("--personal-codex",)
+            legacy = self.run_scaffold(root, "legacy", *args, "--fixture-interrupt-after",
+                                       "initial-committed", check=False)
+            self.assertEqual(legacy.returncode, 75, legacy.stderr)
+            legacy_repo = owner / "legacy"
+            legacy_head = self.git(legacy_repo, "rev-parse", "HEAD")
+            script, pin, files = self.package_creator(root)
+            resumed_legacy = self.result(self.run_scaffold(root, "legacy", *args, "--resume", script=script))
+            self.assertEqual(resumed_legacy["commit_count"], 1)
+            self.assertEqual(self.git(legacy_repo, "rev-parse", "HEAD"), legacy_head)
+            self.assertFalse((legacy_repo / REVIEW_PATHS[0]).exists())
+            first = self.run_scaffold(root, "inherit", *args, "--fixture-interrupt-after",
+                                      "scaffold-verified", check=False, script=script)
+            self.assertEqual(first.returncode, 75, first.stderr)
+            repo = owner / "inherit"
+            journal = repo / ".git/doc-warden-new-repo.json"
+            journal_bytes = journal.read_bytes()
+            operation = json.loads(journal_bytes)
+            self.assertEqual(operation["replay_intent"]["review_package"], pin)
+            receipt = repo / "_ops/doc-warden/state/v2/receipts" / (operation["greenfield_operation_id"] + ".json")
+            proof = json.loads(receipt.read_bytes())
+            self.assertEqual(proof["bindings"]["template_digests"]["native-review-package"],
+                             digest_ref(canonical_json(pin)))
+            for path, content in files.items():
+                self.assertIsNone(proof["preimages"][path])
+                self.assertEqual(proof["postimages"][path], digest_ref(content))
+            authority = script.parents[2]
+            preview_env = {**os.environ, "XDG_STATE_HOME": str(root / "stage-preview")}
+            operation_id = operation["greenfield_operation_id"]
+            preview = subprocess.check_output(
+                ["bash", str(authority / "_ops/bin/doc-warden.sh"), "v2-preview", "greenfield",
+                 "scaffold", "--repo", str(repo), "--authority-root", str(authority), "--name", "inherit",
+                 "--repository-key", operation["repository_key"], "--operation-id", operation_id,
+                 "--review-package", canonical_json(pin).decode(), "--preview"],
+                env=preview_env,
+            )
+            original_proof = receipt.read_bytes()
+            unrelated = repo / "private-draft.md"
+            unrelated.write_text("unowned fixture\n")
+            digest = digest_ref(unrelated.read_bytes())
+            proof["actions"].append({"kind": "create", "path": unrelated.name, "content_digest": digest})
+            proof["preimages"][unrelated.name] = None
+            proof["postimages"][unrelated.name] = digest
+            receipt.write_bytes(canonical_json(proof))
+            refused = subprocess.run(
+                ["python3", "-I", "-B", str(authority / "_ops/portability/personal_scaffold.py"),
+                 "stage", str(repo), operation_id, "initial", json.loads(preview)["action_digest"]],
+                env=preview_env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("receipt_preview_mismatch", refused.stderr)
+            conflict = self.run_scaffold(root, "inherit", *args, "--resume", check=False, script=script)
+            self.assertNotEqual(conflict.returncode, 0)
+            self.assertIn("receipt_preview_mismatch", conflict.stderr)
+            self.assertEqual(self.git(repo, "diff", "--cached", "--name-only"), "")
+            self.assertEqual(unrelated.read_text(), "unowned fixture\n")
+            unrelated.rename(root / "preserved-draft.md")
+            receipt.write_bytes(original_proof)
+            target = repo / REVIEW_PATHS[0]
+            operation["replay_intent"]["review_package"]["commit"] = "f" * 40
+            journal.write_bytes(canonical_json(operation))
+            conflict = self.run_scaffold(root, "inherit", *args, "--resume", check=False, script=script)
+            self.assertNotEqual(conflict.returncode, 0)
+            self.assertIn("persisted_replay_intent_mismatch: review_package", conflict.stderr)
+            journal.write_bytes(journal_bytes)
+            receipt_bytes = receipt.read_bytes()
+            receipt.unlink()
+            operation = json.loads(journal_bytes)
+            operation.pop("scaffold_action_digest")
+            journal.write_bytes(canonical_json(operation))
+            occupied = self.run_scaffold(root, "inherit", *args, "--resume", check=False, script=script)
+            self.assertNotEqual(occupied.returncode, 0)
+            self.assertIn("greenfield_review_package_destination_conflict", occupied.stderr)
+            self.assertEqual(target.read_bytes(), files[REVIEW_PATHS[0]])
+            journal.write_bytes(journal_bytes)
+            event = repo / "_ops/doc-warden/state/v2/events" / (proof["event_id"] + ".json")
+            event.unlink()
+            for path in REVIEW_PATHS[1:]:
+                (repo / path).unlink()
+            target.write_bytes(b"repository preference\n")
+            conflict = self.run_scaffold(root, "inherit", *args, "--resume", check=False, script=script)
+            self.assertNotEqual(conflict.returncode, 0)
+            self.assertEqual(target.read_bytes(), b"repository preference\n")
+            target.write_bytes(files[REVIEW_PATHS[0]])
+            resumed = self.result(self.run_scaffold(root, "inherit", *args, "--resume", script=script))
+            self.assertEqual(resumed["commit_count"], 1)
+            self.assertEqual(receipt.read_bytes(), receipt_bytes)
+            for path, content in files.items():
+                self.assertEqual(subprocess.check_output(["git", "-C", str(repo), "show", "HEAD:" + path]), content)
+                self.assertTrue(self.git(repo, "ls-tree", "HEAD", "--", path).startswith("100644 blob "))
+            self.assertFalse((repo / REVIEW_MANIFEST).exists())
+            self.assertFalse((repo / ".github/workflows").exists())
+            self.assertFalse((repo / ".github/review-enrollments.json").exists())
+            self.assertFalse((repo / ".factory/review.yaml").exists())
+            self.assertEqual(self.git(repo, "status", "--porcelain"), "")
+            opt_out = self.result(self.run_scaffold(root, "OPT-OUT", *args, script=script))
+            self.assertEqual(opt_out["commit_count"], 1)
+            self.assertFalse((owner / "OPT-OUT" / REVIEW_PATHS[0]).exists())
+            unavailable = self.run_scaffold(root, "unavailable", *args, check=False, script=script)
+            self.assertNotEqual(unavailable.returncode, 0)
+            self.assertIn("greenfield_review_package_pin_not_transported", unavailable.stderr)
+
+    def test_creator_refuses_tampered_transported_package_before_apply(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            owner = root / "personal/src/KleinPerkins"
+            owner.mkdir(parents=True)
+            script, _, _ = self.package_creator(root, corrupt=True)
+            failure = self.run_scaffold(root, "inherit", "--personal-codex", check=False, script=script)
+            self.assertNotEqual(failure.returncode, 0)
+            self.assertIn("greenfield_review_package_blob_digest", failure.stderr)
+            self.assertFalse((owner / "inherit" / REVIEW_PATHS[0]).exists())
+
+    def test_pinned_late_resume_checks_committed_publication_tree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            owner = root / "personal/src/KleinPerkins"
+            owner.mkdir(parents=True)
+            script, _, files = self.package_creator(root)
+            args = ("--personal-codex", "--fixture-repository-id", "81357", "--no-push")
+            initial = self.run_scaffold(root, "inherit", *args, check=False, script=script)
+            self.assertEqual(initial.returncode, 0, initial.stderr + initial.stdout)
+            result = self.result(initial)
+            self.assertEqual(result["commit_count"], 2)
+            repo = owner / "inherit"
+            journal = repo / ".git/doc-warden-new-repo.json"
+            operation = json.loads(journal.read_bytes())
+            operation["phase"] = "second-committed"
+            journal.write_bytes(canonical_json(operation))
+            original = self.git(repo, "rev-parse", "HEAD")
+            self.assertEqual(operation["publication_head"], original)
+            saved_pin = operation["replay_intent"].pop("review_package")
+            journal.write_bytes(canonical_json(operation))
+            lost = self.run_scaffold(root, "inherit", *args, "--resume", check=False, script=script)
+            self.assertNotEqual(lost.returncode, 0)
+            self.assertIn("operation state is invalid", lost.stderr)
+            self.assertEqual(self.git(repo, "rev-parse", "HEAD"), original)
+            self.assertEqual(json.loads(journal.read_bytes())["phase"], "second-committed")
+            operation["replay_intent"]["review_package"] = saved_pin
+            journal.write_bytes(canonical_json(operation))
+            unrelated = repo / "local-notes.md"
+            unrelated.write_text("local notes\n")
+            self.git(repo, "add", "--", unrelated.name)
+            unrelated_head = self.fixture_commit_object(repo, original)
+            self.git(repo, "update-ref", "refs/heads/main", unrelated_head, original)
+            refused = self.run_scaffold(root, "inherit", *args, "--resume", check=False, script=script)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("pinned publication head does not match", refused.stderr)
+            self.assertEqual(self.git(repo, "rev-parse", "HEAD"), unrelated_head)
+            self.assertEqual(unrelated.read_text(), "local notes\n")
+            self.assertNotIn("publication_commit", json.loads(journal.read_bytes()))
+            self.git(repo, "update-ref", "refs/heads/main", original, unrelated_head)
+            self.git(repo, "read-tree", original)
+            unrelated.unlink()
+            path = REVIEW_PATHS[0]
+            target = repo / path
+            target.write_bytes(b"local committed guidance\n")
+            self.git(repo, "add", "--", path)
+            edited = self.fixture_commit_object(repo, original)
+            self.git(repo, "update-ref", "refs/heads/main", edited, original)
+            # A clean-looking worktree must not conceal different committed bytes.
+            target.write_bytes(files[path])
+            refused = self.run_scaffold(root, "inherit", *args, "--resume", check=False, script=script)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("pinned publication head does not match", refused.stderr)
+            self.assertEqual(self.git(repo, "rev-parse", "HEAD"), edited)
+            with self.assertRaisesRegex(ValueError, "greenfield_review_package_publication_drift"):
+                verify_publication_package(
+                    repo, script.parents[2], "inherit", canonical_json(saved_pin).decode(), edited,
+                    operation["repository_key"], operation["greenfield_operation_id"],
+                )
+            self.assertEqual(target.read_bytes(), files[path])
+            self.assertEqual(json.loads(journal.read_bytes())["phase"], "second-committed")
+
+            self.git(repo, "read-tree", original)
+            self.git(repo, "update-index", "--chmod=+x", "--", path)
+            executable = self.fixture_commit_object(repo, original)
+            self.git(repo, "update-ref", "refs/heads/main", executable, edited)
+            self.assertTrue(self.git(repo, "ls-tree", "HEAD", "--", path).startswith("100755 blob "))
+            refused = self.run_scaffold(root, "inherit", *args, "--resume", check=False, script=script)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("pinned publication head does not match", refused.stderr)
+            self.assertEqual(self.git(repo, "rev-parse", "HEAD"), executable)
+            with self.assertRaisesRegex(ValueError, "greenfield_review_package_publication_drift"):
+                verify_publication_package(
+                    repo, script.parents[2], "inherit", canonical_json(saved_pin).decode(), executable,
+                    operation["repository_key"], operation["greenfield_operation_id"],
+                )
+
+    def test_pinned_tracking_after_exact_local_bare_readback(self):
+        real_git = shutil.which("git")
+        helper = ROOT / "_ops/portability/personal_scaffold.py"
+        refused = {"conflict", "stale-tracking", "custom-fetch", "multiple-origin", "remapped-origin", "unbound-head"}
+        successful = {"success", "matching-tracking", "landed-ambiguous"}
+        for case in sorted(refused | successful | {"local-drift", "empty-ambiguous", "readback-failed"}):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                repo = root / "source"
+                origin = root / "fixture.git"
+                self.git(root, "init", "--template=", "-b", "main", str(repo))
+                self.git(root, "init", "--bare", "--template=", str(origin))
+                self.git(repo, "remote", "add", "origin", str(origin))
+                selected = self.fixture_commit_object(repo)
+                other = self.fixture_commit_object(repo, selected)
+                self.git(repo, "update-ref", "refs/heads/main", selected)
+                journal = repo / ".git/doc-warden-new-repo.json"
+                repository = "KleinPerkins/fixture"
+                journal.write_bytes(canonical_json({
+                    "phase": "second-committed",
+                    "repository": repository, "github_repository_id": 101, "remote_operation_id": "example",
+                    "publication_head": other if case == "unbound-head" else selected,
+                    "replay_intent": {
+                        "origin": str(origin), "review_package": {"fixture": True},
+                        "repository": repository, "name": "fixture", "visibility": "private", "description": "",
+                        "marker": "https://doc-warden.invalid/operations/example",
+                        "initial_commit_message": f"init: scaffold {repository} (born v2)",
+                    },
+                }))
+                if case == "conflict":
+                    self.git(repo, "config", "--local", "branch.main.remote", "other")
+                    self.git(repo, "config", "--local", "branch.main.merge", "refs/heads/preferred")
+                elif case in {"stale-tracking", "matching-tracking"}:
+                    self.git(repo, "update-ref", "refs/remotes/origin/main",
+                             other if case == "stale-tracking" else selected)
+                    self.git(repo, "branch", "--set-upstream-to=origin/main", "main")
+                elif case == "custom-fetch":
+                    self.git(repo, "config", "--local", "remote.origin.fetch",
+                             "+refs/heads/*:refs/remotes/custom/*")
+                    self.git(repo, "update-ref", "refs/remotes/custom/main", other)
+                elif case == "multiple-origin":
+                    self.git(repo, "config", "--local", "--add", "remote.origin.url", str(root / "other.git"))
+                elif case == "remapped-origin":
+                    self.git(repo, "config", "--local", f"url.{root / 'elsewhere.git'}.pushInsteadOf", str(origin))
+                spy_bin = root / "bin"
+                spy_bin.mkdir()
+                calls = root / "push-calls"
+                failed_read = root / "failed-readback"
+                before_readback = root / "tracking-after-transfer"
+                spy = spy_bin / "git"
+                spy.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "from pathlib import Path\n"
+                    "import json, os, subprocess, sys\n"
+                    f"real_git, logs, failed, mode = {real_git!r}, Path({str(calls)!r}), Path({str(failed_read)!r}), {case!r}\n"
+                    "args = sys.argv[1:]\n"
+                    "command_at = 4 if args[2] == '-c' else 2\n"
+                    "if args[command_at] == 'push':\n"
+                    "    with logs.open('a') as handle:\n"
+                    "        handle.write(json.dumps(args[2:]) + '\\n')\n"
+                    "    if mode == 'empty-ambiguous':\n"
+                    "        raise SystemExit(75)\n"
+                    "    result = subprocess.run([real_git, *args])\n"
+                    "    tracking = subprocess.run([real_git, *args[:2], 'rev-parse', '--verify', '--quiet',"
+                    " 'refs/remotes/origin/main'], capture_output=True)\n"
+                    f"    Path({str(before_readback)!r}).write_bytes(tracking.stdout)\n"
+                    "    if mode == 'local-drift' and result.returncode == 0:\n"
+                    f"        subprocess.run([real_git, *args[:2], 'update-ref', 'refs/heads/main', {other!r}], check=True)\n"
+                    "    if mode == 'landed-ambiguous':\n"
+                    "        raise SystemExit(75)\n"
+                    "    raise SystemExit(result.returncode)\n"
+                    "if args[2:4] == ['ls-remote', '--quiet'] and mode == 'readback-failed' and logs.exists() and not failed.exists():\n"
+                    "    failed.touch()\n"
+                    "    raise SystemExit(75)\n"
+                    "os.execv(real_git, [real_git, *args])\n"
+                )
+                spy.chmod(0o700)
+                env = {**os.environ, "PATH": f"{spy_bin}:{os.environ['PATH']}", "GIT_ALLOW_PROTOCOL": "file"}
+                metadata = canonical_json(dict(id=101, full_name=repository, visibility="private"))
+                args = ["python3", "-I", "-B", "-c", (
+                    "import runpy, sys\nfrom pathlib import Path\nfrom unittest.mock import patch\n"
+                    f"with patch('subprocess.check_output', return_value={metadata!r}):\n"
+                    "    runpy.run_path(sys.argv[1])['publish_pinned_main']("
+                    "Path(sys.argv[2]), sys.argv[3], sys.argv[4], verify_creation=lambda *args: None)\n"
+                ), str(helper), str(repo), selected, str(origin)]
+                result = subprocess.run(args, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, case in successful, result.stderr)
+                if case in refused:
+                    self.assertFalse(calls.exists())
+                    self.assertNotIn("publication_commit", json.loads(journal.read_bytes()))
+                    self.assertEqual(self.git(origin, "for-each-ref", "--format=%(refname)"), "")
+                    if case == "conflict":
+                        self.assertEqual(self.git(repo, "config", "--get-all", "branch.main.remote"), "other")
+                        self.assertEqual(self.git(repo, "config", "--get-all", "branch.main.merge"), "refs/heads/preferred")
+                    if case in {"stale-tracking", "custom-fetch"}:
+                        remote = "origin" if case == "stale-tracking" else "custom"
+                        self.assertEqual(self.git(repo, "rev-parse", f"refs/remotes/{remote}/main"), other)
+                    continue
+                self.assertEqual(json.loads(journal.read_bytes())["publication_commit"], selected)
+                if case in successful:
+                    self.assertEqual(self.git(repo, "rev-parse", "main@{upstream}"), selected)
+                else:
+                    self.assertNotEqual(subprocess.run(
+                        ["git", "-C", str(repo), "config", "--get-all", "branch.main.remote"],
+                        capture_output=True,
+                    ).returncode, 0)
+                if case != "empty-ambiguous":
+                    self.assertEqual(before_readback.read_bytes(),
+                                     (selected + "\n").encode() if case == "matching-tracking" else b"")
+                if case in {"empty-ambiguous", "readback-failed"}:
+                    resumed = subprocess.run(args, env=env, capture_output=True, text=True)
+                    self.assertEqual(resumed.returncode == 0, case == "readback-failed", resumed.stderr)
+                    if case == "readback-failed":
+                        self.assertEqual(self.git(repo, "rev-parse", "main@{upstream}"), selected)
+                destinations = calls.read_text().splitlines()
+                self.assertEqual(len(destinations), 1)
+                push = json.loads(destinations[0])
+                self.assertEqual(push[:3], ["-c", f"remote.doc-warden-publish.url={origin}", "push"])
+                self.assertEqual(push[-2:], ["doc-warden-publish", f"{selected}:refs/heads/main"])
+                self.assertNotIn("-u", push)
+                self.assertEqual(self.git(repo, "remote"), "origin")
 
     def test_personal_create_requires_the_selected_parent_as_cwd(self):
         helper = ROOT / "_ops/portability/personal_scaffold.py"

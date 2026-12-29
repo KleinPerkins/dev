@@ -1,5 +1,6 @@
 import subprocess
 import json
+from copy import deepcopy
 import unittest
 import uuid
 from unittest import mock
@@ -64,6 +65,40 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(first["operation_id"], operation)
         self.assertEqual(first["canonical_root"], SOURCE_TRACKED_CANONICAL_ROOT)
+
+    def test_replay_rejects_nonexact_receipt_with_correct_action_digest(self):
+        preview = self.preview()
+        consent = confirmation_for(preview)
+        receipt = apply_transaction(preview, consent)
+        path = self.receipt_path(preview)
+        original = path.read_bytes()
+        action = receipt["actions"][0]
+        def extra(edited):
+            edited["postimages"]["notes.txt"] = action["content_digest"]
+
+        def duplicate(edited):
+            edited["actions"].append(action)
+
+        def missing(edited):
+            edited["actions"].clear()
+
+        def wrong_preimage(edited):
+            edited["preimages"][action["path"]] = action["content_digest"]
+
+        for mutate in (extra, duplicate, missing, wrong_preimage):
+            with self.subTest(mutation=mutate.__name__):
+                edited = deepcopy(receipt)
+                mutate(edited)
+                encoded = canonical_json(edited)
+                path.write_bytes(encoded)
+                with self.assertRaisesRegex(ValueError, "receipt_preview_mismatch"):
+                    apply_transaction(preview, consent)
+                self.assertEqual(path.read_bytes(), encoded)
+        path.write_bytes(original.replace(b'"outcome":"applied"', b'"outcome":"applied","outcome":"applied"'))
+        with self.assertRaisesRegex(ValueError, "duplicate key"):
+            apply_transaction(preview, consent)
+        path.write_bytes(original)
+        self.assertEqual(apply_transaction(preview, consent), receipt)
 
     def test_legacy_absolute_root_receipt_replay_normalizes_once(self):
         preview = self.preview()
