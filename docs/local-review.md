@@ -44,6 +44,14 @@ coverage with zero P0–P2 findings. The runner records each attempt in a privat
 progress file. The App uses the published result to verify the current PR, head,
 base, diff and policy before it approves and merges.
 
+For enabled ordinary portable v2 review, the complete explicit-context JSON
+envelope may be up to 2 MiB (2,097,152 UTF-8 bytes), inclusive. Count the full
+diff, supplied context, trusted policy, review history, rubric and response
+schema together. A larger envelope is refused before route dispatch. Do not cut
+evidence to fit it. This does not enlarge signed or disabled policy paths, the
+separate shared-context path, legacy capture, or full-tree seed review. The
+60,000-byte GitHub witness still carries only the review result and its bindings.
+
 After activation, open drafts with ordinary GitHub access. Keep the reviewing
 checkout clean and fetch the current base. Put the selected route and fallbacks
 in order in a private JSON file with mode 0600. The top-level fields are
