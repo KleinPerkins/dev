@@ -1,6 +1,8 @@
 import fcntl
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -252,6 +254,90 @@ class NewRepositoryEndToEndTests(unittest.TestCase):
             foreign = self.run_scaffold(root, name, "--personal-codex", "--resume", check=False)
             self.assertNotEqual(foreign.returncode, 0)
             self.assertIn("origin or push URL changed", foreign.stderr)
+
+    def test_personal_fixture_baseline_keeps_child_state_in_checkout(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                tempfile.TemporaryDirectory(dir="/tmp") as bin_dir:
+            detached_cwd = Path(directory).resolve() / "colon:case"
+            root = detached_cwd / "fixture"
+            root.mkdir(parents=True)
+            owner = root / "personal/src/KleinPerkins"
+            owner.mkdir(parents=True)
+            name = "sample.product"
+            checkout = owner / name
+            relative_state = "./.git/doc-warden-operation-state"
+            expected_state = checkout / relative_state
+            gh = Path(bin_dir) / "gh"
+            gh.write_text(
+                '#!/bin/sh\n'
+                'set -e\n'
+                'printf "%s\\n" "$*" "${XDG_STATE_HOME-<unset>}" >> "$GH_OBSERVATION"\n'
+                'case "${XDG_STATE_HOME-}" in\n'
+                '  "$EXPECTED_CHILD_STATE"|./.git/doc-warden-operation-state)\n'
+                '    (cd "$TMPDIR" && mkdir -p -- "$XDG_STATE_HOME" && touch "$XDG_STATE_HOME/probe") ;;\n'
+                'esac\n'
+                'if [ "$1" = api ]; then printf "[]\\n"; fi\n'
+            )
+            gh.chmod(0o700)
+            baseline = ROOT / "_ops/bin/repo-baseline.sh"
+            baseline_probe = root / "baseline-probe.sh"
+            baseline_probe.write_text(
+                'set -eu\n'
+                f'bash {shlex.quote(str(baseline))} "$@"\n'
+                'printf "%s\\n" "$1" "$2" "${3-}" "$XDG_STATE_HOME" >> "$BASELINE_OBSERVATION"\n'
+                'case "$XDG_STATE_HOME" in\n'
+                '  "$EXPECTED_CHILD_STATE"|./.git/doc-warden-operation-state) ;;\n'
+                '  *) exit 90 ;;\n'
+                'esac\n'
+                'mkdir -p -- "$XDG_STATE_HOME"\n'
+                'touch "$XDG_STATE_HOME/probe"\n'
+                '[ "$1" != apply ] || exit 75\n'
+            )
+            gh_observation = root / "gh-calls"
+            baseline_observation = root / "baseline-calls"
+            env = {
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "TMPDIR": str(detached_cwd),
+                "GH_OBSERVATION": str(gh_observation),
+                "BASELINE_OBSERVATION": str(baseline_observation),
+                "EXPECTED_CHILD_STATE": str(expected_state),
+                "DOC_WARDEN_FIXTURE_REPO_BASELINE": str(baseline_probe),
+            }
+            self.assertEqual(shutil.which("gh", path=env["PATH"]), str(gh))
+            interrupted = self.run_scaffold(root, name, "--personal-codex",
+                                            check=False, extra_env=env)
+            self.assertEqual(interrupted.returncode, 75, interrupted.stderr)
+            self.assertEqual(self.operation(checkout)["phase"], "initialized")
+            self.assertFalse(expected_state.exists())
+            resumed = self.run_scaffold(root, name, "--personal-codex", "--resume",
+                                       check=False, extra_env=env)
+            self.assertEqual(resumed.returncode, 0, resumed.stderr)
+            self.assertTrue(self.result(resumed)["resumed"])
+            self.assertFalse(expected_state.exists())
+            self.assertEqual(list((checkout / ".git").glob("consent-*.json")), [])
+            with self.subTest("bare GitHub CLI not used by the synthetic scaffold"):
+                self.assertFalse(gh_observation.exists())
+            with self.subTest("synthetic baseline uses local-only with pinned state"):
+                self.assertEqual(baseline_observation.read_text().splitlines(), [
+                    "apply", ".", "--local-only", relative_state,
+                    "verify", ".", "--local-only", relative_state,
+                ])
+            with self.subTest("child state did not escape into the temp root"):
+                self.assertFalse((detached_cwd / ".git").exists())
+
+
+            observed = subprocess.run(
+                ["bash", str(baseline), "verify", str(checkout)], cwd=checkout,
+                check=True, capture_output=True, text=True,
+                env={**os.environ, **env, "XDG_STATE_HOME": str(expected_state)},
+            )
+            self.assertIn("Overall: COMPLIANT", observed.stdout)
+            self.assertEqual(gh_observation.read_text().splitlines(), [
+                "auth status", str(expected_state), f"api repos/KleinPerkins/{name}/rulesets",
+                str(expected_state),
+            ])
+            self.assertTrue((expected_state / "probe").is_file())
+            self.assertFalse((detached_cwd / ".git").exists())
 
     def test_personal_create_requires_the_selected_parent_as_cwd(self):
         helper = ROOT / "_ops/portability/personal_scaffold.py"
