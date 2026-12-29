@@ -17,6 +17,21 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 cd "$ROOT"
 
+if [ "${1:-}" = "--reviewer" ]; then
+  shift
+  case "${1:-}" in
+    install|check)
+      action="$1-config"
+      shift
+      exec python3 -I -B "$ROOT/scripts/review_runner.py" "$action" "$@"
+      ;;
+    *)
+      echo "[bootstrap] ERROR: use --reviewer install or --reviewer check" >&2
+      exit 2
+      ;;
+  esac
+fi
+
 # Personal setup must dispatch before *any* legacy installer or host mutation.
 # Source reconstruction and Personal Codex configuration have separate entry points.
 # Neither falls through to the work-machine bootstrap on an error.
@@ -47,7 +62,7 @@ if [ "${1:-}" = "--profile" ]; then
   esac
 fi
 if [ "$#" -gt 0 ]; then
-  echo "[bootstrap] ERROR: use --profile personal-codex followed by a personal operation" >&2
+  echo "[bootstrap] ERROR: use --profile personal-codex followed by a personal operation, or --reviewer install|check" >&2
   exit 2
 fi
 

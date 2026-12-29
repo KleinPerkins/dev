@@ -282,6 +282,16 @@ capability or preservation items remain blocked. Never relabel that as complete.
 Git identity. Existing mismatched repositories and files are preserved. Rollback refuses changed
 repositories, new refs, and user-created files; it cannot remove pre-existing repositories.
 
+### Reconstruct the ordinary Dev reviewer, when separately applicable
+
+Do not copy a reviewer descriptor, profile, or credential from the source host
+or unblock mixed Dev source for this step. If the destination already has an
+approved protected Dev release and the same authorized reviewer account and
+runtime are qualified there, use the release's bounded `bootstrap.sh --reviewer`
+operation. Follow the [Dev reviewer installation runbook](https://github.com/KleinPerkins/dev/blob/main/docs/runbooks/dev-reviewer-installation.md)
+to generate the descriptor from the destination's local bindings and verify it.
+The personal source kit neither exports nor establishes this host state.
+
 ## Why the whole dev repository is not in the package
 
 The source repository contains work-authored planning content and historical mixed state.

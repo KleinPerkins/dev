@@ -159,7 +159,10 @@ the live review and CI gates, or keep delivery held if that path is unavailable.
 1. Keep the PR draft. Identify the repository ID, PR, head, base, route, UTC
    request window and original attempt ID if recorded. Use the original requester
    status and exit result. For ordinary Dev review, use `review_runner.py status`
-   with the existing `--state` directory. Record a failure stage or rule only
+   with the existing `--state` directory. For a descriptor problem use
+   `bash bootstrap.sh --reviewer check` (add `--config` for an explicit selection)
+   and the [reviewer installation runbook](runbooks/dev-reviewer-installation.md).
+   Record a failure stage or rule only
    when authorized evidence identifies it. A confirmed preflight rejection can
    show no dispatch. An `unavailable` response is not a timeout or proof of a
    particular failure stage; an absent or incomplete receipt can leave the result
