@@ -276,6 +276,29 @@ release process. Its source changes and held WIP are outside this bounded Dev
 replacement preparation. Using its installed GitHub App is a separate existing
 capability and grants no scheduler-source or runtime modification authority.
 
+### Authorized Chaos Scheduler maintenance transition
+
+On December 4, 2026, the owner of Dev and Chaos Scheduler approved a protected
+Dev source change to replace the blanket Chaos Scheduler exclusion with a
+repository-owned route for routine Personal product maintenance. The target is
+`KleinPerkins/chaos-scheduler`, GitHub ID `1276794021`, at
+`~/dev/personal/src/KleinPerkins/chaos-scheduler`. This decision is the separate
+owner authorization for the transition. Existing routing stays in effect until
+the implementation passes independent review and merges through Dev's protected
+delivery process.
+
+The approved maintenance route permits read-only Dev inventory and handoff to
+Scheduler’s own CI, review, App-managed squash, release and signing rules. Dev’s
+shared Actions/App route does not govern that product. Preserve Scheduler’s
+manual Release PR merge and release environment approvals. The transition
+preserves checkout retirement protections, running services and held work, and
+relies on the observed repository identity when routing real GitHub PRs.
+
+The authorized scope is Dev policy, routing, generated source guidance, tests
+and their protected delivery. Scheduler dependency changes, settings changes,
+portable review activation, product releases and host installation require
+their own authority.
+
 Names route discovery; mutations must bind the observed immutable GitHub ID.
 The Dev successor is ID `1459458379`, first named `dev-temp`, then `dev` under the
 released transition. No alias admits predecessor ID `1278387789`. Each operation
