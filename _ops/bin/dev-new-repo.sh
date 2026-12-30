@@ -919,7 +919,7 @@ EOF
   trap cleanup_born_v2_temp_state EXIT
 
   local baseline_options=()
-  if [ "$PREPARE_FOUNDATION" -eq 1 ]; then
+  if [ "$PREPARE_FOUNDATION" -eq 1 ] || [ -n "$FIXTURE_ROOT" ]; then
     baseline_options=(--local-only)
   fi
   if [ "$phase" = "initialized" ]; then
