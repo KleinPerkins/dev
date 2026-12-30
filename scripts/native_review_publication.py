@@ -701,7 +701,7 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
         current_inline, locations = observable_inline_rows(inline, h)
         need(origin is not None or not locations, 'unexpected historical inline locations')
     if state.get('reviewed') != [h] or (observable and origin is not None) or (
-            attempt_observation_at is not None and verified_resolutions):
+            (observable or attempt_observation_at is not None) and verified_resolutions):
         need(origin is not None and stock_history is not None, 'retained stock history is unverified')
         open_rows = stock_history(state, origin, locations) if observable else stock_history(state, origin)
     else:

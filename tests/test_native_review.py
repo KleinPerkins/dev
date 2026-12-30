@@ -1366,6 +1366,25 @@ class ImmutableScopeTests(unittest.TestCase):
         self.assertFalse(rejected.get('provisional_blockers'))
         self.assertEqual(self.use_readback(payload, criteria)['record'], blocker['record'])
 
+    def test_public_resolution_requires_retained_stock_publication(self):
+        first, criteria = self.publication_input('P2')
+        self.public_citations(first)
+        prior = self.use_readback(first, criteria)
+        self.assertEqual(prior['outcome'], 'blocked')
+        current, criteria = self.publication_input(new_value=5, run=124)
+        self.public_citations(current)
+        history = dict(history=(prior['record'],), history_tip=prior['tip'])
+        self.assertEqual(self.use_readback(current, criteria)['outcome'], 'pass')
+        retained = self.use_readback(current, criteria, **history)
+        self.assertEqual((retained['outcome'], retained['open_blockers']), ('blocked', prior['open_blockers']))
+        finding, = prior['open_blockers']
+        fix = dict(id=finding['finding']['id'], prior_sha256=finding['finding_sha256'],
+                   head_sha=current['binding']['head_sha'], source_ref=current['summary']['html_url'],
+                   evidence='The exact new source restores the verified timer limit.')
+        held = self.use_readback(current, criteria, verified_resolutions=[fix], **history)
+        self.assertEqual((held['outcome'], held['record'], held['tip'], held['open_blockers']),
+                         ('incomplete', None, prior['tip'], prior['open_blockers']))
+
     def test_public_sticky_resolution_keeps_the_origin_across_a_retained_open_head(self):
         first, criteria = self.publication_input('P2')
         self.public_citations(first)
