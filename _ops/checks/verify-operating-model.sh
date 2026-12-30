@@ -259,6 +259,13 @@ if [ "$MODE" = "ci" ]; then
   exit "$fail"
 fi
 
+echo "== Optional ordinary Dev reviewer on THIS machine =="
+if reviewer_check="$(python3 -I -B "$ROOT/scripts/review_runner.py" check-config 2>&1)"; then
+  pass "$reviewer_check"
+else
+  warn "standard Dev reviewer not verified; run bash bootstrap.sh --reviewer check (or pass --config for your explicit selection)"
+fi
+
 echo "== Agent rules installed & current on THIS machine =="
 
 # Cursor: symlink resolves to the repo .mdc.

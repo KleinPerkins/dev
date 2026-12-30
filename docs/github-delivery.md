@@ -159,7 +159,10 @@ the live review and CI gates, or keep delivery held if that path is unavailable.
 1. Keep the PR draft. Identify the repository ID, PR, head, base, route, UTC
    request window and original attempt ID if recorded. Use the original requester
    status and exit result. For ordinary Dev review, use `review_runner.py status`
-   with the existing `--state` directory. Record a failure stage or rule only
+   with the existing `--state` directory. For a descriptor problem use
+   `bash bootstrap.sh --reviewer check` (add `--config` for an explicit selection)
+   and the [reviewer installation runbook](runbooks/dev-reviewer-installation.md).
+   Record a failure stage or rule only
    when authorized evidence identifies it. A confirmed preflight rejection can
    show no dispatch. An `unavailable` response is not a timeout or proof of a
    particular failure stage; an absent or incomplete receipt can leave the result
@@ -323,23 +326,45 @@ enforcement while the normalized route is active.
 
 ### Operator-only manual squash exception
 
-Agents never invoke the exception, approve manually, or bypass the App.
-The exception is unavailable unless effective current protected rules
-independently require strict Actions `ci-required` (App `15368`) without any
-bypass actor. The owner-bypassable combined review and CI layer, an unreadable
-bypass list, a different check, or a green local run does not establish that
-requirement. From trusted source, run `python3 -I -B scripts/review_controls_diagnostic.py`
+Only the repository owner may decide to use the existing PR-only owner
+capability and personally squash a specific PR into protected `main`. Bind the
+decision to the immutable repository ID, PR number and node, exact current
+head SHA, current protected `main` commit (not just the PR merge base), and
+expected squash tree for that base and head. Recheck the binding before marking
+the selected draft ready, if needed, and again immediately before squash. On
+any drift, stop and reconcile; obtain a new owner decision for the exact
+binding before proceeding. Only the owner may personally mark the selected
+draft ready. Readiness can trigger normal CI; it does not create a signed
+review. No agent may invoke the exception, mark a PR ready for it, approve,
+merge, arm auto-merge, bypass controls, or change protections.
+
+CI stays available on its normal triggers. The owner may choose to use CI, but
+neither a run nor a pass is required for this exception. Preserve actual check
+states, original review attempts and findings on their exact revisions. Keep
+unresolved findings visible. Read back the resulting squash commit and record
+its actual parent, tree, and signature verification separately from the owner
+decision. An owner squash, even with a verified commit signature, is not
+signed-review, Reviewer App delivery, or Factory qualification evidence and
+cannot satisfy those separate release requirements.
+Ordinary delivery still requires the incumbent independent review, exact
+required CI, and Reviewer App approval and squash.
+
+This contract grants no capability and changes no live controls. A PR proposing
+this transition cannot authorize its own merge. Before it takes effect, the
+owner must expressly adopt the transition for that exact binding, superseding
+the incumbent independent-CI requirement for that personal action only, and
+personally squash the PR using the existing capability.
+
+The controls diagnostic remains observational. From trusted source, run
+`python3 -I -B scripts/review_controls_diagnostic.py`
 with a JSON object on stdin containing the independently captured `repository`
 (merge settings included), effective branch `rules`, and detailed `rulesets`.
 The offline command rejects duplicate JSON fields. Its `controls_sha256` is the
 digest of canonical, unfiltered `[repository, rules, rulesets]`, not raw stdin.
-It reports
-`manual_squash_independent_ci_layer` for a proven extra CI-only ruleset if
-incumbent controls still pass without it. With compatible incumbent controls
-and no proven extra layer it reports `null`; incompatible controls fail.
-Output from an unauthenticated input is not evidence of live configuration.
-This diagnostic changes neither the App nor any rules. Future hosted
-compatibility would require separately reviewed and pinned App/helper and
-delivery-witness source, and verified live independent CI protection.
-Ordinary delivery still uses the incumbent independent review, exact CI, and
-Reviewer App. No diagnostic output proves CI success or authority to merge.
+`manual_squash_independent_ci_layer` identifies a proven extra, non-bypassable
+CI-only ruleset if incumbent controls still pass without it. With compatible
+incumbent controls and no proven extra layer it reports `null`; incompatible
+controls fail. This result is not an owner-path prerequisite, merge authority,
+or proof of CI execution or success. Output from unauthenticated input is not
+evidence of live configuration. The diagnostic changes neither the App nor any
+rules.

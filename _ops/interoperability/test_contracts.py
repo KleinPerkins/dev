@@ -17,6 +17,7 @@ def module(name):
 
 inventory = module('inventory')
 qualification = module('qualification')
+fixtures = module('mcp_test_fixtures')
 
 
 class EvidenceContract(unittest.TestCase):
@@ -474,73 +475,108 @@ class OriginalSourceContinuity(unittest.TestCase):
                 self.assertEqual((runtime.read_bytes(), runtime.stat().st_mode), initial)
 
     def test_rejected_clone_cannot_be_used_on_a_second_bootstrap_attempt(self):
-        import os
-        import shutil
-        import sys
         for script, owner, identity, destination in (
                 ('bootstrap.sh', 'skills', 1275604090, 'skills'),
                 ('mcp-bootstrap.sh', 'kp-mcp', 1271164179, 'mcp')):
-            with self.subTest(script=script), tempfile.TemporaryDirectory() as raw:
-                root = Path(raw)
-                dev = root / 'dev'
-                cap = dev / 'capabilities'
-                helpers = dev / '_ops/interoperability'
-                cap.mkdir(parents=True)
-                helpers.mkdir(parents=True)
-                checkout = root / 'wrong-history'
-                checkout.mkdir()
-                marker = root / 'source-was-used'
-                (checkout / 'bootstrap.sh').write_text('touch ' + str(marker) + '\n')
-                for args in (('init', '-q'), ('config', 'user.name', 'Fixture'),
-                             ('config', 'user.email', 'fixture@example.test'),
-                             ('add', '.'), ('commit', '-qm', 'wrong history'),
-                             ('remote', 'add', 'origin', f'git@github.com:KleinPerkins/{owner}.git')):
-                    subprocess.run(['git', '-C', str(checkout), *args], check=True, capture_output=True)
-                source = ROOT.parent.parent
-                shutil.copyfile(source / 'capabilities' / script, cap / script)
-                shutil.copyfile(source / 'capabilities/mcp-pins.env', cap / 'mcp-pins.env')
-                for name in ('original_sources.py', 'inventory.py', 'mcp_maintenance.py'):
-                    shutil.copyfile(ROOT / name, helpers / name)
-                fake = root / 'tools'
-                fake.mkdir()
-                real_git = shutil.which('git')
-                clone_log = root / 'clones'
-                (fake / 'git').write_text('#!' + sys.executable + '\n' +
-                    'import os,shutil,sys\n'
-                    'if sys.argv[1] == "clone":\n'
-                    ' shutil.copytree(' + repr(str(checkout)) + ',sys.argv[-1])\n'
-                    ' with open(' + repr(str(clone_log)) + ',"a") as f:f.write("clone\\n")\n'
-                    'else:os.execv(' + repr(real_git) + ',[' + repr(real_git) + ']+sys.argv[1:])\n')
-                (fake / 'gh').write_text('#!' + sys.executable + '\nimport json,sys\n' +
-                    'assert sys.argv[1:] == ["api","--hostname","github.com","/repositories/' + str(identity) + '"]\n' +
-                    'print(json.dumps(' + repr(dict(id=identity, full_name='KleinPerkins/' + owner, private=True)) + '))\n')
-                (fake / 'uv').write_text('#!/bin/sh\ntouch ' + str(marker) + '\n')
-                for tool in fake.iterdir():
-                    tool.chmod(0o700)
-                home = root / 'home'
-                home.mkdir()
-                env = {key: value for key, value in os.environ.items()
-                       if not key.startswith(('GIT_', 'SNOW_KIT_', 'KP_MCP_', 'DEV_MCP_'))
-                       and key not in ('BASH_ENV', 'ENV', 'CAP_SKILLS_REPO_URL')}
-                env.update(HOME=str(home), XDG_STATE_HOME=str(home / '.local/state'),
-                           XDG_DATA_HOME=str(home / '.local/share'), XDG_CONFIG_HOME=str(home / '.config'),
-                           PATH=str(fake) + os.pathsep + str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH'])
-                if owner == 'kp-mcp':
-                    # An override may select a runtime pin; it must never turn
-                    # a successor HEAD into the original-history source anchor.
-                    forged_pin = root / 'runtime-pin.env'
-                    bad_head = subprocess.check_output(['git', '-C', str(checkout), 'rev-parse', 'HEAD'], text=True).strip()
-                    forged_pin.write_text('SNOW_KIT_REPO=git@github.com:KleinPerkins/kp-mcp.git\n'
-                                          'SNOW_KIT_TAG=snow-kit-v0.2.0\nSNOW_KIT_SHA=' + bad_head + '\n')
-                    env['SNOW_KIT_PIN_FILE'] = str(forged_pin)
-                for attempt in range(2):
-                    result = subprocess.run(['bash', str(cap / script)], env=env,
-                                            capture_output=True, text=True, timeout=20)
-                    self.assertNotEqual(result.returncode, 0, (attempt, result.stdout, result.stderr))
-                    self.assertIn('pinned object unavailable', result.stderr)
-                    self.assertTrue((cap / destination / '.git').is_dir())
-                    self.assertFalse(marker.exists())
-                self.assertEqual(clone_log.read_text(), 'clone\n')
+            with self.subTest(script=script):
+                self._check_rejected_clone(script, owner, identity, destination)
+
+    def test_rejected_mcp_clone_when_inherited_temp_root_contains_git(self):
+        import os
+        with fixtures.private_fixture_root() as inherited:
+            marker = inherited / '.git'
+            marker.mkdir()
+            with mock.patch.dict(os.environ, {'TMPDIR': str(inherited)}), mock.patch.object(tempfile, 'tempdir', None):
+                self._check_rejected_clone('mcp-bootstrap.sh', 'kp-mcp', 1271164179, 'mcp')
+            self.assertEqual(list(inherited.iterdir()), [marker])
+        self.assertFalse(inherited.exists())
+
+    def test_fixture_root_skips_partial_git_metadata(self):
+        with fixtures.private_fixture_root() as test:
+            first, fallback = test / 'first', test / 'fallback'
+            first.mkdir()
+            fallback.mkdir()
+            (first / 'HEAD').write_text('ref: refs/heads/main\n')
+            config = first / 'config'
+            parents = {'/tmp': first, '/var/tmp': fallback}
+            for dangling in (False, True):
+                with self.subTest(dangling=dangling):
+                    if dangling:
+                        config.symlink_to('missing')
+                    else:
+                        config.write_text('[core]\n\tbare = true\n')
+                    with mock.patch.object(fixtures.fixture_paths, 'Path', side_effect=lambda name: parents.get(name, Path(name))):
+                        with fixtures.private_fixture_root() as root:
+                            self.assertEqual(root.parent, fallback)
+                    self.assertFalse(root.exists())
+                    self.assertEqual(set(first.iterdir()), {first / 'HEAD', config})
+                    config.unlink()
+
+    def _check_rejected_clone(self, script, owner, identity, destination):
+        import shlex
+        import shutil
+
+        with fixtures.private_fixture_root() as root:
+            dev = root / 'dev'
+            cap = dev / 'capabilities'
+            helpers = dev / '_ops/interoperability'
+            checkout = root / 'wrong-history'
+            fake = root / 'tools'
+            home = root / 'home'
+            for directory in (cap, helpers, checkout, fake, home):
+                directory.mkdir(parents=True, mode=0o700)
+            env = fixtures.fixture_environment(home, fake)
+            real_git = fixtures.fixture_tool('git', env)
+            marker = root / 'source-was-used'
+            touch_marker = 'touch ' + shlex.quote(str(marker)) + '\n'
+            (checkout / 'bootstrap.sh').write_text(touch_marker)
+            remote = f'git@github.com:KleinPerkins/{owner}.git'
+            for args in (('init', '-q', '--template='), ('config', 'user.name', 'Fixture'),
+                         ('config', 'user.email', 'fixture@example.test'), ('add', '.'),
+                         ('commit', '-qm', 'wrong history'), ('remote', 'add', 'origin', remote)):
+                subprocess.run([real_git, '-C', str(checkout), *args], env=env, check=True, capture_output=True)
+            source = ROOT.parent.parent
+            shutil.copyfile(source / 'capabilities' / script, cap / script)
+            shutil.copyfile(source / 'capabilities/mcp-pins.env', cap / 'mcp-pins.env')
+            for name in ('original_sources.py', 'inventory.py', 'mcp_maintenance.py'):
+                shutil.copyfile(ROOT / name, helpers / name)
+            clone_log = root / 'clones'
+            target = cap / destination
+            local_git = ['--no-replace-objects', '-c', 'core.commitGraph=false', '-c', 'core.fsmonitor=false',
+                         '-C', str(target)]
+            (fake / 'git').write_text('#!/usr/bin/env python3\nimport os,shutil,sys\n'
+                'args = sys.argv[1:]\n'
+                f'if args == {["clone", remote, str(target)]!r}:\n'
+                f' shutil.copytree({str(checkout)!r}, {str(target)!r})\n'
+                f' with open({str(clone_log)!r},"a") as f:f.write("clone\\n")\n'
+                f'elif args[:7] == {local_git!r} and args[7:9] in '
+                '(["config","--get-regexp"],["remote","get-url"],["rev-parse","--show-toplevel"],["rev-parse","--verify"]):\n'
+                ' os.environ.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL="")\n'
+                f' os.execv({real_git!r}, [{real_git!r}, *args])\n'
+                'else:sys.exit("unexpected fixture Git command")\n')
+            (fake / 'gh').write_text('#!/usr/bin/env python3\nimport json,sys\n'
+                'assert sys.argv[1:] == ["api","--hostname","github.com","/repositories/' + str(identity) + '"]\n'
+                'print(json.dumps(' + repr(dict(id=identity, full_name='KleinPerkins/' + owner, private=True)) + '))\n')
+            (fake / 'uv').write_text('#!/bin/sh\n' + touch_marker + 'exit 97\n')
+            for tool in ('git', 'gh', 'uv'):
+                (fake / tool).chmod(0o700)
+            if owner == 'kp-mcp':
+                # An override may select a runtime pin; it cannot replace original-history admission.
+                forged_pin = root / 'runtime-pin.env'
+                bad_head = subprocess.check_output([real_git, '-C', str(checkout), 'rev-parse', 'HEAD'],
+                                                   env=env, text=True).strip()
+                forged_pin.write_text('SNOW_KIT_REPO=git@github.com:KleinPerkins/kp-mcp.git\n'
+                                      'SNOW_KIT_TAG=snow-kit-v0.2.0\nSNOW_KIT_SHA=' + bad_head + '\n')
+                env['SNOW_KIT_PIN_FILE'] = str(forged_pin)
+            for attempt in (1, 2):
+                result = subprocess.run(['bash', str(cap / script)], cwd=root, env=env,
+                                        capture_output=True, text=True, timeout=20)
+                self.assertNotEqual(result.returncode, 0, (attempt, result.stdout, result.stderr))
+                self.assertIn('pinned object unavailable', result.stderr, f'attempt {attempt}: {result.stderr}')
+                self.assertTrue((target / '.git').is_dir())
+                self.assertFalse(marker.exists())
+            self.assertEqual(clone_log.read_text(), 'clone\n')
+        self.assertFalse(root.exists())
 
     def test_verifier_operational_and_malformed_output_failures_are_bounded(self):
         import io
