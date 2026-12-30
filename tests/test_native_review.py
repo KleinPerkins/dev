@@ -1366,6 +1366,32 @@ class ImmutableScopeTests(unittest.TestCase):
         self.assertFalse(rejected.get('provisional_blockers'))
         self.assertEqual(self.use_readback(payload, criteria)['record'], blocker['record'])
 
+    def test_public_fresh_findings_are_bounded_by_verified_result_count(self):
+        clean, criteria = self.publication_input()
+        self.public_citations(clean)
+        settled = self.use_readback(clean, criteria)
+        self.assertEqual(settled['outcome'], 'pass')
+        retained = E.parse_json(settled['record'])['evidence']
+        self.assertEqual(retained['extensions']['publication']['pass_completion']['result_counts'], [0, 0])
+
+        payload, criteria = self.publication_input('P2')
+        self.public_citations(payload)
+        passes = payload['producer']['pass_completion']
+        for count in (1, 2):
+            with self.subTest(count=count):
+                passes['candidates']['count'] = passes['validator']['count'] = count
+                result = self.use_readback(payload, criteria)
+                self.assertEqual((result['outcome'], len(result['open_blockers'])), ('blocked', 1))
+                retained = E.parse_json(result['record'])['evidence']
+                self.assertEqual(retained['extensions']['publication']['pass_completion']['result_counts'],
+                                 [count, count])
+
+        passes['candidates']['count'] = passes['validator']['count'] = 0
+        held = self.use_readback(payload, criteria)
+        self.assertEqual((held['outcome'], held['record'], held['tip'], held['open_blockers']),
+                         ('incomplete', None, E.GENESIS, []))
+        self.assertFalse(held.get('provisional_blockers'))
+
     def test_public_resolution_requires_retained_stock_publication(self):
         first, criteria = self.publication_input('P2')
         self.public_citations(first)

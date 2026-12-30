@@ -766,6 +766,9 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
             finding_keys.add(finding_key)
             parent_claims[parent_id] = claim
             parent_severity.setdefault(parent_id, Counter())[found['source_label']] += 1
+    if observable and passes is not None:
+        # Rejections and posting filters can reduce fresh findings; retained rows use separate evidence.
+        need(len(findings) <= passes['result_counts'][1], 'fresh stock findings exceed verified result count')
     for parent_id, levels in parent_severity.items():
         claimed_total, claimed_levels = parent_claims[parent_id]
         parts = claimed_levels.split(', ')
