@@ -393,19 +393,50 @@ def stock_retained_identity(wrapper, before, *, observable=False):
          'stock finding differs from retained evidence')
 
 
+def stock_row_id(wrapper):
+    ident, detail = wrapper['id'], wrapper['finding']
+    stock_thread_node(wrapper)
+    need(type(ident) is str and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', ident)
+         and detail['id'] == ident and wrapper['state'] == detail['state']
+         and wrapper['sev'] == detail['severity'] in PRIORITY, 'ambiguous stock finding')
+    return ident
+
+
 def stock_rows(state):
     rows = state['findings']
     need(type(rows) is list and len(rows) <= E.MAX_REPORT_ROWS, 'invalid stock findings')
     result = {}
     for wrapper in rows:
-        ident, detail = wrapper['id'], wrapper['finding']
-        stock_thread_node(wrapper)
-        need(type(ident) is str and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', ident)
-             and ident not in result and detail['id'] == ident
-             and wrapper['state'] == detail['state']
-             and wrapper['sev'] == detail['severity'] in PRIORITY, 'ambiguous stock finding')
+        ident = stock_row_id(wrapper)
+        need(ident not in result, 'ambiguous stock finding')
         result[ident] = wrapper
     return result
+
+
+def typed_stock_rows(rows):
+    """Isolate only row defects with no competing identity in the typed publication."""
+    valid, malformed = [], False
+    stock_ids, threads, urls = set(), set(), set()
+    for wrapper in rows:
+        if type(wrapper) is dict:
+            detail = wrapper.get('finding')
+            detail = detail if type(detail) is dict else {}
+            for seen, values in (
+                (stock_ids, (wrapper.get('id'), detail.get('id'))),
+                (threads, (wrapper.get('commentId'), wrapper.get('thread'), wrapper.get('threadId'),
+                           detail.get('threadId'))),
+                (urls, (wrapper.get('url'), detail.get('threadUrl'))),
+            ):
+                keys = {value for value in values if type(value) in (str, int)}
+                need(seen.isdisjoint(keys), 'competing stock finding identity')
+                seen.update(keys)
+        try:
+            stock_row_id(wrapper)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            malformed = True
+        else:
+            valid.append(wrapper)
+    return valid, malformed
 
 
 def stock_reviewed(state, head):
@@ -700,12 +731,15 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
     if observable:
         current_inline, locations = observable_inline_rows(inline, h)
         need(origin is not None or not locations, 'unexpected historical inline locations')
+    malformed_wrappers = False
     if state.get('reviewed') != [h] or (observable and origin is not None) or (
             (observable or attempt_observation_at is not None) and verified_resolutions):
         need(origin is not None and stock_history is not None, 'retained stock history is unverified')
         open_rows = stock_history(state, origin, locations) if observable else stock_history(state, origin)
-    else:
+    elif observable:
         open_rows = stock_rows(state).values()
+    else:
+        open_rows, malformed_wrappers = typed_stock_rows(state['findings'])
     inventory_set = set(inventory)
     need(len(files) == len(inventory_set) == len(inventory)
          and {row['filename'] for row in files} == inventory_set, 'publication file inventory differs')
@@ -720,7 +754,9 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
     passes = completed_passes(producer.get('pass_completion'), binding, producer.get('stock_job_id'), begin, updated)
     if passes is None:
         gaps.append('Both original stock pass results are not verified for this attempt.')
-    unsettled = False
+    unsettled = malformed_wrappers
+    if malformed_wrappers:
+        gaps.append('A structured finding lacks exact independent attribution or evidence.')
     patches = {}
     try:
         brief(brief_text, material)

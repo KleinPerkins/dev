@@ -2084,6 +2084,61 @@ class ImmutableScopeTests(unittest.TestCase):
                          ('incomplete', None, older['tip'], older['open_blockers']))
         self.assertEqual([r['finding']['priority'] for r in observed['provisional_blockers']], ['P2'])
 
+    def test_typed_wrapper_defect_keeps_only_unambiguous_provisional_blockers(self):
+        full, criteria = self.publication_input('P2')
+        complete = self.use_readback(full, criteria)
+        self.assertEqual(complete['outcome'], 'blocked')
+        for case in ('unrelated', 'bad parent', 'unattributed parent', 'wrong base', 'duplicate',
+                     'competing nested ID', 'competing REST ID', 'competing inline URL'):
+            with self.subTest(case=case):
+                payload = deepcopy(full)
+                state = self.stock_state(payload)
+                valid, = state['findings']
+                invalid = dict(id='separate', sev='P1', finding=dict(id='separate', severity='P2',
+                                                                   state='open'), state='open')
+                if case == 'bad parent':
+                    payload['reviews'][0]['body'] = 'Incomplete review declaration.'
+                elif case == 'unattributed parent':
+                    payload['reviews'][0]['user'] = dict(type='Bot', id=456)
+                elif case == 'wrong base':
+                    state['base'] = '0' * 40
+                elif case == 'duplicate':
+                    invalid = deepcopy(valid)
+                elif case == 'competing nested ID':
+                    invalid['finding']['id'] = valid['id']
+                elif case == 'competing REST ID':
+                    invalid['commentId'] = valid['commentId']
+                elif case == 'competing inline URL':
+                    invalid['finding']['threadUrl'] = valid['url']
+                state['findings'].insert(0, invalid)
+                self.store_stock_state(payload, state)
+                held = self.use_readback(payload, criteria)
+                self.assertEqual((held['outcome'], held['record'], held['tip'], held['open_blockers']),
+                                 ('incomplete', None, E.GENESIS, []))
+                self.assertEqual(held.get('provisional_blockers', []),
+                                 complete['open_blockers'] if case == 'unrelated' else [])
+
+    def test_unsettled_typed_wrapper_cannot_apply_an_independent_resolution(self):
+        first, criteria = self.publication_input('P1')
+        prior = self.use_readback(first, criteria)
+        self.assertEqual(prior['outcome'], 'blocked')
+        current, criteria = self.sticky_followup(first, 'P2')
+        finding, = prior['open_blockers']
+        fix = dict(id=finding['finding']['id'], prior_sha256=finding['finding_sha256'],
+                   head_sha=current['binding']['head_sha'], source_ref=current['summary']['html_url'],
+                   evidence='The new source restores the previous timeout limit.')
+        history = dict(history=(prior['record'],), history_tip=prior['tip'], verified_resolutions=[fix])
+        accepted = self.use_readback(current, criteria, **history)
+        self.assertEqual(accepted['outcome'], 'blocked')
+        self.assertEqual(E.parse_json(accepted['record'])['applied_resolutions'], [fix])
+        state = self.stock_state(current)
+        state['findings'].append(None)
+        self.store_stock_state(current, state)
+        held = self.use_readback(current, criteria, **history)
+        self.assertEqual((held['outcome'], held['record'], held['tip'], held['open_blockers']),
+                         ('incomplete', None, prior['tip'], prior['open_blockers']))
+        self.assertEqual(held['provisional_blockers'], accepted['open_blockers'])
+
     def test_operational_git_failures_preserve_history_and_allow_the_same_attempt_to_settle(self):
         first, first_criteria = self.publication_input('P1')
         older = self.use_readback(first, first_criteria)
