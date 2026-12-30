@@ -17,10 +17,39 @@ from test_personal_git import fixture,GIT
 from test_personal_linked_registry import linked,RELATIVE_FIXTURE_SUPPORTED
 
 REPO='KleinPerkins/skills'
+SAFE_DISCOVERY_REASONS=frozenset({
+    'Git-probe-timeout','Git-probe-output-limit','local-Git-config-parse-refused',
+    'linked-common-storage-changed','linked-common-metadata-unavailable',
+    'linked-registry-time-bound','linked-registry-entry-bound','linked-registry-membership-changed',
+    'linked-metadata-file-changed','linked-metadata-preimage-changed','linked-metadata-bytes-changed',
+    'required-linked-metadata-missing','linked-entry-metadata-unavailable',
+})
+
+
+def discovery_reason(record):
+    reason=record.get('reason')
+    return reason if isinstance(reason,str) and reason in SAFE_DISCOVERY_REASONS else 'unclassified-reason'
 
 
 def encoded(scope,tool):
-    proposal=m.r.inspect(scope,tool)['rows'][0]['candidates'][0]
+    result=m.r.inspect(scope,tool)
+    if type(result) is not dict or type(result.get('rows')) is not list:
+        raise AssertionError('expected a list of fixture registry rows')
+    rows=result['rows']
+    if len(rows)!=1:raise AssertionError(f'expected one fixture registry row, got {len(rows)}')
+    row=rows[0]
+    if type(row) is not dict or type(row.get('available')) is not bool:
+        raise AssertionError('expected a fixture registry row with boolean availability')
+    if not row['available']:raise AssertionError(f'fixture registry unavailable: {discovery_reason(row)}')
+    candidates=row.get('candidates')
+    if type(candidates) is not list:raise AssertionError('expected a list of fixture registry entries')
+    if len(candidates)!=1:raise AssertionError(f'expected one fixture registry entry, got {len(candidates)}')
+    proposal=candidates[0]
+    if type(proposal) is not dict:raise AssertionError('expected a fixture registry entry mapping')
+    if proposal.get('status')=='held-uninspected':
+        raise AssertionError(f'fixture registry entry held: {discovery_reason(proposal)}')
+    if proposal.get('status')!='proposed-uninspected':
+        raise AssertionError('fixture registry entry did not propose a binding')
     raw=(json.dumps(m.binding_document(proposal),sort_keys=True,separators=(',',':'))+'\n').encode()
     return raw,m.g.sha(raw)
 

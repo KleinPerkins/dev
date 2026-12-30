@@ -1,9 +1,14 @@
+import codecs
 import json
 import os
+import pwd
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -172,8 +177,8 @@ class ReviewRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             with patch.object(runner, 'target', return_value=({'user': user}, 'b' * 40)), \
-                 patch.object(runner, 'freeze', side_effect=contract.Invalid('private fixture detail')), \
-                 patch.object(runner, 'invoke') as invoke:
+                 patch.object(runner, '_freeze', side_effect=contract.Invalid('private fixture detail')), \
+                 patch.object(runner, '_invoke') as invoke:
                 with self.assertRaises(contract.Invalid):
                     runner.capture(api, root, root, 'KleinPerkins/dev', 2, [], [])
             invoke.assert_not_called()
@@ -192,6 +197,14 @@ class ReviewRunnerTests(unittest.TestCase):
         result, _ = runner.invoke(route, {}, contract.RUBRIC, stages.append)
         self.assertEqual(result, report('P3'))
         self.assertEqual(stages, ['process_started', 'report_returned'])
+
+    def test_unscoped_invoke_retains_incumbent_capacity(self):
+        packet = {'fixture': 'x' * 1_048_576}
+        with patch.object(runner, 'run_child', return_value=b'{}') as child, self.assertRaisesRegex(
+                contract.Invalid, 'review packet exceeds limit'):
+            runner.invoke({'kind': 'agent', 'argv': ['/unreachable'], 'timeout': 5}, packet,
+                          contract.RUBRIC, lambda stage: None)
+        child.assert_not_called()
 
     def test_local_adapter_uses_loopback_and_requires_completed_output(self):
         route = {'kind': 'local', 'port': 5123, 'model': 'fixture', 'timeout': 5}
@@ -222,17 +235,472 @@ class ReviewRunnerTests(unittest.TestCase):
             ([OSError(), (report('P3'), b'fixture')], 'pass', 2),
             ([(report('P2'), b'fixture')], 'fail', 1),
             ([OSError(), OSError()], 'unavailable', 2)]:
-            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as tmp,                     patch.object(runner, 'target', return_value=({'user': owner}, current['base_sha'])),                     patch.object(runner, 'freeze', return_value={'tuple': current}.copy()) as freeze,                     patch.object(runner, 'page_comments', return_value=[]),                     patch.object(runner, 'invoke', side_effect=attempts) as invoke:
-                freeze.side_effect = lambda *args: {'tuple': current}
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as tmp, \
+                 patch.object(runner, 'target', return_value=({'user': owner}, current['base_sha'])), \
+                 patch.object(runner, '_freeze', side_effect=lambda *args: ({'tuple': current}, 1_048_576)), \
+                 patch.object(runner, 'page_comments', return_value=[]), \
+                 patch.object(runner, '_invoke', side_effect=attempts) as invoke:
                 self.assertEqual(runner.capture(api, Path(tmp), None, current['repository'], 2, routes, []),
                                  expected)
                 self.assertEqual(invoke.call_count, count)
+
+
+class ReviewInstallationTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory(prefix='dev-review-install-fixture-')
+        self.addCleanup(work.cleanup)
+        self.home = Path(work.name).resolve()
+        self.profile = self.home / 'existing profile'
+        self.profile.mkdir(mode=0o700)
+        self.auth = self.profile / 'auth.json'
+        self.auth.write_bytes(b'synthetic preimage, must not be parsed or copied\n')
+        self.auth.chmod(0o600)
+        self.cli = self.home / 'approved executable'
+        self.marker = self.home / 'executable-started'
+        self.cli.write_text('#!/bin/sh\nprintf started > "$HOME/executable-started"\nexit 77\n')
+        self.cli.chmod(0o700)
+        self.directory = self.home / '.dev-review'
+        self.descriptor = self.directory / 'routes.json'
+        self.args = ('--cli', str(self.cli), '--profile', str(self.profile))
+        self.initial_auth = self.snapshot(self.auth)
+        self.addCleanup(self.verify_custody)
+
+    def snapshot(self, path):
+        info = path.stat()
+        return path.read_bytes(), info.st_ino, info.st_mtime_ns, info.st_uid, stat.S_IMODE(info.st_mode)
+
+    def verify_custody(self):
+        self.assertEqual(self.snapshot(self.auth), self.initial_auth)
+        self.assertFalse(self.marker.exists(), 'setup or diagnostics executed the selected reviewer')
+
+    def bootstrap(self, *args, rc=0, says=None, home=None):
+        env = {'HOME': str(self.home if home is None else home),
+               'PATH': os.pathsep.join((str(Path(sys.executable).parent), os.defpath)),
+               'CODEX_HOME': str(self.home / 'unapproved-env-profile'),
+               'GH_TOKEN': 'synthetic-must-not-be-used'}
+        out = subprocess.run(['/bin/bash', str(SCRIPTS.parent / 'bootstrap.sh'), '--reviewer', *args],
+                             env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(out.returncode, rc, (out.stdout, out.stderr))
+        if says:
+            self.assertIn(says, out.stdout + out.stderr)
+        self.assertNotIn(str(self.home), out.stdout + out.stderr)
+        self.assertNotIn('synthetic', out.stdout + out.stderr)
+
+    def add_acl(self, path, entry):
+        subprocess.run(['/bin/chmod', '+a', entry, str(path)], env={}, check=True, timeout=10)
+
+    def acl_metadata(self, path):
+        return subprocess.run(['/bin/ls', '-blde', str(path)], env={'LC_ALL': 'C'},
+                              check=True, capture_output=True, timeout=10).stdout
+
+    def posix_acl(self, path, kind, grant, *, owner=7):
+        # Linux POSIX ACL xattr v2: owner, named user, group, access mask, other.
+        nobody = 65534 if os.getuid() != 65534 else 65533
+        undefined = 0xffffffff
+        data = struct.pack('<I', 2) + b''.join(
+            struct.pack('<HHI', tag, perms, uid)
+            for tag, perms, uid in [(1, owner, undefined), (2, grant, nobody), (4, 0, undefined),
+                                    (16, grant, undefined), (32, 0, undefined)])
+        key = 'system.posix_acl_' + kind
+        os.setxattr(path, key, data)
+        return os.getxattr(path, key)
+
+    def expected(self):
+        return [dict(name='bundled-chatgpt-codex', kind='codex', repository_id=1459458379,
+                     timeout=360, credential_store='file', cli=str(self.cli), profile=str(self.profile))]
+
+    def test_fresh_repeat_deleted_leaf_and_directory(self):
+        self.bootstrap('check', rc=1, says='no standard Dev reviewer descriptor')
+        self.assertFalse(self.directory.exists())
+        self.bootstrap('install', *self.args, says='Installed')
+        self.bootstrap('check', says='Runtime and account are not verified')
+        self.assertEqual(runner.config(self.descriptor), self.expected())
+        self.assertEqual(self.directory.stat().st_uid, os.getuid())
+        self.assertEqual(stat.S_IMODE(self.directory.stat().st_mode), 0o700)
+        original = self.snapshot(self.descriptor)
+        self.assertEqual(original[-2:], (os.getuid(), 0o600))
+        self.assertNotIn(self.initial_auth[0].strip(), original[0])
+        for args in (self.args, ()):
+            self.bootstrap('install', *args, says='unchanged')
+            self.assertEqual(self.snapshot(self.descriptor), original)
+        for remove_directory in (False, True):
+            self.descriptor.unlink()
+            if remove_directory:
+                self.directory.rmdir()
+            self.bootstrap('check', rc=1, says='no standard Dev reviewer descriptor')
+            self.bootstrap('install', *self.args, says='Installed')
+            self.assertEqual(self.descriptor.read_bytes(), original[0])
+            self.assertEqual(set(self.directory.iterdir()), {self.descriptor})
+
+    def test_preserves_bound_profile_and_does_not_pin_executable_bytes(self):
+        self.bootstrap('install', *self.args)
+        existing = self.snapshot(self.descriptor)
+        other = self.home / 'other profile'
+        other.mkdir()
+        self.bootstrap('install', '--cli', str(self.cli), '--profile', str(other),
+                       rc=1, says='different reviewer binding')
+        self.cli.write_text('#!/bin/sh\nexit 42\n')
+        self.bootstrap('check', says='Runtime and account are not verified')
+        self.bootstrap('install', *self.args, says='unchanged')
+        self.assertEqual(self.snapshot(self.descriptor), existing)
+        self.assertEqual(list(other.iterdir()), [])
+
+    def test_concurrent_placement_preserves_winning_descriptor(self):
+        installation = runner.load('review_installation')
+        link = os.link
+        original = b'{"scope":"personal", "routes":' + contract.canonical(self.expected()) + b'}\n'
+
+        def concurrent_selection(*args, **kwargs):
+            self.descriptor.write_bytes(original)
+            self.descriptor.chmod(0o600)
+            return link(*args, **kwargs)
+
+        with patch.object(installation.os, 'link', side_effect=concurrent_selection):
+            with self.assertRaisesRegex(installation.Invalid, 'placement changed'):
+                installation.install(self.home, str(self.cli), str(self.profile), runner.parse_config, contract)
+        self.assertEqual(self.descriptor.read_bytes(), original)
+        self.assertEqual(set(self.directory.iterdir()), {self.descriptor})
+        self.bootstrap('install', *self.args, says='unchanged')
+
+    def test_refuses_missing_and_invalid_prerequisites_before_writing(self):
+        self.bootstrap('install', rc=1, says='no reviewer descriptor')
+        self.bootstrap('install', '--cli', str(self.cli), rc=1, says='supply both')
+        self.bootstrap('install', '--cli', 'codex', '--profile', str(self.profile),
+                       rc=1, says='invalid ordinary Dev reviewer descriptor')
+        self.bootstrap('install', '--cli', str(self.cli) + '/', '--profile', str(self.profile),
+                       rc=1, says='missing or not executable')
+        self.cli.chmod(0o600)
+        self.bootstrap('install', *self.args, rc=1, says='missing or not executable')
+        self.cli.chmod(0o700)
+        self.bootstrap('install', '--cli', str(self.cli), '--profile', str(self.home / 'absent'),
+                       rc=1, says='profile is missing')
+        empty = self.home / 'empty'
+        empty.mkdir()
+        alternate = ('--cli', str(self.cli), '--profile', str(empty))
+        self.bootstrap('install', *alternate, rc=1, says='has no file-store credential')
+        (empty / 'auth.json').symlink_to(self.auth)
+        self.bootstrap('install', *alternate, rc=1, says='nonempty owned regular file')
+        self.assertFalse(self.directory.exists())
+
+    def test_standard_home_protects_ancestor_and_alias_names(self):
+        shared = self.home / 'shared'
+        shared.mkdir()
+        shared.chmod(0o777)
+        nested = shared / 'nested'
+        nested.mkdir(mode=0o700)
+        alias = self.home / 'alias'
+        alias.symlink_to(nested)
+        for path in (nested, alias):
+            self.bootstrap('install', *self.args, home=path, rc=1, says='writable non-sticky ancestor')
+            self.assertFalse((nested / '.dev-review').exists())
+        shared.chmod(0o1777)
+        alias.unlink()
+        alias.symlink_to('shared/nested')
+        inside = shared / 'inner-alias'
+        inside.symlink_to('../alias')
+        self.bootstrap('install', *self.args, home=inside, says='Installed')
+        dest = nested / '.dev-review' / 'routes.json'
+        original = self.snapshot(dest)
+        self.bootstrap('check', home=alias, says='Runtime and account are not verified')
+        self.bootstrap('install', *self.args, home=nested, says='unchanged')
+        shared.chmod(0o777)
+        # A valid target cannot rescue an alias whose own name is unprotected.
+        target = self.home / 'safe-target'
+        target.mkdir()
+        self.bootstrap('install', *self.args, home=target, says='Installed')
+        external = shared / 'alias-to-safe-target'
+        external.symlink_to(target)
+        self.bootstrap('check', home=external, rc=1, says='writable non-sticky ancestor')
+        self.bootstrap('check', home=nested, rc=1, says='writable non-sticky ancestor')
+        self.assertEqual(self.snapshot(dest), original)
+
+    def test_refuses_inherited_acl_before_creating_directory_or_staging_file(self):
+        if sys.platform == 'linux':
+            original = self.posix_acl(self.home, 'default', 7)
+            self.bootstrap('install', *self.args, says='Installed')
+            for path in (self.directory, self.descriptor):
+                self.assertEqual(path.stat().st_mode & 0o077, 0)
+                entries = os.getxattr(path, 'system.posix_acl_access')[4:]
+                self.assertIn((16, 0, 0xffffffff), struct.iter_unpack('<HHI', entries))
+            self.assertEqual(os.getxattr(self.home, 'system.posix_acl_default'), original)
+            self.bootstrap('check', says='Runtime and account are not verified')
+            return
+        grant = 'everyone allow list,search,readattr,file_inherit,directory_inherit'
+        self.add_acl(self.home, grant)
+        home_acl = self.acl_metadata(self.home)
+        self.bootstrap('install', *self.args, rc=1, says='inheritable ACL grant')
+        self.assertFalse(self.directory.exists())
+        self.assertEqual(self.acl_metadata(self.home), home_acl)
+        # Keep the second fixture on a separate ancestry so the first grant cannot propagate.
+        with tempfile.TemporaryDirectory(prefix='dev-review-acl-stage-') as alternate:
+            other = Path(alternate).resolve()
+            directory = other / '.dev-review'
+            directory.mkdir(mode=0o700)
+            self.add_acl(directory, 'everyone allow read,file_inherit,only_inherit')
+            original = self.acl_metadata(directory)
+            self.bootstrap('install', *self.args, home=other, rc=1, says='inheritable ACL grant')
+            self.assertEqual(list(directory.iterdir()), [])
+            self.assertEqual(self.acl_metadata(directory), original)
+
+    def test_preserves_existing_acl_and_refuses_excess_access(self):
+        self.bootstrap('install', *self.args)
+        if sys.platform == 'linux':
+            for path in (self.descriptor, self.directory):
+                original = self.posix_acl(path, 'access', 5)
+                self.bootstrap('check', rc=1, says='owner-only')
+                self.bootstrap('install', *self.args, rc=1, says='owner-only')
+                self.assertEqual(os.getxattr(path, 'system.posix_acl_access'), original)
+            return
+        # An ancestor ACL that cannot mutate a name, and a deny ACL, are not custody failures.
+        self.add_acl(self.home, 'everyone allow list,search')
+        self.add_acl(self.directory, 'everyone deny writesecurity')
+        self.add_acl(self.auth, 'everyone allow read')
+        old_credential_acl = self.acl_metadata(self.auth)
+        self.bootstrap('check', says='Runtime and account are not verified')
+        self.add_acl(self.descriptor, 'everyone allow read')
+        prior = self.snapshot(self.descriptor)
+        descriptor_acl = self.acl_metadata(self.descriptor)
+        for action in ('check', 'install'):
+            self.bootstrap(action, rc=1, says='ACL grant that does not protect its custody')
+        self.assertEqual(self.snapshot(self.descriptor), prior)
+        self.assertEqual(self.acl_metadata(self.descriptor), descriptor_acl)
+        self.add_acl(self.directory, 'everyone allow search')
+        directory_acl = self.acl_metadata(self.directory)
+        self.bootstrap('install', *self.args, rc=1, says='ACL grant that does not protect its custody')
+        self.assertEqual(self.acl_metadata(self.directory), directory_acl)
+        self.assertEqual(self.acl_metadata(self.descriptor), descriptor_acl)
+        self.assertEqual(self.acl_metadata(self.auth), old_credential_acl)
+
+    def test_inherited_acl_cannot_leave_an_unreadable_descriptor(self):
+        self.directory.mkdir(mode=0o700)
+        if sys.platform == 'linux':
+            key = 'system.posix_acl_default'
+            previous = self.posix_acl(self.directory, 'default', 7, owner=2)
+            read_acl = lambda: os.getxattr(self.directory, key)
+        else:
+            self.add_acl(self.directory, 'everyone deny read,file_inherit,only_inherit')
+            read_acl = lambda: self.acl_metadata(self.directory).splitlines()[1:]
+            previous = read_acl()
+        self.bootstrap('install', *self.args, rc=1, says='staged reviewer descriptor')
+        self.assertEqual(list(self.directory.iterdir()), [])
+        self.assertEqual(read_acl(), previous)
+        self.bootstrap('check', rc=1, says='no standard Dev reviewer descriptor')
+
+    def test_restrictive_inheritance_does_not_leave_a_new_unusable_directory(self):
+        if sys.platform == 'linux':
+            previous = self.posix_acl(self.home, 'default', 7, owner=3)
+            read_acl = lambda: os.getxattr(self.home, 'system.posix_acl_default')
+        else:
+            self.add_acl(self.home, 'everyone deny list,directory_inherit,only_inherit')
+            read_acl = lambda: self.acl_metadata(self.home).splitlines()[1:]
+            previous = read_acl()
+        self.bootstrap('install', *self.args, rc=1, says='cannot use the private reviewer location')
+        self.assertFalse(self.directory.exists())
+        self.assertEqual(read_acl(), previous)
+
+    def test_darwin_cleanup_denials_refuse_before_placement(self):
+        if sys.platform != 'darwin':
+            return
+        owner = pwd.getpwuid(os.geteuid()).pw_name
+        for kind, subject, rights in (
+                ('file', 'everyone', 'delete,file_inherit,only_inherit'),
+                ('file', 'everyone', 'read,delete,file_inherit,only_inherit'),
+                ('directory', 'everyone', 'list,delete,directory_inherit,only_inherit'),
+                ('file', 'everyone', 'delete_child'),
+                ('file', f'user:{owner}', 'delete_child')):
+            with self.subTest(kind=kind, rights=rights), tempfile.TemporaryDirectory(prefix='dev-review-cleanup-') as root:
+                home = Path(root).resolve()
+                directory = home / '.dev-review'
+                parent = home
+                if kind == 'file':
+                    directory.mkdir(mode=0o700)
+                    parent = directory
+                self.add_acl(parent, f'{subject} deny {rights}')
+                before = self.acl_metadata(parent).splitlines()[1:]
+                self.bootstrap('install', *self.args, home=home, rc=1,
+                               says=f'ACL may prevent removing a newly created {kind}')
+                self.bootstrap('check', home=home, rc=1, says='no standard Dev reviewer descriptor')
+                if kind == 'file':
+                    self.assertEqual(list(directory.iterdir()), [])
+                else:
+                    self.assertFalse(directory.exists())
+                self.assertEqual(self.acl_metadata(parent).splitlines()[1:], before)
+
+    def test_darwin_unrelated_named_user_does_not_block_cleanup(self):
+        if sys.platform != 'darwin':
+            return
+        self.assertNotIn(pwd.getpwnam('nobody').pw_uid, (os.getuid(), os.geteuid()))
+        for rights in ('delete,file_inherit,only_inherit', 'delete_child'):
+            with self.subTest(rights=rights), tempfile.TemporaryDirectory(prefix='dev-review-named-deny-') as root:
+                home = Path(root).resolve()
+                directory = home / '.dev-review'
+                directory.mkdir(mode=0o700)
+                self.add_acl(directory, f'user:nobody deny {rights}')
+                acl = self.acl_metadata(directory).splitlines()[1:]
+                self.bootstrap('install', *self.args, home=home, says='Installed')
+                self.bootstrap('check', home=home, says='Runtime and account are not verified')
+                descriptor = directory / 'routes.json'
+                before = self.snapshot(descriptor)
+                self.assertEqual(runner.config(descriptor), self.expected())
+                self.bootstrap('install', *self.args, home=home, says='unchanged')
+                self.assertEqual(self.snapshot(descriptor), before)
+                self.assertEqual(list(directory.iterdir()), [descriptor])
+                self.assertEqual(self.acl_metadata(directory).splitlines()[1:], acl)
+
+    def test_darwin_unknown_acl_uuid_is_not_treated_as_a_named_user(self):
+        if sys.platform == 'darwin':
+            storage = runner.load('review_installation').storage
+            self.assertFalse(storage.unrelated_named_user(storage.darwin_acl(), uuid.uuid4().bytes))
+
+    def test_cleanup_acl_distinguishes_children_and_preserves_existing_selection(self):
+        self.directory.mkdir(mode=0o700)
+        if sys.platform == 'darwin':
+            self.add_acl(self.directory, 'everyone deny delete,directory_inherit,only_inherit')
+        self.bootstrap('install', *self.args, says='Installed')
+        before = self.snapshot(self.descriptor)
+        if sys.platform == 'darwin':
+            self.add_acl(self.directory, 'everyone deny delete,file_inherit,only_inherit')
+        self.bootstrap('check', says='Runtime and account are not verified')
+        self.bootstrap('install', *self.args, says='unchanged')
+        self.assertEqual(self.snapshot(self.descriptor), before)
+        self.assertEqual(list(self.directory.iterdir()), [self.descriptor])
+
+    def test_ancestor_acl_that_can_change_names_is_not_safe_with_private_mode(self):
+        parent = self.home / 'ancestor'
+        parent.mkdir(mode=0o700)
+        nested = parent / 'nested'
+        nested.mkdir(mode=0o700)
+        if sys.platform == 'linux':
+            prior = self.posix_acl(parent, 'access', 3)
+            self.bootstrap('install', *self.args, home=nested, rc=1, says='writable non-sticky ancestor')
+            self.assertFalse((nested / '.dev-review').exists())
+            self.assertEqual(os.getxattr(parent, 'system.posix_acl_access'), prior)
+            return
+        self.add_acl(parent, 'everyone allow delete_child')
+        prior = self.acl_metadata(parent)
+        self.bootstrap('install', *self.args, home=nested, rc=1, says='ACL grant that does not protect its custody')
+        self.assertFalse((nested / '.dev-review').exists())
+        self.assertEqual(self.acl_metadata(parent), prior)
+
+    def test_unverifiable_platform_reports_without_creating(self):
+        installation = runner.load('review_installation')
+        with patch.object(installation.storage.sys, 'platform', 'unsupported-fixture'):
+            with self.assertRaisesRegex(installation.Invalid, 'cannot verify.*platform'):
+                installation.install(self.home, str(self.cli), str(self.profile), runner.parse_config, contract)
+        self.assertFalse(self.directory.exists())
+
+    def test_staging_checks_acl_before_writing_and_removes_rejected_artifact(self):
+        installation = runner.load('review_installation')
+        open_file = os.open
+        staged = []
+
+        def new_staging_acl(path, flags, *args, **kwargs):
+            fd = open_file(path, flags, *args, **kwargs)
+            if isinstance(path, str) and path.startswith('.routes-') and flags & os.O_EXCL:
+                staged.append(os.fstat(fd).st_size)
+                if sys.platform == 'darwin':
+                    self.add_acl(self.directory / path, 'everyone allow read')
+                else:
+                    self.posix_acl(self.directory / path, 'access', 4)
+            return fd
+
+        with patch.object(installation.os, 'open', side_effect=new_staging_acl):
+            with self.assertRaisesRegex(installation.Invalid, 'ACL grant|owner-only'):
+                installation.install(self.home, str(self.cli), str(self.profile), runner.parse_config, contract)
+        self.assertEqual(staged, [0])
+        self.assertFalse(self.directory.exists())
+
+    def test_refuses_invalid_and_unsafe_existing_state_without_replacement(self):
+        self.directory.mkdir(mode=0o700)
+        for raw in (b'not JSON', b'{"scope":"personal","scope":"personal","routes":[]}',
+                    contract.canonical({'scope': 'personal', 'routes': self.expected() * 2}),
+                    contract.canonical({'scope': 'personal', 'routes': [dict(self.expected()[0], timeout=90)]})):
+            self.descriptor.write_bytes(raw)
+            self.descriptor.chmod(0o600)
+            prior = self.snapshot(self.descriptor)
+            self.bootstrap('check', rc=1, says='descriptor')
+            self.bootstrap('install', *self.args, rc=1, says='descriptor')
+            self.assertEqual(self.snapshot(self.descriptor), prior)
+        raw = contract.canonical({'scope': 'personal', 'routes': self.expected()})
+        self.descriptor.write_bytes(raw)
+        self.descriptor.chmod(0o644)
+        self.bootstrap('install', *self.args, rc=1, says='owner-only regular file')
+        self.assertEqual(stat.S_IMODE(self.descriptor.stat().st_mode), 0o644)
+        self.descriptor.unlink()
+        other = self.home / 'unchanged'
+        other.write_bytes(raw)
+        other.chmod(0o600)
+        before = self.snapshot(other)
+        self.descriptor.symlink_to(other)
+        self.bootstrap('install', *self.args, rc=1, says='cannot use the private reviewer location')
+        self.assertTrue(self.descriptor.is_symlink())
+        self.assertEqual(self.snapshot(other), before)
+        self.descriptor.unlink()
+        self.directory.chmod(0o755)
+        self.bootstrap('install', *self.args, rc=1, says='directory must be owner-only')
+        self.assertFalse(self.descriptor.exists())
+        self.directory.rmdir()
+        self.directory.symlink_to(self.profile)
+        self.bootstrap('install', *self.args, rc=1, says='cannot use the private reviewer location')
+        self.assertTrue(self.directory.is_symlink())
+        self.assertEqual(set(self.profile.iterdir()), {self.auth})
+
+    def test_request_discovery_and_explicit_precedence_without_github_or_provider(self):
+        self.bootstrap('install', *self.args)
+        explicit = self.home / 'existing selection.json'
+        selected = [dict(name='previous-selection', kind='local', repository_id=1459458379,
+                         timeout=18, port=40123, model='fixture-only')]
+        explicit.write_bytes(contract.canonical({'scope': 'personal', 'routes': selected}))
+        explicit.chmod(0o600)
+        prior = self.snapshot(explicit)
+        self.bootstrap('check', '--config', str(explicit), says='Explicit reviewer descriptor is valid')
+        state = self.home / 'state'
+
+        def request(*args):
+            with patch.dict(os.environ, {'HOME': str(self.home)}), \
+                    patch.object(sys, 'argv', ['review_runner.py', 'request', '--pr', '2',
+                                               '--state', str(state), *args]):
+                previous = os.umask(0o077)
+                try:
+                    return runner.main()
+                finally:
+                    os.umask(previous)
+
+        with patch.object(runner.creation, 'Github') as github, \
+                patch.object(runner, 'capture', return_value='pass') as capture:
+            self.assertEqual(request(), 0)
+            self.assertEqual(capture.call_args.args[5], self.expected())
+            self.assertEqual(request('--config', str(explicit)), 0)
+            self.assertEqual(capture.call_args.args[5], selected)
+            capture.reset_mock()
+            github.reset_mock()
+            self.assertEqual(request('--config', str(self.home / 'missing explicit')), 1)
+            self.directory.chmod(0o755)
+            self.assertEqual(request(), 1)
+            capture.assert_not_called()
+            github.assert_not_called()
+            self.assertEqual(request('--config', str(explicit)), 0)
+            self.assertEqual(capture.call_args.args[5], selected)
+            capture.reset_mock()
+            github.reset_mock()
+            self.directory.chmod(0o700)
+            self.descriptor.unlink()
+            self.assertEqual(request(), 1)
+            capture.assert_not_called()
+            github.assert_not_called()
+        self.assertEqual(self.snapshot(explicit), prior)
+        rows = [contract.parse(line) for line in (state / 'progress.jsonl').read_bytes().splitlines()]
+        self.assertEqual([row['stage'] for row in rows], ['preflight_rejected'] * 3)
+        self.assertTrue(all('No reviewer was started.' in row['reason'] for row in rows))
 
 
 class SharedContextCaptureTests(unittest.TestCase):
     paths = ('same', 'equal-elsewhere', 'empty', 'changed', 'edge', 'mode', 'edge-mode', 'removed', 'added')
     ordinary_enrollment = dict(repository_id=1459458379, repository_names=['KleinPerkins/dev'],
                                enabled=True, portable_review='v2')
+    signing_policy = dict(portable_review_tag_ruleset=17, portable_review_tag_writer=13,
+                          portable_review_tag_ruleset_revision='2026-01-01T00:00:00Z',
+                          portable_review_signers={'fixture': 'not-used'})
     edge_prefix = 'e\u0301😃\r\n' * 10
     edge_suffix = '漢\n"\\' * 12
 
@@ -346,12 +814,13 @@ for event in (dict(type='thread.started',thread_id='fixture'),dict(type='turn.st
         compact['context']['edge'] = dict(base=before, head_edge_edit=[50, 'new\n!', 49])
         return pr, explicit, compact, comment(prior, 101)
 
-    def frame(self, packet):
-        return contract.canonical(dict(packet=packet, instructions=contract.RUBRIC+runner.SHARED_CONTEXT,
+    def frame(self, packet, *, ordinary=False):
+        return contract.canonical(dict(packet=packet, instructions=contract.RUBRIC + ('' if ordinary else runner.SHARED_CONTEXT),
                                        response_schema=contract.REPORT_SCHEMA))
 
     def capture_case(self, source, result, *, refusal=None, expected='pass', attestation='exact', drift=False,
-                     routes=None, paths=None, repo=None, preflight_only=False, ordinary=False):
+                     routes=None, paths=None, repo=None, preflight_only=False, preflight_history=False,
+                     ordinary=False, cap=2_097_152, refusal_type=contract.Invalid):
         pr, explicit, compact, prior = source
         pr = dict(pr)
         history = [dict(body='unrelated', id=i, user={'id': 1, 'type': 'User'}) for i in range(1,101)]
@@ -411,22 +880,22 @@ for event in (dict(type='thread.started',thread_id='fixture'),dict(type='turn.st
                 observed[attestation] = 'unattributed'
             return observed == [attempt, route, frame, raw]
 
-        real_freeze = runner.freeze
+        real_freeze = runner._freeze
 
         def refreeze(*args, **kw):
-            packet = real_freeze(*args, **kw)
+            packet, limit = real_freeze(*args, **kw)
             if drift == 'context' and proofs:
                 packet['context']['edge']['head_edge_edit'][1] += 'drift'
-            return packet
+            return packet, limit
 
         with tempfile.TemporaryDirectory(dir=self.root) as state, \
-                patch.object(runner, 'freeze', side_effect=refreeze), \
+                patch.object(runner, '_freeze', side_effect=refreeze), \
                 patch.object(runner, 'run_child', side_effect=observe) as child:
             args = (api, Path(state), repo or self.repo, 'KleinPerkins/dev', 2,
-                    routes or [self.route], paths or self.paths)
+                    routes or [self.route], self.paths if paths is None else paths)
             options = {} if ordinary else {'_shared': (self.pin, attest)}
             if refusal:
-                with self.assertRaisesRegex(contract.Invalid, refusal):
+                with self.assertRaisesRegex(refusal_type, refusal):
                     runner.capture(*args, **options)
             else:
                 self.assertEqual(runner.capture(*args, **options), expected)
@@ -436,7 +905,9 @@ for event in (dict(type='thread.started',thread_id='fixture'),dict(type='turn.st
                 self.assertEqual([row['stage'] for row in events], ['preflight_started', 'preflight_rejected'])
                 self.assertTrue(all('attempt' not in row for row in events))
                 child.assert_not_called()
-                self.assertEqual((reads, posts, proofs, checked), ([], [], [], []))
+                self.assertEqual((reads, posts, proofs, checked), ([1, 2] if preflight_history else [], [], [], []))
+                if preflight_history:
+                    self.assertIn(f'{cap:,} bytes', events[-1]['reason'])
         if posts:
             self.assertEqual(reads, [1,2,1,2])
             if not ordinary:
@@ -468,6 +939,27 @@ for event in (dict(type='thread.started',thread_id='fixture'),dict(type='turn.st
                 self.capture_case((pr, None, None, None), report(), preflight_only=True,
                                   refusal='shared context requires ordinary Dev v2')
 
+    def test_signed_or_disabled_policy_retains_incumbent_envelope_limit(self):
+        def source(policy, value, trusted='fixture policy'):
+            pr = self.source(value, trusted, enrollment=dict(self.ordinary_enrollment, **policy))
+            packet = runner.freeze(self.repo, 'KleinPerkins/dev', pr, pr['base']['sha'], self.paths)
+            packet.update(prior_blockers=[], prior_p3=[])
+            return pr, packet, None, None
+
+        overhead = len(self.frame(source(self.signing_policy, 'tail')[1], ordinary=True))
+        cases = [(self.signing_policy, 1_048_576), ({'enabled': False}, 1_048_577),
+                 *[({key: None}, 1_048_577) for key in self.signing_policy]]
+        for policy, size in cases:
+            with self.subTest(policy=policy, size=size):
+                count, fill = divmod(size-overhead, 4)
+                src = source(policy, 'x'*count+'tail', 'fixture policy'+'x'*fill)
+                self.assertEqual(len(self.frame(src[1], ordinary=True)), size)
+                oversize = size > 1_048_576
+                _, _, posts, proofs, _ = self.capture_case(
+                    src, report(), ordinary=True, preflight_only=oversize, preflight_history=oversize,
+                    refusal='review packet exceeds limit' if oversize else None, cap=1_048_576)
+                self.assertEqual((len(posts), len(proofs)), (0, 0) if oversize else (1, 1))
+
     def test_default_capture_sends_both_changed_sides_explicitly(self):
         clear = report(resolutions=[dict(id='empty-input', evidence='The changed fixture extends coverage.')])
         with patch.object(runner, '_edge_edit', side_effect=AssertionError('ordinary capture encoded an edge')):
@@ -480,13 +972,14 @@ for event in (dict(type='thread.started',thread_id='fixture'),dict(type='turn.st
         for token in ('A', '漢😃\r\n"\\'):
             width = 2*(len(contract.canonical(token))-2)
             for delta in (-1,0,1):
-                size = runner.MAX_INPUT+delta
+                size = 1_048_576+delta
                 with self.subTest(token=token,size=size):
                     count, fill = divmod(size-overhead,width)
                     src = self.source(token*count+'tail','fixture policy'+'x'*fill)
                     self.assertEqual(len(self.frame(src[2])),size)
                     api, history, posts, proofs, checked = self.capture_case(
-                        src,clear,expected='unavailable' if delta>0 else 'pass')
+                        src, clear, preflight_only=delta>0, preflight_history=delta>0,
+                        refusal='review packet exceeds limit' if delta>0 else None, cap=1_048_576)
                     self.assertEqual((len(posts),len(proofs),len(checked)), (0,0,0) if delta>0 else (1,1,1))
                     if posts:
                         selected, _ = contract.choose_record(history,src[1]['tuple'],datetime.now(timezone.utc),
@@ -496,6 +989,106 @@ for event in (dict(type='thread.started',thread_id='fixture'),dict(type='turn.st
                         with self.assertRaises(contract.Invalid):
                             runner.ready(api,self.repo,'KleinPerkins/dev',2)
                         self.assertEqual(posts,[])
+
+    def test_ordinary_full_frame_boundary_with_history(self):
+        _, sample, _, _ = self.source('tail')
+        overhead = len(self.frame(sample, ordinary=True))
+        clear = report(resolutions=[dict(id='empty-input', evidence='The changed fixture extends coverage.')])
+        for token in ('Z', '漢😃\r\n"\\'):
+            width = 4*(len(contract.canonical(token))-2)
+            for size in (2_097_151, 2_097_152, 2_097_153):
+                with self.subTest(token=token, size=size):
+                    count, fill = divmod(size-overhead, width)
+                    src = self.source(token*count+'tail','fixture policy'+'x'*fill)
+                    self.assertEqual(len(self.frame(src[1], ordinary=True)), size)
+                    oversize = size > 2_097_152
+                    _, _, posts, proofs, checked = self.capture_case(
+                        src, clear, ordinary=True, preflight_only=oversize, preflight_history=oversize,
+                        refusal='review packet exceeds limit' if oversize else None)
+                    self.assertEqual((len(posts), len(proofs), checked), (0, 0, []) if oversize else (1, 1, []))
+                    if posts:
+                        published = contract.parse(posts[0]['body'].removeprefix(contract.MARKER))
+                        self.assertEqual(published['p3'][0]['id'], 'prior-p3')
+
+    def minimal_pr(self, raw_enrollment, data):
+        files = {'.github': {'review-enrollments.json': raw_enrollment}, '_ops': {'POLICY.md': b'fixture policy'}}
+        base = self.commit_object(files)
+        head = self.commit_object(dict(files, added=data), base)
+        self.git('checkout', '-q', '--detach', head)
+        identity = {'id': self.route['repository_id']}
+        return dict(number=2, node_id='PR_fixture', state='open', draft=True, merged=False, user=self.owner,
+                    head=dict(sha=head, repo=identity), base=dict(sha=base, ref='main', repo=identity))
+
+    def test_enrollment_requires_utf8_and_preserves_exact_raw_hash(self):
+        text = json.dumps(self.ordinary_enrollment, indent=2) + '\n'
+        for encoded in (text.encode('utf-16'), text.encode('utf-32')):
+            pr = self.minimal_pr(encoded, b'source\n')
+            self.capture_case((pr, None, None, None), report(), ordinary=True, paths=(), preflight_only=True,
+                              refusal='invalid start byte', refusal_type=UnicodeDecodeError)
+        utf8 = codecs.BOM_UTF8 + text.encode('utf-8')
+        pr = self.minimal_pr(utf8, b'source\n')
+        frozen = runner.freeze(self.repo, 'KleinPerkins/dev', pr, pr['base']['sha'], [])
+        self.assertEqual(frozen['tuple']['policy_sha256'], contract.digest(utf8))
+        self.assertNotEqual(frozen['tuple']['policy_sha256'], contract.digest(contract.canonical(self.ordinary_enrollment)))
+        duplicate = codecs.BOM_UTF8 + text.replace('"enabled": true', '"enabled": true, "enabled": true').encode()
+        pr = self.minimal_pr(duplicate, b'source\n')
+        with self.assertRaisesRegex(contract.Invalid, 'duplicate JSON field'):
+            runner.freeze(self.repo, 'KleinPerkins/dev', pr, pr['base']['sha'], [])
+
+    def test_signed_policy_retains_incumbent_raw_diff_limit(self):
+        policy = contract.canonical(dict(self.ordinary_enrollment, **self.signing_policy))
+        pr = self.minimal_pr(policy, (b'x'*120+b'\n')*9000)
+        base = pr['base']['sha']
+        self.assertGreater(len(self.git('diff', '--binary', base+'...'+pr['head']['sha'], '--')), 1_048_576)
+        self.capture_case((pr, None, None, None), report(), ordinary=True, paths=(), preflight_only=True,
+                          refusal='empty or oversized review input')
+
+    def test_ordinary_does_not_use_legacy_diff_cap(self):
+        pr = self.minimal_pr(contract.canonical(self.ordinary_enrollment), (b'x'*120+b'\n')*9000)
+        base = pr['base']['sha']
+        diff = self.git('diff', '--binary', base+'...'+pr['head']['sha'], '--')
+        self.assertGreater(len(diff), 1_048_576)
+        packet = runner.freeze(self.repo, 'KleinPerkins/dev', pr, base, [])
+        self.assertEqual(packet['untrusted_candidate_diff'].encode(), diff)
+        self.assertEqual(packet['tuple']['diff_sha256'], contract.digest(diff))
+        packet.update(prior_blockers=[], prior_p3=[])
+        self.assertLess(len(self.frame(packet, ordinary=True)), 2_097_152)
+        _, _, posts, proofs, _ = self.capture_case(
+            (pr, packet, None, None), report(), ordinary=True, paths=())
+        self.assertEqual((len(posts), len(proofs)), (1, 1))
+
+    def test_portable_freezer_preserves_source_refusals(self):
+        pr, _, _, _ = self.source('unchanged')
+        base = pr['base']['sha']
+        freeze = lambda candidate=pr: runner.freeze(self.repo, 'KleinPerkins/dev', candidate, base, [])
+        untracked = self.repo/'untracked'
+        untracked.write_text('dirty')
+        with self.assertRaisesRegex(contract.Invalid, 'dirty repository'):
+            freeze()
+        untracked.unlink()
+        self.git('remote', 'set-url', 'origin', 'https://example.invalid/dev')
+        with self.assertRaisesRegex(contract.Invalid, 'repository remote mismatch'):
+            freeze()
+        self.git('remote', 'set-url', 'origin', 'https://github.com/KleinPerkins/dev.git')
+        same = dict(pr, head=dict(pr['head'], sha=base))
+        with self.assertRaisesRegex(contract.Invalid, 'current HEAD mismatch'):
+            freeze(same)
+        self.git('checkout', '-q', '--detach', base)
+        with self.assertRaisesRegex(contract.Invalid, 'empty or binary review input'):
+            freeze(same)
+        self.git('update-index', '--add', '--cacheinfo', '160000,'+base+',submodule')
+        with self.assertRaisesRegex(contract.Invalid, 'submodule review unsupported'):
+            freeze(same)
+        self.git('update-index', '--force-remove', 'submodule')
+        files = {'.github': {'review-enrollments.json': contract.canonical(self.ordinary_enrollment)},
+                 '_ops': {'POLICY.md': b'fixture policy'}}
+        for data, error, message in ((b'\0', contract.Invalid, 'empty or binary review input'),
+                                     (b'\xff', UnicodeDecodeError, 'invalid start byte')):
+            with self.subTest(data=data):
+                head = self.commit_object(dict(files, invalid=data), base)
+                self.git('checkout', '-q', '--detach', head)
+                with self.assertRaisesRegex(error, message):
+                    freeze(dict(pr, head=dict(pr['head'], sha=head)))
 
     def test_incomplete_adverse_survives_but_never_admits(self):
         src = self.source('same blob')

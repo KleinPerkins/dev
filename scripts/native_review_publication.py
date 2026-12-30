@@ -88,14 +88,29 @@ def stock_inline_content(row, detail, head):
          and lines[1] == rendered(detail['body']), 'stock inline content disagrees with its structured finding')
 
 
+def stock_finding_id(identity, detail, name, anchor, line):
+    root = [*identity, detail['id'], detail['side'], name, anchor, line,
+            detail['category'], detail['title'], detail['body'], detail['why'], detail['verification']]
+    return 'native-' + E.digest(E.canonical(root))[:56]
+
+
+def stock_old_path(detail, item):
+    old = (item['previous_path'] or item['path']) if item['old_blob'] else None
+    need('oldPath' not in detail or (old is not None and detail['oldPath'] == old),
+         'stock oldPath differs from the immutable source')
+    return old
+
+
 def _finding(wrapped, inline, parent, sticky, h, trigger, actor, patches, begin, end, source_catalog):
+    stock_thread_node(wrapped)
+    comment_id = stock_comment_id(wrapped)
     detail = wrapped['finding']
     need(detail.get('state') == wrapped.get('state') == 'open' and detail.get('id') == wrapped.get('id')
          and detail.get('severity') == wrapped.get('sev') and detail['severity'] in PRIORITY
          and detail.get('outside_diff') is False and detail.get('also_at') == []
          and ('optionalSuggestion' not in detail or type(detail['optionalSuggestion']) is bool),
          'ambiguous finding')
-    row = inline[wrapped['thread']]
+    row = inline[comment_id]
     parent = parent[row['pull_request_review_id']]
     prefix = trigger['url']
     name, side, line = path(row['path']), row['side'], row['line']
@@ -119,16 +134,13 @@ def _finding(wrapped, inline, parent, sticky, h, trigger, actor, patches, begin,
          and side == detail.get('side') and name == detail.get('path')
          and all(row.get(k) is None for k in ('start_line', 'start_side', 'original_start_line'))
          and detail.get('startLine') is None
-         and wrapped['commentId'] == detail['threadId'] == row['id']
          and wrapped['url'] == detail['threadUrl'] == row['html_url'] == url,
          'finding does not belong to the exact current publication and changed locus')
     stock_inline_content(row, detail, h)
     anchor = source_catalog['base' if side == 'LEFT' else 'head'].get(part)
     need(E._hex(anchor, 40), 'missing immutable finding blob')
     need(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', detail['id']), 'unsupported stock finding ID')
-    root = [*trigger['identity'], detail['id'], side, part, anchor, line,
-            detail['category'], detail['title'], detail['body'], detail['why'], detail['verification']]
-    finding = dict(id='native-' + E.digest(E.canonical(root))[:56], source_label=detail['severity'],
+    finding = dict(id=stock_finding_id(trigger['identity'], detail, part, anchor, line), source_label=detail['severity'],
                    source_meaning=PRIORITY[detail['severity']], path=part, line=line,
                    title=detail['title'], source_ref=url,
                    combined_detail={field: detail[field] for field in ('body', 'why', 'verification')})
@@ -345,18 +357,38 @@ def immutable_stock_fields(wrapper):
     ])
 
 
-def stock_retained_identity(wrapper, before, *, observable=False):
+def stock_thread_node(wrapper, *, required=False):
+    if not required and 'threadId' not in wrapper:
+        return None
     node = wrapper.get('threadId')
+    need(type(node) is str and re.fullmatch(r'[A-Za-z0-9+/_-]{1,126}={0,2}', node),
+         'invalid stock thread node')
+    return node
+
+
+def stock_comment_id(wrapper, *, node=None):
+    comment_id = wrapper['commentId']
+    thread, nested = wrapper['thread'], wrapper['finding']['threadId']
+    need(E._positive(comment_id) and (
+        (E._positive(thread) and E._positive(nested) and thread == nested == comment_id)
+        or (node is not None and thread == nested == node)), 'invalid stock REST thread identity')
+    return comment_id
+
+
+def stock_retained_identity(wrapper, before, *, observable=False):
+    node = stock_thread_node(wrapper, required=True)
+    old_node = stock_thread_node(before)
+    stock_comment_id(wrapper, node=node if observable else None)
+    stock_comment_id(before, node=old_node if observable else None)
     detail = wrapper['finding']
     compared = wrapper
-    if (observable and before.get('threadId') == node
+    if (observable and old_node == node
             and wrapper['thread'] == detail['threadId'] == node
             and before['thread'] == before['finding']['threadId'] == before['commentId']):
         # Stock reloads the previous wrapper's GraphQL node in preference to its legacy REST ID.
         compared = dict(wrapper, thread=before['thread'], finding=dict(detail, threadId=before['thread']))
     need(wrapper['finding'].get('isNew', False) is False
-         and type(node) is str and re.fullmatch(r'[A-Za-z0-9+/_-]{1,126}={0,2}', node)
-         and ('threadId' not in before or before['threadId'] == node)
+         and (old_node is None or old_node == node)
          and immutable_stock_fields(compared) == immutable_stock_fields(before),
          'stock finding differs from retained evidence')
 
@@ -367,6 +399,7 @@ def stock_rows(state):
     result = {}
     for wrapper in rows:
         ident, detail = wrapper['id'], wrapper['finding']
+        stock_thread_node(wrapper)
         need(type(ident) is str and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}', ident)
              and ident not in result and detail['id'] == ident
              and wrapper['state'] == detail['state']
@@ -435,6 +468,8 @@ def observable_transitions(state, binding, prior_state, *, located=()):
         need(h not in previous, 'invalid stock predecessor')
         reviewed = (previous + reviewed)[-STOCK_REVIEWED_LIMIT:]
         prior = stock_rows(prior_state)
+        for wrapper in prior.values():
+            stock_comment_id(wrapper, node=wrapper.get('threadId'))
     need(state['head'] == h and state['base'] == base and state['reviewed'] == reviewed,
          'stock publication lacks its exact reviewed history')
     fresh, retained, resolved = {}, {}, {}
@@ -478,17 +513,16 @@ def observable_inline(fresh, reviews, inline, binding, actor):
     parents, comments = index(reviews), index(inline)
     used = set()
     for wrapper in fresh.values():
+        ident = stock_comment_id(wrapper)
         detail = wrapper['finding']
-        row = comments.pop(wrapper['thread'], None)
+        row = comments.pop(ident, None)
         need(row is not None, 'missing exact new stock inline')
-        ident = row['id']
         parent_id = row['pull_request_review_id']
         parent = parents.get(parent_id)
         need(parent is not None and exact_actor(row, actor) and exact_actor(parent, actor)
              and row['original_commit_id'] == row['commit_id'] == parent['commit_id'] == h
              and row['path'] == detail['path'] and row['side'] == detail['side']
              and E._positive(row['line']) and row['original_line'] == row['line'] == detail['line']
-             and wrapper['commentId'] == detail['threadId'] == ident
              and wrapper['url'] == detail['threadUrl'] == row['html_url'] == f'{pr_url}#discussion_r{ident}',
              'new stock inline identity or locus differs')
         stock_inline_content(row, detail, h)
@@ -716,6 +750,9 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
                'identity': (binding['repository_id'], pr, binding['pr_node_id'])}
     for wrapped in open_rows:
         try:
+            if observable:
+                detail = wrapped['finding']
+                stock_old_path(detail, frozen[detail['path']])
             found, parent_id, claim = _finding(wrapped, comments, parents, summary, h, trigger, actor, patches,
                                                begin, updated, scope['source_catalog'])
             finding_key = found['id']

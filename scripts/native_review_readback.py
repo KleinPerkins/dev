@@ -2,9 +2,11 @@
 from functools import lru_cache
 from subprocess import SubprocessError
 
+from native_review_diff import changed
 from native_review_publication import (OBSERVABLE_FALLBACK_SCAN, PRIORITY, PUBLIC_SOURCE_GAPS,
                                        STOCK_REVIEWED_LIMIT, CitationSourceUnavailable, body, marker,
-                                       observable_relocations, observable_transitions, project, stock_line_witness,
+                                       observable_relocations, observable_transitions, project, stock_finding_id,
+                                       stock_line_witness, stock_old_path,
                                        stock_retained_identity, stock_reviewed, stock_rows, stock_terminal)
 from native_review_scope import ScopeError, UnsupportedScope, blob, discover, need
 import review_evidence as evidence
@@ -87,12 +89,39 @@ def observable_origins(history, binding, prior):
     return rows, by_source
 
 
-def observable_history(state, old_state, chain, by_source, binding, active, fixes, locations, source):
+def stock_origin_path(detail, finding, binding, publication, origin_scope, fetch):
+    name, normalized = detail['path'], finding['path']
+    if name == normalized and 'oldPath' not in detail:
+        return
+    need(origin_scope is not None, 'missing original stock Git scope')
+    scope = origin_scope(binding['base_sha'], binding['head_sha'])
+    need(scope['diff_sha256'] == publication['diff_sha256']
+         and evidence.digest(evidence.canonical([item['path'] for item in scope['paths']]))
+         == binding['inventory_sha256'], 'origin Git scope differs from signed stock scope')
+    item = next((item for item in scope['paths'] if item['path'] == name), None)
+    need(item is not None, 'stock finding is absent from its original Git inventory')
+    old = stock_old_path(detail, item)
+    side, line = detail['side'], finding['line']
+    anchor = item['old_blob'] if side == 'LEFT' else item['new_blob']
+    identity = (binding['repository_id'], binding['pr'], binding['pr_node_id'])
+    need(side in ('LEFT', 'RIGHT') and anchor is not None
+         and normalized == (old if side == 'LEFT' else name)
+         and stock_finding_id(identity, detail, normalized, anchor, line) == finding['id'],
+         'stock path differs from the signed original locus')
+    old_text = fetch(item['old_blob']) if old else ''
+    new_text = fetch(item['new_blob']) if item['new_blob'] else ''
+    need((side, line) in changed(scope['patches'][name], old_text, new_text),
+         'stock finding is not at its original changed locus')
+
+
+def observable_history(state, old_state, chain, by_source, binding, active, fixes, locations, source,
+                       origin_scope, fetch):
     heads = [entry['evidence']['binding']['head_sha'] for entry in chain]
     need(stock_reviewed(old_state, heads[-1]) == heads[-STOCK_REVIEWED_LIMIT:],
          'stock reviewed heads differ from retained history')
     publications = {row['evidence']['binding']['head_sha']: row['evidence']['extensions']['publication']
                     for row in chain}
+    bindings = {row['evidence']['binding']['head_sha']: row['evidence']['binding'] for row in chain}
 
     def signed_location(head, key, row):
         saved = publications[head]['threads']['inline'].get(str(key))
@@ -125,12 +154,12 @@ def observable_history(state, old_state, chain, by_source, binding, active, fixe
         original = by_source[wrapper['url']]
         finding = original['finding']
         normalized, digest = finding['id'], original['finding_sha256']
+        head = original['head_sha']
+        stock_origin_path(detail, finding, bindings[head], publications[head], origin_scope, fetch)
         need(normalized not in matched and detail['threadUrl'] == wrapper['url']
              and detail['threadId'] == wrapper['thread']
              and wrapper['thread'] in (wrapper['commentId'], wrapper.get('threadId'))
              and detail['severity'] == finding['source_label']
-             and (detail['path'] == finding['path'] or
-                  (detail['side'] == 'LEFT' and detail.get('oldPath') == finding['path']))
              and (detail['line'] == finding['line'] or ident in located) and detail['title'] == finding['title']
              and all(detail[k] == finding['combined_detail'][k] for k in ('body', 'why', 'verification')),
              'predecessor wrapper differs from its originating finding')
@@ -159,7 +188,8 @@ def observable_history(state, old_state, chain, by_source, binding, active, fixe
     return list(fresh.values())
 
 
-def stock_history(state, origin, *, binding, producer, summary, history, active, fixes, locations=None, source=None):
+def stock_history(state, origin, *, binding, producer, summary, history, active, fixes, locations=None, source=None,
+                  origin_scope=None, fetch=None):
     """Reconcile the designated original publication with its normalized history."""
     need(bool(history), 'missing retained stock predecessor')
     prior, = producer['sticky_update']['previous']
@@ -197,7 +227,8 @@ def stock_history(state, origin, *, binding, producer, summary, history, active,
          and len(old_state['findings']) <= evidence.MAX_REPORT_ROWS,
          'unaccounted predecessor findings')
     if observable:
-        return observable_history(state, old_state, chain, by_source, binding, active, fixes, locations or {}, source)
+        return observable_history(state, old_state, chain, by_source, binding, active, fixes, locations or {}, source,
+                                  origin_scope, fetch)
     need(0 < len(old_state['findings']) == len(row['findings']), 'unaccounted predecessor findings')
     by_source = {finding['source_ref']: evidence._active(finding, old) for finding in row['findings']}
     expected, matched = {}, set()
@@ -292,6 +323,10 @@ def evaluate(git, *, binding, producer, summary, reviews, inline, files, brief_t
         except (GitUnavailable, UnsupportedScope) as error:
             raise CitationSourceUnavailable(str(error)) from error
 
+    @lru_cache(maxsize=4)
+    def original_scope(base, head):
+        return discover(read, base, head)
+
     need(all(policy['severity_maps']['factory'].get(label, {}).get(meaning) == label
              for label, meaning in PRIORITY.items()), 'native policy does not preserve review priorities')
 
@@ -315,7 +350,7 @@ def evaluate(git, *, binding, producer, summary, reviews, inline, files, brief_t
                     break
         return stock_history(state, origin, binding=binding, producer=producer, summary=summary,
                              history=prefix, active=active, fixes=verified_resolutions, locations=locations,
-                             source=source)
+                             source=source, origin_scope=original_scope, fetch=fetch)
 
     relocation_unavailable = False
     try:

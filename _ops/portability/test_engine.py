@@ -16,6 +16,9 @@ SPEC = importlib.util.spec_from_file_location("portability_engine", HERE / "engi
 assert SPEC and SPEC.loader
 engine = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(engine)
+PATHS_SPEC = importlib.util.spec_from_file_location("fixture_paths", HERE.parent / "fixture_paths.py")
+fixture_paths = importlib.util.module_from_spec(PATHS_SPEC)
+PATHS_SPEC.loader.exec_module(fixture_paths)
 
 
 def run_git(repository: Path, *arguments: str) -> str:
@@ -248,16 +251,12 @@ class ManifestContractTests(unittest.TestCase):
 
 class EngineFixture(unittest.TestCase):
     def setUp(self) -> None:
-        self.temporary = tempfile.TemporaryDirectory()
-        self.base = Path(self.temporary.name)
+        self.base = self.enterContext(fixture_paths.private_fixture_root())
         self.sources = self.base / "sources"
         self.sources.mkdir()
         self.root = self.base / "target"
         self.state = self.base / "state"
         self.manifest_path = self.base / "manifest.json"
-
-    def tearDown(self) -> None:
-        self.temporary.cleanup()
 
     def build_engine(
         self,

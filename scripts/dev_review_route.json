@@ -1,0 +1,12 @@
+{
+  "scope": "personal",
+  "routes": [
+    {
+      "name": "bundled-chatgpt-codex",
+      "kind": "codex",
+      "repository_id": 1459458379,
+      "timeout": 360,
+      "credential_store": "file"
+    }
+  ]
+}

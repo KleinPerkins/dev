@@ -44,11 +44,26 @@ coverage with zero P0–P2 findings. The runner records each attempt in a privat
 progress file. The App uses the published result to verify the current PR, head,
 base, diff and policy before it approves and merges.
 
+For enabled ordinary portable v2 review, the complete explicit-context JSON
+envelope may be up to 2 MiB (2,097,152 UTF-8 bytes), inclusive. Count the full
+diff, supplied context, trusted policy, review history, rubric and response
+schema together. A larger envelope is refused before route dispatch. Do not cut
+evidence to fit it. This does not enlarge signed or disabled policy paths, the
+separate shared-context path, legacy capture, or full-tree seed review. The
+60,000-byte GitHub witness still carries only the review result and its bindings.
+
 After activation, open drafts with ordinary GitHub access. Keep the reviewing
-checkout clean and fetch the current base. Put the selected route and fallbacks
-in order in a private JSON file with mode 0600. The top-level fields are
-`scope: personal` and `routes`. Each route has a `name`, `kind`, the authorized
-`repository_id`, and a `timeout` in seconds. Add the fields for the chosen adapter.
+checkout clean and fetch the current base. The [Dev reviewer installation
+runbook](runbooks/dev-reviewer-installation.md) installs or reconstructs the
+existing single bundled Codex route at `~/.dev-review/routes.json`. The runner
+uses that descriptor when `--config` is omitted; an explicit `--config` always
+wins and is not modified by installation. An invalid or missing selection does
+not switch routes.
+
+For existing explicitly selected routes, the private JSON file's top-level
+fields are `scope: personal` and `routes`. Each route has a `name`, `kind`, the
+authorized `repository_id`, and a `timeout` in seconds. The selected adapter
+supplies these additional fields:
 
 | Adapter | Additional fields |
 | --- | --- |
@@ -64,7 +79,7 @@ the reviewer. Set routes only for repositories whose code that reviewer is
 authorized to see.
 
 ```sh
-python3 -I -B scripts/review_runner.py request --pr 123 --config /private/review-routes.json --state /private/review-123
+python3 -I -B scripts/review_runner.py request --pr 123 --state /private/review-123
 python3 -I -B scripts/review_runner.py status --state /private/review-123
 python3 -I -B scripts/review_runner.py ready --pr 123
 ```

@@ -29,6 +29,7 @@
 !/docs/runbooks/gsd-core-lock-requalification.md
 !/docs/runbooks/dev-repo-removal.md
 !/docs/runbooks/dev-successor-adoption.md
+!/docs/runbooks/dev-reviewer-installation.md
 !/docs/local-review.md
 !/docs/pr-creation.md
 !/docs/github-delivery.md

@@ -29,7 +29,7 @@ contract = load('review_contract')
 legacy = load('local_review')
 creation = load('create_review_pr')
 require = contract.require
-MAX_INPUT = legacy.MAX_INPUT
+MAX_INPUT = 2 * 1024 * 1024
 SHARED_CONTEXT = ('\nContext format shared-blob/v1: a context row with exactly "base" (text) and '
                   '"shared_blob": true supplies that same regular-file text and mode at BOTH revisions; '
                   'it is not a deletion. A row with exactly "base" (text) and "head_edge_edit": [p, middle, s] '
@@ -95,7 +95,11 @@ def private_state(path):
 def config(path):
     require(path.is_file() and path.stat().st_uid == os.getuid()
             and path.stat().st_mode & 0o077 == 0, 'review configuration must be private')
-    value = contract.parse(path.read_bytes())
+    return parse_config(path.read_bytes())
+
+
+def parse_config(raw):
+    value = contract.parse(raw)
     require(isinstance(value, dict) and set(value) == {'scope', 'routes'}
             and value['scope'] == 'personal' and isinstance(value['routes'], list)
             and 0 < len(value['routes']) <= 8, 'invalid Personal review configuration')
@@ -177,8 +181,8 @@ def invoke(route, packet, instructions, progress, *, schema=contract.REPORT_SCHE
     return _invoke(route, packet, instructions, progress, schema, envelope(packet, instructions, schema))
 
 
-def _invoke(route, packet, instructions, progress, schema, data):
-    require(len(data) <= MAX_INPUT, 'review packet exceeds limit')
+def _invoke(route, packet, instructions, progress, schema, data, *, max_input=legacy.MAX_INPUT):
+    require(len(data) <= max_input, 'review packet exceeds limit')
     if route['kind'] == 'local':
         body = contract.canonical({'model': route['model'], 'stream': False,
                 'response_format': {'type': 'json_schema', 'json_schema': {
@@ -279,28 +283,44 @@ def page_comments(api, prefix, number):
 
 
 def freeze(repo, name, pr, base, context, *, shared=False):
+    return _freeze(repo, name, pr, base, context, shared=shared)[0]
+
+
+def _freeze(repo, name, pr, base, context, *, shared=False):
     git = lambda *args: legacy.git(repo, *args)
+    head = pr['head']['sha']
+    require(name in creation.NAME_PHASES and all(contract.matching(sha, '[0-9a-f]{40}') for sha in (base, head)),
+            'invalid review repository or revision')
     if shared:
         top = Path(os.fsdecode(git('rev-parse', '--show-toplevel').removesuffix(b'\n')))
         require(Path(repo).resolve() == top.resolve(), 'shared context requires the repository top level')
-    head = pr['head']['sha']
     raw_policy = git('show', base + ':.github/review-enrollments.json')
-    policy = contract.parse(raw_policy)
+    policy = contract.parse(raw_policy.decode('utf-8-sig'))
     require(policy.get('repository_id') == creation.REPOSITORY_ID and name in policy['repository_names']
             and policy.get('portable_review') == 'v2', 'portable review policy is not active on the base')
+    ordinary = policy.get('enabled') is True and not any(key.startswith('portable_review_') for key in policy)
     if shared:
-        require(name == 'KleinPerkins/dev' and policy.get('enabled') is True
-                and not any(key.startswith('portable_review_') for key in policy),
-                'shared context requires ordinary Dev v2')
+        require(name == 'KleinPerkins/dev' and ordinary, 'shared context requires ordinary Dev v2')
+    max_input = MAX_INPUT if ordinary and not shared else legacy.MAX_INPUT
+    remote = git('remote', 'get-url', 'origin').decode().strip()
+    require(remote in (f'git@github.com:{name}.git', f'https://github.com/{name}.git', f'https://github.com/{name}'),
+            'repository remote mismatch')
+    require(git('rev-parse', 'HEAD').decode().strip() == head, 'current HEAD mismatch')
+    require(not any(row.startswith(b'160000 ') for row in git('ls-files', '--stage', '-z').split(b'\0')),
+            'submodule review unsupported')
+    require(not git('status', '--porcelain', '--untracked-files=all', '--ignore-submodules=all'), 'dirty repository')
     merge = git('merge-base', base, head).decode().strip()
     diff = git('diff', '--no-ext-diff', '--no-textconv', '--no-color', '--binary', base + '...' + head, '--')
+    # Preserve both incumbent checks whenever the enlarged ordinary envelope does not apply.
+    if max_input == legacy.MAX_INPUT:
+        require(len(diff)+len(raw_policy) <= legacy.MAX_INPUT, 'empty or oversized review input')
+    require(diff and re.search(rb'^(?:GIT binary patch|Binary files .+ differ)$', diff, re.MULTILINE) is None,
+            'empty or binary review input')
     core = {'repository': name, 'repository_id': creation.REPOSITORY_ID, 'head_sha': head, 'base_sha': base,
             'merge_base_sha': merge, 'diff_sha256': contract.digest(diff), 'policy_sha256': contract.digest(raw_policy)}
-    packet = legacy.frozen_input(repo, dict(core, origin_account='portable-review'), raw_policy)
-    packet.pop('trusted_policy')
-    packet['tuple'] = contract.validate_tuple(dict(core, pr=pr['number'], pr_node_id=pr['node_id']))
-    packet['trusted_policy'] = git('show', base + ':_ops/POLICY.md').decode()
-    packet['context'] = {}
+    packet = {'tuple': contract.validate_tuple(dict(core, pr=pr['number'], pr_node_id=pr['node_id'])),
+              'untrusted_candidate_diff': diff.decode(), 'trusted_policy': git('show', base + ':_ops/POLICY.md').decode(),
+              'context': {}}
     for path in context:
         require(contract.matching(path, '[A-Za-z0-9_./-]+') and not path.startswith(('/', '-'))
                 and all(part not in ('.', '..', '') for part in path.split('/')), 'invalid context path')
@@ -325,7 +345,7 @@ def freeze(repo, name, pr, base, context, *, shared=False):
             if len(contract.canonical(edge)) < len(contract.canonical(revisions)):
                 revisions = edge
         packet['context'][path] = revisions
-    return packet
+    return packet, max_input
 
 
 def inherited(comments, current, sender_id):
@@ -363,7 +383,7 @@ def capture(api, root, repo, name, number, routes, context, *, _shared=None):
         pr, base = target(api, name, number)
         creation.owner(pr['user'])
         check = 'prepare the exact change and requested context'
-        packet = freeze(repo, name, pr, base, context, **options)
+        packet, max_input = _freeze(repo, name, pr, base, context, **options)
         instructions = contract.RUBRIC
         if options:
             require(set(packet['context']) == set(context), 'incomplete review context')
@@ -377,7 +397,9 @@ def capture(api, root, repo, name, number, routes, context, *, _shared=None):
         check = 'verify that the configured routes are allowed for this repository'
         for route in routes:
             require(route['repository_id'] == current['repository_id'], 'route not authorized for this repository')
-        shared_input = envelope(packet, instructions, contract.REPORT_SCHEMA) if options else None
+        check = f'keep the complete review packet within {max_input:,} bytes'
+        data = envelope(packet, instructions, contract.REPORT_SCHEMA)
+        require(len(data) <= max_input, 'review packet exceeds limit')
     except (ValueError, TypeError, KeyError, OSError, legacy.CaptureError, subprocess.SubprocessError):
         status_log(root, stage='preflight_rejected', reason=f'Dev could not {check}. No reviewer was started.')
         raise
@@ -387,15 +409,13 @@ def capture(api, root, repo, name, number, routes, context, *, _shared=None):
         started = contract.utc()
         progress('dispatch')
         try:
-            if shared_input is None:
-                report, raw = invoke(route, packet, instructions, progress)
-            else:
-                report, raw = _invoke(route, packet, instructions, progress, contract.REPORT_SCHEMA, shared_input)
+            report, raw = _invoke(route, packet, instructions, progress, contract.REPORT_SCHEMA, data,
+                                  max_input=max_input)
             contract.validate_report(report)
             require({row['id'] for row in report['resolutions']}
                     <= {row['id'] for row in packet['prior_blockers'] + packet['prior_p3']}, 'unknown resolution')
-            if shared_input is not None:
-                require(attest(attempt, route_sha, contract.digest(shared_input), contract.digest(raw)) is True,
+            if options:
+                require(attest(attempt, route_sha, contract.digest(data), contract.digest(raw)) is True,
                         'shared context interpretation is unverified')
         except (ValueError, OSError, KeyError, TypeError, legacy.CaptureError, subprocess.SubprocessError):
             progress('failed_to_return_a_usable_report')
@@ -411,8 +431,9 @@ def capture(api, root, repo, name, number, routes, context, *, _shared=None):
         require(len(body.encode()) <= contract.MAX_RECORD, 'review record exceeds publication limit')
         # Recheck both frozen bytes and remote identity before publishing any review.
         fresh, fresh_base = target(api, name, number)
-        require(freeze(repo, name, fresh, fresh_base, context, **options) == {k: v for k, v in packet.items()
-                if k not in ('prior_blockers', 'prior_p3')} and page_comments(api, prefix, number) == comments,
+        require(_freeze(repo, name, fresh, fresh_base, context, **options) ==
+                ({k: v for k, v in packet.items() if k not in ('prior_blockers', 'prior_p3')}, max_input)
+                and page_comments(api, prefix, number) == comments,
                 'PR, context, or prior findings changed during review')
         posted = api.call('POST', prefix + f'/issues/{number}/comments', {'body': body})
         require(posted.get('body') == body and posted['user']['id'] == creation.OWNER_ID,
@@ -450,17 +471,65 @@ def ready(api, repo, name, number):
                      'baseRefOid': base}, 'readiness changed concurrently or is unconfirmed')
 
 
+def local_configuration(action, config_path, repository, cli=None, profile=None):
+    if config_path is not None and action != 'install-config':
+        if action == 'request':
+            return config(config_path)
+        try:
+            routes = config(config_path)
+            require(all(route['repository_id'] == creation.REPOSITORY_ID for route in routes),
+                    'route is outside Dev')
+        except (OSError, ValueError, RecursionError) as exc:
+            raise contract.Invalid('explicit reviewer descriptor is invalid, inaccessible or outside Dev') from exc
+        print('Explicit reviewer descriptor is valid. Runtime and account are not verified.')
+        return None
+
+    installation = load('review_installation')
+    require(repository == 'KleinPerkins/dev' and config_path is None,
+            'standard reviewer installation is for KleinPerkins/dev only; use --config for an explicit request')
+    try:
+        home = Path.home()
+        if action == 'install-config':
+            installed = installation.install(home, cli, profile, parse_config, contract)
+            print('Installed the Dev reviewer descriptor.' if installed else 'Dev reviewer descriptor unchanged.')
+            return None
+        raw = installation.read(home)
+        _, fixed = installation.template(contract)
+        routes = installation.validate(raw, parse_config, fixed)
+    except FileNotFoundError as exc:
+        raise contract.Invalid('no standard Dev reviewer descriptor; see bootstrap.sh --reviewer install') from exc
+    except installation.Invalid as exc:
+        raise contract.Invalid(str(exc)) from exc
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise contract.Invalid('cannot use the private reviewer location or the selected prerequisites') from exc
+    if action == 'check-config':
+        print('Dev reviewer descriptor and local prerequisites are present. Runtime and account are not verified.')
+        return None
+    return routes
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('request', 'status', 'ready'))
+    parser.add_argument('action', choices=('request', 'status', 'ready', 'check-config', 'install-config'))
     parser.add_argument('--state', type=Path)
     parser.add_argument('--config', type=Path)
+    parser.add_argument('--cli', help='already qualified Codex executable for install-config')
+    parser.add_argument('--profile', help='existing approved Codex profile for install-config')
     parser.add_argument('--repo', type=Path, default=Path.cwd())
     parser.add_argument('--repository', choices=creation.NAME_PHASES, default='KleinPerkins/dev')
     parser.add_argument('--pr', type=int)
     parser.add_argument('--context', action='append', default=[])
     args = parser.parse_args()
     os.umask(0o077)
+    if args.action != 'install-config' and (args.cli is not None or args.profile is not None):
+        parser.error('--cli and --profile are only for install-config')
+    if args.action in ('check-config', 'install-config'):
+        try:
+            local_configuration(args.action, args.config, args.repository, args.cli, args.profile)
+            return 0
+        except contract.Invalid as exc:
+            print(f'Review configuration stopped: {exc}.', file=sys.stderr)
+            return 1
     try:
         if args.action == 'ready':
             require(args.pr and args.pr > 0, 'ready requires a PR number')
@@ -473,14 +542,19 @@ def main():
             path = root / 'progress.jsonl'
             print(path.read_text() if path.exists() else 'No review attempt recorded.')
             return 0
-        require(args.config and args.pr and args.pr > 0, 'request requires review configuration and PR number')
+        require(args.pr and args.pr > 0, 'request requires a PR number')
         with (root / 'lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            result = capture(creation.Github(), root, args.repo, args.repository, args.pr,
-                             config(args.config), args.context)
+            try:
+                routes = local_configuration(args.action, args.config, args.repository)
+            except (ValueError, OSError, RecursionError):
+                status_log(root, stage='preflight_rejected',
+                           reason='Dev could not load the reviewer descriptor. No reviewer was started.')
+                raise
+            result = capture(creation.Github(), root, args.repo, args.repository, args.pr, routes, args.context)
         print(result)
         return 0 if result == 'pass' else 1
-    except (ValueError, TypeError, KeyError, OSError, legacy.CaptureError, subprocess.SubprocessError):
+    except (ValueError, TypeError, KeyError, OSError, RecursionError, legacy.CaptureError, subprocess.SubprocessError):
         print('Review stopped. Check the private progress record and verify the PR, route configuration, and access.',
               file=sys.stderr)
         return 1
