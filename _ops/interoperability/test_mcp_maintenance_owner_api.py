@@ -10,7 +10,6 @@ import importlib.util
 import os
 from pathlib import Path
 import sys
-import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -18,6 +17,9 @@ HERE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("dev_int014_maintenance", HERE / "mcp_maintenance.py")
 dev = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(dev)
+FIXTURE_SPEC = importlib.util.spec_from_file_location("mcp_test_fixtures", HERE / "mcp_test_fixtures.py")
+fixtures = importlib.util.module_from_spec(FIXTURE_SPEC)
+FIXTURE_SPEC.loader.exec_module(fixtures)
 OWNER = os.environ.get("INT014_MAINTENANCE_OWNER_ROOT")
 
 
@@ -38,9 +40,7 @@ class OwnerAPI(unittest.TestCase):
     @contextmanager
     def example(self):
         import pytest
-        with tempfile.TemporaryDirectory(prefix="dev-owner-maintenance-") as name, pytest.MonkeyPatch.context() as mp:
-            base = Path(name).resolve()
-            base.chmod(0o700)
+        with fixtures.private_fixture_root() as base, pytest.MonkeyPatch.context() as mp:
             with self.fixture.example(base, mp) as (registrar, definition, context, owner_observer):
                 store = dev.MaintenanceStore(base / "dev-state")
                 evidence = context.maintenance_evidence.to_record()

@@ -6,10 +6,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
-import sys
-import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -20,6 +19,9 @@ ROOT = HERE.parent.parent
 SPEC = importlib.util.spec_from_file_location("int014_maintenance", HERE / "mcp_maintenance.py")
 m = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(m)
+FIXTURE_SPEC = importlib.util.spec_from_file_location("mcp_test_fixtures", HERE / "mcp_test_fixtures.py")
+fixtures = importlib.util.module_from_spec(FIXTURE_SPEC)
+FIXTURE_SPEC.loader.exec_module(fixtures)
 NOW = datetime(2026, 11, 2, 5, 0, tzinfo=timezone.utc)
 REV = "a" * 40
 H = "b" * 64
@@ -84,9 +86,7 @@ class SyntheticObservations:
 
 class MaintenanceTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="dev-maintenance-")
-        self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name).resolve()
+        self.root = self.enterContext(fixtures.private_fixture_root())
         self.home = self.root / "home"
         self.home.mkdir(mode=0o700)
         self.store = m.MaintenanceStore(self.home / ".local/state/dev/mcp-maintenance")
@@ -94,10 +94,15 @@ class MaintenanceTests(unittest.TestCase):
         self.registrar_state = self.root / "registrar-state"
         self.e = evidence(self.config, self.registrar_state)
         self.obs = SyntheticObservations()
-        self.env = {**os.environ, "HOME": str(self.home), "PYTHONDONTWRITEBYTECODE": "1"}
-        self.env.pop(m._FD_ENV, None)
-        for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"):
-            self.env.pop(key, None)
+        tools = self.root / "tools"
+        tools.mkdir(mode=0o700)
+        self.env = fixtures.fixture_environment(self.home, tools)
+        effects = self.root / "unexpected-external-command"
+        self.addCleanup(lambda: self.assertFalse(effects.exists()))
+        for name in ("git", "gh", "uv"):
+            tool = tools / name
+            tool.write_text("#!/bin/sh\ntouch " + shlex.quote(str(effects)) + "\nexit 97\n")
+            tool.chmod(0o700)
 
     def acquire(self):
         return self.store.acquire(self.e, self.obs, config_path=self.config, state_directory=self.registrar_state, now=NOW)
@@ -125,7 +130,7 @@ class MaintenanceTests(unittest.TestCase):
         return SimpleNamespace(validate=validate)
 
     def run_script(self, script, *args, env=None):
-        return subprocess.run(["bash", str(script), *args], env=env or self.env,
+        return subprocess.run(["bash", str(script), *args], cwd=self.root, env=env or self.env,
                               capture_output=True, text=True, timeout=20)
 
     def test_private_atomic_roundtrip_and_reconstruction(self):
@@ -459,6 +464,14 @@ class MaintenanceTests(unittest.TestCase):
         with self.assertRaises(m.MaintenanceError):
             self.acquire()
 
+    def test_git_ancestor_refuses_before_legacy_bootstrap(self):
+        (self.root / ".git").mkdir()
+        result = self.run_script(ROOT / "capabilities/mcp-bootstrap.sh")
+        self.assertEqual(result.returncode, 73, result.stderr)
+        self.assertIn("legacy writer refused", result.stderr)
+        self.assertFalse(self.store.root.exists())
+        self.assertFalse((self.home / ".config").exists())
+
     def test_mirror_force_dry_run_and_make_refuse_before_config_reads(self):
         self.acquire()
         self.config.parent.mkdir(parents=True)
@@ -467,6 +480,8 @@ class MaintenanceTests(unittest.TestCase):
             result = self.run_script(ROOT / "_ops/bin/install-mcp.sh", *args,
                                      env={**self.env, "MCP_MIRROR_FORCE": "1"})
             self.assertEqual(result.returncode, 73, result.stderr)
+        tools = Path(self.env["PATH"])
+        (tools / "make").symlink_to(fixtures.fixture_tool("make", self.env))
         result = subprocess.run(["make", "-C", str(ROOT), "install-mcp"], env=self.env,
                                 capture_output=True, text=True, timeout=20)
         self.assertNotEqual(result.returncode, 0)
