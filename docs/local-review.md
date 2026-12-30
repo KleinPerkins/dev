@@ -114,6 +114,40 @@ the check that stopped it. For example, if the exact change or requested context
 could not be prepared, the record confirms that no reviewer started and omits
 the underlying error and review inputs.
 
+For an enabled ordinary review, use `status` to read `failure_code` on a
+stopped attempt. Once the protected policy confirms ordinary review, a later
+preflight failure records its code even if the envelope could not be built.
+Before policy confirmation, use the preflight explanation.
+
+| Code | What to check |
+| --- | --- |
+| `preparation_rejected` | No reviewer started. Check the preflight reason and, if present, the complete envelope size. |
+| `child_start_failed` | The local launch failed. Check the approved executable and local prerequisites. |
+| `child_nonzero` | The local child exited unsuccessfully. Read `exit_status`; it does not establish a provider cause. |
+| `deadline` | The runner reached its child I/O or final-wait deadline. This does not establish child lifetime or a provider timeout. |
+| `output_limit` | Child output, the final report, or a local response exceeded its output limit. This is not the input limit. |
+| `final_report_missing` | The Codex child exited successfully without an available regular final report file. |
+| `output_incomplete` | Required result or completion evidence was absent, or the local response explicitly reported `finish_reason: length`. |
+| `invalid_event_stream` | The event parser found malformed, invalid or out-of-order events. Check adapter compatibility. |
+| `capture_rejected` | The returned capture failed the adapter's checks without a more specific diagnosis. |
+| `report_rejected` | The parsed report failed Dev's schema or referred to a finding resolution outside the inherited history. |
+| `publication_failed` | A validated result exists but publication stopped before the POST. Recheck the frozen inputs, history and record. |
+| `publication_unconfirmed` | Publication was attempted without a matching authenticated acknowledgment. Reconcile the original attempt with hosted history before any further action. |
+| `unknown` | The runner did not identify a more specific failure. Do not infer a provider, account, or size cause. |
+
+Failed and published attempt rows include the last recorded stage, elapsed
+local attempt time in milliseconds, complete envelope size and indicators for
+observed turn, usable result, publication attempt and confirmation. Actual
+adapter input bytes, output bytes read, final report file size and child exit
+status appear only when known. Child output counts stdout and stderr together
+and may be partial. Elapsed time includes local setup and, if reached, the
+publication recheck. Missing facts are not evidence that an event did not occur.
+
+The codes do not expose child output or exception text, establish provider
+receipt, or authorize a retry. The absence of a turn marker is not evidence that
+no provider request occurred. Keep the draft and follow
+[the unavailable-review procedure](github-delivery.md#troubleshoot-an-unavailable-review).
+
 P3 issues use the evidence in the App-approved report for the merged revision.
 The follow-up job runs after merge and reconciles missed writes independently.
 Each issue includes the expected behavior, affected code, triggering scenario
