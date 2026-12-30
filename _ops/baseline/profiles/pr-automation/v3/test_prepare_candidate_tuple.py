@@ -7,6 +7,7 @@ def module(name,path):
  spec=importlib.util.spec_from_file_location(name,path);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m);return m
 T=module('candidate_tuple_test',HERE/'prepare_candidate_tuple.py')
 F=module('existing_profile_test_fixtures',HERE/'test_profile.py')
+PATHS=module('fixture_paths',HERE.parents[3]/'fixture_paths.py')
 class PrivateTupleTest(unittest.TestCase):
  def policy(self):
   c=F.controller();a=F.assignment();f=F.fleet()
@@ -36,8 +37,8 @@ class PrivateTupleTest(unittest.TestCase):
    link=Path(temp)/'link';link.symlink_to(p)
    with self.assertRaises(T.Refused):T.read_bound({'path':str(link),'sha256':hashlib.sha256(b'changed').hexdigest()},'link')
  def test_output_cannot_overwrite_or_use_git_worktree(self):
-  with tempfile.TemporaryDirectory() as temp:
-   root=Path(temp).resolve();out=root/'fresh';T.safe_output(out)
+  with PATHS.private_fixture_root() as root:
+   out=root/'fresh';T.safe_output(out)
    out.mkdir()
    with self.assertRaises(T.Refused):T.safe_output(out)
    (root/'.git').mkdir()
