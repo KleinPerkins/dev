@@ -1,12 +1,15 @@
+import fcntl
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import tempfile
 import unittest
 import uuid
 from pathlib import Path
 
-from doc_warden.canonical import digest_ref, parse_artifact
+from doc_warden.canonical import canonical_json, digest_ref, parse_artifact
 from fixture_factory import ROOT
 
 
@@ -217,10 +220,353 @@ class NewRepositoryEndToEndTests(unittest.TestCase):
                 "",
             )
 
+    def test_personal_product_scaffold_resumes_the_exact_checkout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            owner = root / "personal/src/KleinPerkins"
+            owner.mkdir(parents=True)
+            name = "sample.product"
+            initial = self.run_scaffold(root, name, "--personal-codex",
+                                        "--fixture-interrupt-after", "initial-committed", check=False)
+            self.assertEqual(initial.returncode, 75, initial.stderr)
+            checkout = owner / name
+            first = self.git(checkout, "rev-parse", "HEAD")
+            self.assertTrue((checkout / ".git/hooks/pre-commit").is_file())
+            self.assertTrue((checkout / ".planning/doc-warden.json").is_file())
+            self.assertTrue((checkout / ".github/test-sharding-required.json").is_file())
+            self.assertFalse((root / name).exists())
+            # A simultaneous retry by this same explicit writer cannot enter the operation.
+            fd = os.open(checkout, os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                busy = self.run_scaffold(root, name, "--personal-codex", "--resume", check=False)
+                self.assertNotEqual(busy.returncode, 0)
+            finally:
+                os.close(fd)
+            out = self.result(self.run_scaffold(root, name, "--personal-codex", "--resume"))
+            self.assertTrue(out["resumed"])
+            self.assertIsNone(out["github_repository_id"])
+            self.assertEqual(first, self.git(checkout, "rev-parse", "HEAD"))
+            self.assertEqual(self.git(checkout, "status", "--porcelain"), "")
+            occupied = self.run_scaffold(root, name, "--personal-codex", check=False)
+            self.assertNotEqual(occupied.returncode, 0)
+            self.git(checkout, "remote", "set-url", "origin", "https://github.com/Other/sample.product")
+            foreign = self.run_scaffold(root, name, "--personal-codex", "--resume", check=False)
+            self.assertNotEqual(foreign.returncode, 0)
+            self.assertIn("origin or push URL changed", foreign.stderr)
+
+    def test_personal_fixture_baseline_keeps_child_state_in_checkout(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                tempfile.TemporaryDirectory(dir="/tmp") as bin_dir:
+            detached_cwd = Path(directory).resolve() / "colon:case"
+            root = detached_cwd / "fixture"
+            root.mkdir(parents=True)
+            owner = root / "personal/src/KleinPerkins"
+            owner.mkdir(parents=True)
+            name = "sample.product"
+            checkout = owner / name
+            relative_state = "./.git/doc-warden-operation-state"
+            expected_state = checkout / relative_state
+            gh = Path(bin_dir) / "gh"
+            gh.write_text(
+                '#!/bin/sh\n'
+                'set -e\n'
+                'printf "%s\\n" "$*" "${XDG_STATE_HOME-<unset>}" >> "$GH_OBSERVATION"\n'
+                'case "${XDG_STATE_HOME-}" in\n'
+                '  "$EXPECTED_CHILD_STATE"|./.git/doc-warden-operation-state)\n'
+                '    (cd "$TMPDIR" && mkdir -p -- "$XDG_STATE_HOME" && touch "$XDG_STATE_HOME/probe") ;;\n'
+                'esac\n'
+                'if [ "$1" = api ]; then printf "[]\\n"; fi\n'
+            )
+            gh.chmod(0o700)
+            baseline = ROOT / "_ops/bin/repo-baseline.sh"
+            baseline_probe = root / "baseline-probe.sh"
+            baseline_probe.write_text(
+                'set -eu\n'
+                f'bash {shlex.quote(str(baseline))} "$@"\n'
+                'printf "%s\\n" "$1" "$2" "${3-}" "$XDG_STATE_HOME" >> "$BASELINE_OBSERVATION"\n'
+                'case "$XDG_STATE_HOME" in\n'
+                '  "$EXPECTED_CHILD_STATE"|./.git/doc-warden-operation-state) ;;\n'
+                '  *) exit 90 ;;\n'
+                'esac\n'
+                'mkdir -p -- "$XDG_STATE_HOME"\n'
+                'touch "$XDG_STATE_HOME/probe"\n'
+                '[ "$1" != apply ] || exit 75\n'
+            )
+            gh_observation = root / "gh-calls"
+            baseline_observation = root / "baseline-calls"
+            env = {
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "TMPDIR": str(detached_cwd),
+                "GH_OBSERVATION": str(gh_observation),
+                "BASELINE_OBSERVATION": str(baseline_observation),
+                "EXPECTED_CHILD_STATE": str(expected_state),
+                "DOC_WARDEN_FIXTURE_REPO_BASELINE": str(baseline_probe),
+            }
+            self.assertEqual(shutil.which("gh", path=env["PATH"]), str(gh))
+            interrupted = self.run_scaffold(root, name, "--personal-codex",
+                                            check=False, extra_env=env)
+            self.assertEqual(interrupted.returncode, 75, interrupted.stderr)
+            self.assertEqual(self.operation(checkout)["phase"], "initialized")
+            self.assertFalse(expected_state.exists())
+            resumed = self.run_scaffold(root, name, "--personal-codex", "--resume",
+                                       check=False, extra_env=env)
+            self.assertEqual(resumed.returncode, 0, resumed.stderr)
+            self.assertTrue(self.result(resumed)["resumed"])
+            self.assertFalse(expected_state.exists())
+            self.assertEqual(list((checkout / ".git").glob("consent-*.json")), [])
+            with self.subTest("bare GitHub CLI not used by the synthetic scaffold"):
+                self.assertFalse(gh_observation.exists())
+            with self.subTest("synthetic baseline uses local-only with pinned state"):
+                self.assertEqual(baseline_observation.read_text().splitlines(), [
+                    "apply", ".", "--local-only", relative_state,
+                    "verify", ".", "--local-only", relative_state,
+                ])
+            with self.subTest("child state did not escape into the temp root"):
+                self.assertFalse((detached_cwd / ".git").exists())
+
+
+            observed = subprocess.run(
+                ["bash", str(baseline), "verify", str(checkout)], cwd=checkout,
+                check=True, capture_output=True, text=True,
+                env={**os.environ, **env, "XDG_STATE_HOME": str(expected_state)},
+            )
+            self.assertIn("Overall: COMPLIANT", observed.stdout)
+            self.assertEqual(gh_observation.read_text().splitlines(), [
+                "auth status", str(expected_state), f"api repos/KleinPerkins/{name}/rulesets",
+                str(expected_state),
+            ])
+            self.assertTrue((expected_state / "probe").is_file())
+            self.assertFalse((detached_cwd / ".git").exists())
+
+    def test_personal_create_requires_the_selected_parent_as_cwd(self):
+        helper = ROOT / "_ops/portability/personal_scaffold.py"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            owner = root / "personal/src/KleinPerkins"
+            owner.mkdir(parents=True)
+            args = ["python3", "-I", "-B", str(helper), "acquire", "sample", str(root), "0"]
+            refused = subprocess.run(args, cwd=root, capture_output=True, text=True)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("selected owner directory changed", refused.stderr)
+            self.assertEqual(list(owner.iterdir()), [])
+            for protected in ("chaos-scheduler", "CHAOS-SCHEDULER", "server-guard",
+                              "chaos-labs", "pr-automation-controller", "sterling.io"):
+                with self.subTest(protected=protected):
+                    denied = [*args[:5], protected, *args[6:]]
+                    result = subprocess.run(denied, cwd=owner, text=True, capture_output=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("Dev policy", result.stderr)
+                    self.assertEqual(list(owner.iterdir()), [])
+            selected = subprocess.check_output(args, cwd=owner, text=True).strip()
+            info = (owner / "sample").stat()
+            self.assertEqual(selected, f"{info.st_dev}:{info.st_ino}")
+
+            # The checkout-location guard checks the acquired inode and inherited checkout descriptor.
+            checkout = owner / "sample"
+            check = ["bash", "-c", 'exec 9<.; exec python3 -I -B "$1" check "$2" "$3" ""',
+                     "check", str(helper), str(checkout)]
+            subprocess.run([*check, selected], cwd=checkout, check=True)
+            mismatch = subprocess.run([*check, "wrong-inode"], cwd=checkout, capture_output=True, text=True)
+            self.assertNotEqual(mismatch.returncode, 0)
+            self.assertIn("selected checkout location changed", mismatch.stderr)
+            self.assertEqual(list(checkout.iterdir()), [])
+
+    def test_personal_remote_replay_preserves_unrelated_work(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            owner = root / "personal/src/KleinPerkins"
+            owner.mkdir(parents=True)
+            args = ("--personal-codex", "--fixture-repository-id", "81357", "--no-push")
+            name = "remote-replay"
+            initial = self.run_scaffold(root, name, *args, "--fixture-interrupt-after",
+                                        "remote-created", check=False)
+            self.assertEqual(initial.returncode, 75, initial.stderr)
+            target = owner / name
+            first = self.git(target, "rev-parse", "HEAD")
+            note = target / "local-notes.txt"
+            note.write_text("unrelated work")
+            attempt = self.run_scaffold(root, name, *args, "--resume", check=False)
+            self.assertNotEqual(attempt.returncode, 0)
+            self.assertIn("unrelated work", attempt.stderr)
+            self.assertEqual(note.read_text(), "unrelated work")
+            self.assertEqual(self.git(target, "rev-parse", "HEAD"), first)
+            note.rename(root / "saved-notes.txt")
+            replay = self.result(self.run_scaffold(root, name, *args, "--resume"))
+            self.assertEqual(replay["commit_count"], 2)
+            self.assertEqual(replay["github_repository_id"], 81357)
+            calls = (root / ".doc-warden-fixture-remotes/remote-replay.calls").read_text().splitlines()
+            self.assertEqual(sum(line.startswith("repo create ") for line in calls), 1)
+
+    def test_personal_product_refuses_excluded_names_and_linked_owners(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "personal/src").mkdir(parents=True)
+            other = root / "other"
+            other.mkdir()
+            (root / "personal/src/KleinPerkins").symlink_to(other, target_is_directory=True)
+            for name in ("chaos-scheduler", "server-guard", "chaos-labs",
+                         "pr-automation-controller", "..", "repo-platform", "sample.product"):
+                with self.subTest(name=name):
+                    result = self.run_scaffold(root, name, "--personal-codex", check=False)
+                    self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(list(other.iterdir()), [])
+
+    def test_personal_capability_preview_uses_the_born_v2_owner_location(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            capabilities = root / "capabilities"
+            capabilities.mkdir()
+            (root / "personal/src/KleinPerkins").mkdir(parents=True)
+            arguments = ("--personal-codex", "--capability", "--kind", "tool",
+                         "--shape", "release-descriptor", "--public")
+            result = self.run_scaffold(root, "repo-platform", *arguments, "--dry-run")
+            self.assertIn("dev-new-repo born-v2 preview", result.stdout)
+            self.assertIn(str(capabilities / "repo-platform"), result.stdout)
+            self.assertIn("governed capability enrollment is required", result.stdout)
+            self.assertIn("sharding required", result.stdout)
+            self.assertEqual(list(capabilities.iterdir()), [])
+            for options in (arguments, (*arguments, "--resume"),
+                            ("--personal-codex", "--dry-run")):
+                with self.subTest(options=options):
+                    refused = self.run_scaffold(root, "repo-platform", *options, check=False)
+                    self.assertNotEqual(refused.returncode, 0)
+            self.assertFalse((root / ".doc-warden-fixture-remotes").exists())
+
+    def test_personal_capability_preview_refuses_foreign_and_excluded_destinations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            owner = root / "capabilities"
+            owner.mkdir()
+            existing = owner / "sample-tool"
+            existing.mkdir()
+            (existing / "unshared.txt").write_text("preserve this\n")
+            arguments = ("--personal-codex", "--capability", "--dry-run")
+            occupied = self.run_scaffold(root, "sample-tool", *arguments, check=False)
+            self.assertIn("target already occupied", occupied.stderr)
+            excluded = self.run_scaffold(root, "chaos-scheduler", *arguments, check=False)
+            self.assertIn("retired/excluded repository", excluded.stderr)
+            other = root / "other"
+            owner.rename(other)
+            owner.symlink_to(other, target_is_directory=True)
+            linked = self.run_scaffold(root, "repo-platform", *arguments, check=False)
+            self.assertNotEqual(linked.returncode, 0)
+            self.assertEqual((other / "sample-tool/unshared.txt").read_text(), "preserve this\n")
+            self.assertEqual([path.name for path in other.iterdir()], ["sample-tool"])
+            self.assertFalse((root / ".doc-warden-fixture-remotes").exists())
+
+    def test_personal_capability_foundation_prepares_exact_local_tree_without_provider(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "capabilities").mkdir()
+            provider_fence = root / "provider-fence"
+            provider_fence.mkdir()
+            github = provider_fence / "gh"
+            github.write_text('#!/bin/sh\nprintf invoked > "$FOUNDATION_GH_OBSERVATION"\nexit 1\n')
+            github.chmod(0o700)
+            observation = root / "gh-called"
+            env = {"PATH": f"{provider_fence}:{os.environ['PATH']}",
+                   "FOUNDATION_GH_OBSERVATION": str(observation)}
+            name = "repo-platform"
+            arguments = ("--personal-codex", "--capability", "--kind", "tool",
+                         "--shape", "release-descriptor", "--public", "--no-push",
+                         "--fixture-repository-id", "931885", "--desc", "Disposable foundation")
+            resume = (*arguments, "--prepare-foundation", "--resume")
+
+            preview = self.run_scaffold(root, name, *arguments, "--prepare-foundation", "--dry-run",
+                                        extra_env=env)
+            self.assertIn("local checkout and operation journal only", preview.stdout)
+            target = root / "capabilities" / name
+            self.assertFalse(target.exists())
+            interrupted = self.run_scaffold(root, name, *arguments, "--prepare-foundation",
+                                             "--fixture-interrupt-after", "initial-committed",
+                                             check=False, extra_env=env)
+            self.assertEqual(interrupted.returncode, 75, interrupted.stderr)
+            prepared = self.result(self.run_scaffold(root, name, *resume, extra_env=env))
+            self.assertEqual(prepared["initial_head"], self.git(target, "rev-parse", "HEAD"))
+            self.assertEqual(prepared["initial_tree"], self.git(target, "rev-parse", "HEAD^{tree}"))
+            self.assertIsNone(prepared["github_repository_id"])
+            self.assertEqual(prepared, self.result(self.run_scaffold(root, name, *resume, extra_env=env)))
+            self.assertEqual(self.operation(target)["phase"], "initial-committed")
+            self.assertFalse(observation.exists())
+            self.assertFalse((root / ".doc-warden-fixture-remotes").exists())
+
+            wrong_head = self.run_scaffold(root, name, *arguments, "--resume", "--foundation-head",
+                                           "0" * 40, check=False, extra_env=env)
+            self.assertEqual(wrong_head.returncode, 2, wrong_head.stderr)
+            self.assertIn("the exact reviewed foundation head has changed", wrong_head.stderr)
+            self.assertFalse((root / ".doc-warden-fixture-remotes").exists())
+            observed = (*arguments, "--resume", "--foundation-head", prepared["initial_head"])
+            provider_attempt = self.run_scaffold(root, name, *observed,
+                                                 "--fixture-interrupt-after", "remote-create-attempted",
+                                                 check=False)
+            self.assertEqual(provider_attempt.returncode, 75, provider_attempt.stderr)
+            too_late = self.run_scaffold(root, name, *resume, check=False, extra_env=env)
+            self.assertEqual(too_late.returncode, 2, too_late.stderr)
+            self.assertIn("cannot resume after provider creation begins", too_late.stderr)
+            self.assertFalse(observation.exists())
+            self.assertEqual(self.git(target, "rev-parse", "HEAD"), prepared["initial_head"])
+            result = self.result(self.run_scaffold(root, name, *observed))
+            self.assertEqual(result["github_repository_id"], 931885)
+            self.assertEqual(self.git(target, "rev-parse", "HEAD^"), prepared["initial_head"])
+            self.assertEqual(self.git(target, "status", "--porcelain"), "")
+            repeated = self.result(self.run_scaffold(root, name, *observed))
+            self.assertEqual(repeated["github_repository_id"], 931885)
+            calls = root / f".doc-warden-fixture-remotes/{name}.calls"
+            self.assertEqual(sum(row.startswith("repo create ") for row in calls.read_text().splitlines()), 1)
+
+    def test_personal_capability_fixture_replays_both_provider_boundaries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            owner = root / "capabilities"
+            owner.mkdir()
+            name = "repo-platform"
+            repository_id = 901284
+            arguments = ("--personal-codex", "--capability", "--kind", "tool",
+                         "--shape", "release-descriptor", "--public", "--no-push",
+                         "--fixture-repository-id", str(repository_id))
+            before = self.run_scaffold(root, name, *arguments,
+                                       "--fixture-interrupt-after", "remote-create-attempted", check=False)
+            self.assertEqual(before.returncode, 75, before.stderr)
+            target = owner / name
+            first = self.git(target, "rev-parse", "HEAD")
+            self.assertTrue((target / ".git/hooks/pre-commit").is_file())
+            self.assertTrue((target / ".github/test-sharding-required.json").is_file())
+            self.assertEqual(self.git(target, "config", "--local", "user.email"),
+                             "49759187+KleinPerkins@users.noreply.github.com")
+            calls = root / f".doc-warden-fixture-remotes/{name}.calls"
+            self.assertEqual(sum(row.startswith("repo create ") for row in calls.read_text().splitlines()), 0)
+
+            landed = self.run_scaffold(root, name, *arguments, "--resume",
+                                       "--fixture-interrupt-after", "remote-create-landed", check=False)
+            self.assertEqual(landed.returncode, 75, landed.stderr)
+            self.assertEqual(self.operation(target)["phase"], "remote-create-attempted")
+            calls_before = calls.read_bytes()
+            wrong_id = self.run_scaffold(root, name, *arguments[:-1], str(repository_id + 1),
+                                         "--resume", check=False)
+            self.assertNotEqual(wrong_id.returncode, 0)
+            self.assertIn("operation belongs to a different checkout or scaffold profile", wrong_id.stderr)
+            self.assertEqual(calls.read_bytes(), calls_before)
+            self.assertEqual(self.git(target, "rev-parse", "HEAD"), first)
+
+            cleared = self.run_scaffold(root, name, *arguments, "--resume",
+                                        "--fixture-interrupt-after", "remote-marker-cleared", check=False)
+            self.assertEqual(cleared.returncode, 75, cleared.stderr)
+            result = self.result(self.run_scaffold(root, name, *arguments, "--resume"))
+            self.assertEqual(result["github_repository_id"], repository_id)
+            self.assertTrue(result["resumed"])
+            self.assertEqual(self.git(target, "rev-parse", "HEAD^"), first)
+            final = self.git(target, "rev-parse", "HEAD")
+            duplicate = self.result(self.run_scaffold(root, name, *arguments, "--resume"))
+            self.assertEqual(duplicate["github_repository_id"], repository_id)
+            self.assertEqual(self.git(target, "rev-parse", "HEAD"), final)
+            self.assertEqual(self.git(target, "status", "--porcelain"), "")
+            self.assertEqual(sum(row.startswith("repo create ") for row in calls.read_text().splitlines()), 1)
+
     def test_remote_observation_is_second_guarded_commit_and_resume_is_idempotent(self):
         with tempfile.TemporaryDirectory(prefix="doc-warden-m4-remote-") as directory:
             root = Path(directory)
-            name = "born-v2-remote"
+            name = "born-v2-long-remote-identity-receipt"
             repository_id = 24681012
             result = self.run_scaffold(
                 root,
@@ -256,7 +602,10 @@ class NewRepositoryEndToEndTests(unittest.TestCase):
             self.assertEqual(
                 remote_receipts[0]["bindings"]["repository_identity"],
                 {
-                    "github_repository": f"KleinPerkins/{name}",
+                    "github_repository_digest": digest_ref(canonical_json({
+                        "github_repository": f"KleinPerkins/{name}",
+                        "github_repository_id": repository_id,
+                    })),
                     "github_repository_id": repository_id,
                 },
             )
@@ -650,6 +999,79 @@ class NewRepositoryEndToEndTests(unittest.TestCase):
                 ),
                 "",
             )
+
+    def test_publication_resume_requires_the_live_destination_ref(self):
+        import shutil
+
+        real_git = shutil.which("git")
+        for case in ("empty", "different", "completed"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory(
+                prefix="doc-warden-live-publication-"
+            ) as directory:
+                root = Path(directory)
+                name = "born-v2-push"
+                target = root / name
+                remote = root / "destination.git"
+                self.git(root, "init", "--bare", str(remote))
+                spy_bin = root / "bin"
+                spy_bin.mkdir()
+                calls = root / "push-calls"
+                interrupt = root / "interrupt-before-transfer"
+                interrupt.touch()
+                spy = spy_bin / "git"
+                spy.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "from pathlib import Path\n"
+                    "import os, sys\n"
+                    f"real_git = {real_git!r}\n"
+                    "args = sys.argv[1:]\n"
+                    f"if args[:3] == ['-C', {str(target)!r}, 'push']:\n"
+                    f"    with Path({str(calls)!r}).open('a') as log:\n"
+                    "        log.write('push\\n')\n"
+                    f"    if Path({str(interrupt)!r}).exists():\n"
+                    "        raise SystemExit(75)\n"
+                    "if len(args) >= 3 and args[0] == '-C' and args[2] in {'push', 'ls-remote'}:\n"
+                    "    os.environ['GIT_ALLOW_PROTOCOL'] = 'file'\n"
+                    "os.execv(real_git, [real_git, *args])\n"
+                )
+                spy.chmod(0o700)
+                env = {
+                    "DOC_WARDEN_FIXTURE_PUSH_REMOTE": str(remote),
+                    "PATH": f"{spy_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                }
+                flags = ("--fixture-repository-id", "98765")
+                first = self.run_scaffold(root, name, *flags, check=False, extra_env=env)
+                self.assertNotEqual(first.returncode, 0)
+                self.assertEqual(self.operation(target)["phase"], "second-committed", first.stderr)
+                self.assertEqual(calls.read_text().splitlines(), ["push"])
+                local_main = self.git(target, "rev-parse", "HEAD")
+                branch = "refs/heads/main"
+                index = Path(self.git(target, "rev-parse", "--absolute-git-dir")) / "index"
+                index_before = index.read_bytes()
+
+                if case != "empty":
+                    remote_main = (self.git(target, "rev-parse", "HEAD^") if case == "different"
+                                   else local_main)
+                    self.git(target, "push", str(remote), f"{remote_main}:{branch}")
+                self.git(target, "update-ref", "refs/remotes/origin/main", local_main)
+                interrupt.unlink()
+                resumed = self.run_scaffold(
+                    root, name, *flags, "--resume", check=False, extra_env=env
+                )
+
+                if case == "different":
+                    self.assertNotEqual(resumed.returncode, 0)
+                    self.assertIn("destination main differs", resumed.stderr)
+                    self.assertEqual(self.git(remote, "rev-parse", branch), remote_main)
+                    self.assertEqual(self.operation(target)["phase"], "second-committed")
+                else:
+                    self.assertEqual(resumed.returncode, 0, resumed.stderr)
+                    self.assertEqual(self.git(remote, "rev-parse", branch), local_main)
+                    self.assertEqual(self.operation(target)["phase"], "waiting-external")
+                push_count = 2 if case == "empty" else 1
+                self.assertEqual(calls.read_text().splitlines(), ["push"] * push_count)
+                self.assertEqual(self.git(target, "rev-parse", "HEAD"), local_main)
+                self.assertEqual(index.read_bytes(), index_before)
 
     def test_unenrolled_post_push_and_resume_never_apply_retired_settings(self):
         """Source push is idempotent; settings admission remains pending on resume."""

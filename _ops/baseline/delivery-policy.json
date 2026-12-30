@@ -46,7 +46,7 @@
     },
     {
       "repository": "KleinPerkins/kp-mcp",
-      "repository_id": 1271164179,
+      "repository_id": 1460922143,
       "disposition": "actions-app"
     },
     {
@@ -66,7 +66,7 @@
     },
     {
       "repository": "KleinPerkins/operator-voice",
-      "repository_id": 1317232260,
+      "repository_id": 1460922064,
       "disposition": "actions-app"
     },
     {
@@ -77,7 +77,7 @@
     {
       "repository": "KleinPerkins/pr-automation-controller",
       "repository_id": 1297666445,
-      "disposition": "actions-app"
+      "disposition": "private-no-ci"
     },
     {
       "repository": "KleinPerkins/server-guard",
@@ -91,7 +91,7 @@
     },
     {
       "repository": "KleinPerkins/skills",
-      "repository_id": 1275604090,
+      "repository_id": 1461925043,
       "disposition": "actions-app"
     },
     {

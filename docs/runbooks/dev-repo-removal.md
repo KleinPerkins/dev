@@ -32,6 +32,96 @@ of the folder name (macOS volumes ignore both). Under `affirm/` it acts only whi
 narrow policy exception in `_ops/POLICY.md` (§7) is in force and it can prove that
 nothing is writing to the checkout; otherwise those targets stay operator gates.
 
+### Inspect a personal scaffold before retirement
+
+The personal view accepts the exact path of a product created with
+`dev-new-repo.sh --personal-codex` whose name is still unenrolled in Dev policy.
+
+```sh
+_ops/bin/dev-remove-repo.sh view --personal-codex personal/src/KleinPerkins/sample.product
+```
+
+The view compares the saved creation binding with the checkout path and the
+identities of both the checkout directory and its Git directory. It checks the
+origin stored in the local Git config and counts registration records in that
+Git directory. Registered destinations can be offline. The JSON field
+`recorded_repository_id` comes from the local creation record. A local-only
+scaffold can have an empty ID. For a disposable exercise, pass the same
+`--fixture-root` and, if selected at creation, the same `--fixture-repository-id`.
+This allows inspection even when the creator stopped before recording the provider ID.
+
+Add `--git-state` to inspect the local Git state of the same admitted checkout.
+This option requires the qualified Personal Git runtime used by Dev Doctor on macOS.
+
+```sh
+_ops/bin/dev-remove-repo.sh view --personal-codex --git-state --json personal/src/KleinPerkins/sample.product
+```
+
+The nested `git_state` reports the current branch and HEAD, local and effective
+identity policy results, status codes and counts, and any locally recorded upstream
+comparison. A file with both staged and unstaged modifications contributes one `MM`
+record. The observer uses the selected checkout's binding and checks that its
+registration data stays stable. The checkout's Git index remains unchanged.
+The provider repository ID comes from the creation record and hosted identity
+is unverified. The result leaves `removal_ready` false.
+
+To check whether a retained scaffold uses files in the selected checkout,
+name the retained scaffold explicitly. The same command can compare the
+configuration reported by the installed Local Jobs engine.
+
+```sh
+"$HOME/.codex/skills/local-jobs/scripts/local-jobs.sh" view-jobs --config-only --json |
+  _ops/bin/dev-remove-repo.sh view --personal-codex --jobs-stdin \
+    --retained-scaffold sample.reader personal/src/KleinPerkins/sample.product
+```
+
+Both options are independent. Repeat `--retained-scaffold NAME` for up to eight
+distinct peers. Each peer must match its original creation record. In a
+disposable fixture, `--retained-scaffold NAME=FIXTURE_ID` supplies that peer's
+original ID, including leading zeros, even after an interrupted creation.
+The target's `--fixture-repository-id` applies only to the target. The view reads
+symlink text at and beneath the peer's `.agents/skills`, including links to an
+individual skill's resources. An alias at `.agents` or `.agents/skills` is itself
+reported. The inspection leaves all link destinations unopened. A nested checkout,
+an unreadable directory or a scan limit stops the inspection. The job comparison
+uses declared fetch paths and the root reported by Local Jobs. The input digest
+identifies the specific report supplied, which can become stale.
+
+`selected-path` flags a spelling equal to or beneath the selected checkout after
+component normalization and case folding. Investigate it before retirement.
+`registered-linked-path` flags a spelling equal to or beneath a path recorded
+in the selected primary's Git worktree registrations. The view compares the
+stored paths lexically. Confirm the linked checkout and its jobs before
+retirement. `other-spelling` can still refer to the checkout through another alias.
+`unresolved` identifies declarations the view cannot place. The report covers
+only the named peers' skill links and the supplied base job configuration.
+It does not establish use by other clients, historical snapshots, active jobs or
+other repositories. The view always reports `removal_ready: false`.
+
+On macOS, add `--open-files` to the personal view to find visible processes
+holding objects in the selected checkout. It checks regular files and directories,
+including the checkout's Git administration files. Each batch must include a
+known descriptor for every selected object. The result reports process IDs and
+distinguishes a working directory, a writable descriptor and other open references.
+A hard link can identify a process that opened the same file at another location.
+The observer leaves symlink targets and linked working directories unopened.
+Unsupported filesystems, incomplete observations, nested repositories, changes
+during the scan and size or time limits stop the operation. An empty process list
+describes a point-in-time observation with the invoking account's visibility.
+Repeat the observation after resolving a writer and before acting on a checkout.
+
+The same scan reports `open_files.external_hard_links` for regular files and
+symlinks with additional names outside the checkout. Each group lists its
+checkout-relative paths and the number of outside names, even when the file is
+closed. The scan compares inode link counts with the names found inside the
+checkout. Outside paths stay unopened. Restoring an archive of this checkout
+alone can give the restored file a different inode from a retained outside name.
+
+Preserve the original directories if the creation operation must resume after
+recovery. A byte copy receives new directory identities. This inspection leaves
+the checkout and retirement journals untouched. Personal removal still requires
+separate evidence for unshared work, consumers, active writers and recovery.
+
 ## 1. Preflight: freeze the manifest
 
 1. Name the exact checkouts as canonical paths under `~/dev`. A bare repository name is
@@ -66,6 +156,13 @@ and refuses to proceed until each class is **accepted by name**.
 | Blocker (never waivable) | protected target, malformed or escaping path, symlinked or special-file content, mount point inside, cross-device, wrong owner, the running shell inside the checkout, an active writer, a live editing-session lock, a Git index lock, an AWA lease, unreadable Git, a still-enrolled PR-automation repo, a client config or launchd/shell file that still references it, a symbolic link in another repository that points into it, a shared scheduled job that still lists it, a linked worktree in an unknown place, that is locked, that is not really a linked worktree, or that was not in the preview (section 6), an unfinished-removal marker beside a path that looks already gone (a marker that a recorded operation made for a different checkout does not count against this path; one that no recorded operation made does), more than 25 targets | fix the cause, then preview again |
 | Operator gate (named in `--attest`) | `github-pages` (a Pages site or CNAME is present) | the operator states the external step is done; the tool records that and nothing else |
 
+The `unpushed-commits` waiver counts commits outside this checkout's local
+remote-tracking history. Each commit counts once across branches, tags, the
+selected detached HEAD and other refs, including `refs/migration/`. Stashes
+have a separate waiver. The preview runs offline, so it cannot establish what
+the hosting provider currently retains. Preserve an independently verified copy
+of any history you need before waiving its loss.
+
 Observed in the closed operation: untracked deck files, one unpushed commit, a
 git-ignored environment file, authentication/environment files, and a local-only commit
 in a linked worktree. All of them were destroyed under an explicit, recorded waiver.
@@ -97,6 +194,12 @@ needs cleanup or an exception.
   registrations), confirm the effect in the config, and preview again. A completion that
   was reported but not observed is not a completion (see section 13).
 
+After the journal sets a checkout aside, it checks for writers again before removing
+its contents. If the check becomes unavailable, the set-aside directory stays in
+place. Restore the process check and resume the same operation. Outside `affirm/`,
+an explicit `writer-proof-unavailable` waiver in the original confirmation covers
+that outage. An observed writer always blocks removal.
+
 ## 4. Retire remote automation (operator-owned)
 
 Do this before any checkout whose automation would otherwise start failing, and before
@@ -126,11 +229,20 @@ All of this runs through the owner's own verb; none of it hand-edits private sta
 | Wiring | What the tool does | If the owner is unavailable |
 |---|---|---|
 | Client skill, rule and command links that resolve into the checkout | removes exactly those symlinks, one step each; a symbolic link anywhere else that points into the checkout is a blocker: at any depth in a retained repo or the umbrella's own folders (not in reference-only `affirm/vendor` clones or the dependency and cache folders), or as one of the home configuration surfaces of section 3 (a client config, shell startup file or launch agent) | refuses; links are never guessed |
-| Scheduled jobs that exist only for the checkout | deletes the job with the local-jobs delete verb and `--confirm`, then verifies it is gone; a shared job that merely lists the checkout (a fetch job covering several repos) is a blocker: update it with the local-jobs update verbs first | scans the job files and notes it; leftover registry mentions block |
+| Scheduled jobs that exist only for the checkout | asks Local Jobs to delete the previewed fetch revision, then verifies its absence; a shared job that merely lists the checkout (a fetch job covering several repos) is a blocker: update it with the local-jobs update verbs first | scans the job files and notes it; leftover registry mentions block |
 | Cursor project folders for the checkout | removes only the allow-listed cache folders (`agent-tools`, `assets`, `canvases`, `mcps`, `terminals`), one step per folder, reached from the home folder without following any link (a symlinked `.cursor`, `projects` or project folder is skipped); chat history (`agent-transcripts`) is always kept and unrecognised entries are left alone; Cursor spells paths into folder names by turning every run of other characters into one dash, so when a checkout that stays (`foo_bar`, or `personal-foo-bar` at the dev root) maps to the same project folder as the one being removed (`foo-bar`) no cache in it is touched, at preview or at the step itself | n/a (file operation) |
 | Linked worktrees | see section 6 | see section 6 |
 | Generated route index | runs the agent-route full rediscovery once, after the last cohort | reported; refresh it later |
 | Processes, shell shims, package installs, virtual environments, containers | detected and explained only when positively attributed to the checkout; removed through their own lifecycle by the operator | reported |
+
+Local Jobs reports may mention a path in arguments, descriptions or shared scheduler
+metadata. Retirement holds those jobs for their owner to update. Automatic detachment
+requires a unique fetch ID, the exact checkout path, an inherited schedule and
+the owner’s removal revision. Local Jobs compares that revision under its store
+lock during deletion. A reassigned ID, an older inventory without revisions or
+a dedicated launch agent requires owner reconciliation. For an older interrupted
+operation, resume can recognize an already-removed record. A remaining record
+without a bound revision needs a new preview.
 
 Shared stores (transcripts, shared caches, runtimes) are never deleted merely because
 they mention a name.
@@ -243,6 +355,14 @@ is still pending is an `external-pending` ledger exception, with an honest reaso
   `failed`, with a reason that says so rather than claiming the result is missing. A step
   that is still open or was reported failed is observed again before anything else: if its
   effect is in fact there it is completed, not repeated.
+- For new checkout removals the journal records the emptied directory and its parent.
+  It records final unlink separately after observing removal through the open directory
+  descriptor. Resume checks that observation and that both names are absent from the
+  same parent. If the checkout was moved, restore its original location before resuming.
+  If new files appeared in the emptied marker, preserve them elsewhere first. The final
+  step removes only an empty directory. An interruption between unlink and its journal
+  record leaves the outcome unverified. Preserve that journal and any backup for
+  reconciliation. Older operations retain their original recovery behavior.
 - A resume does not trust the old approval blindly. It first re-assesses every
   checkout that is still pending (blockers, new unwaived risks, wiring and the
   preview's recorded state) and stops with a `rescan` entry if anything changed. A

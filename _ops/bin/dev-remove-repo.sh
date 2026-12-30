@@ -8,6 +8,7 @@
 # Verbs (plain language lives in _ops/skills/dev-remove-repo/SKILL.md; method in
 # docs/runbooks/dev-repo-removal.md):
 #   view     [PATH...] [--operation ID]       read-only: assess checkouts, or show operations
+#   view     --personal-codex PATH            inspect the original personal scaffold and registrations
 #   remove   PATH...                          PREVIEW: assess, plan, create an operation, print the
 #                                             exact confirmation (nothing is removed)
 #   remove   --operation ID --confirm TOKEN [--waive RISKS] [--attest GATES]
@@ -58,7 +59,11 @@ pick_python() {
 
 PY="$(pick_python)" || { printf 'dev-remove-repo: Python 3.9 or newer is required\n' >&2; exit 69; }
 export DRR_ROOT="$ROOT" DRR_SCRIPT_PATH="$SELF" DRR_START_CWD="$PWD"
-exec "$PY" -I - "$@" <<'PY_ENGINE'
+# Preserve a caller-supplied Local Jobs report separately from the embedded program.
+if ! { : <&0; } 2>/dev/null; then
+  exec 0</dev/null
+fi
+exec "$PY" -I -B - "$@" 3<&0 <<'PY_ENGINE'
 import argparse
 import errno
 import fcntl
@@ -68,12 +73,14 @@ import json
 import os
 import re
 import secrets
+import select
 import stat
 import subprocess
 import sys
 import tempfile
 import time
 import unicodedata
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 
 TOOL = "dev-remove-repo"
@@ -300,12 +307,13 @@ class Result(object):
         return self.err.decode("utf-8", "replace")
 
 
-def run(argv, timeout=SUBPROCESS_TIMEOUT, env=None, cwd=None):
+def run(argv, timeout=SUBPROCESS_TIMEOUT, env=None, cwd=None, input_bytes=None):
     """Run an argv list (never a shell). Missing tools and timeouts are values, not crashes."""
     try:
         proc = subprocess.run(
             argv,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL if input_bytes is None else None,
+            input=input_bytes,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=timeout,
@@ -532,6 +540,8 @@ def git_env():
     env = scrubbed_env(
         {
             "GIT_OPTIONAL_LOCKS": "0",
+            "GIT_NO_LAZY_FETCH": "1",
+            "GIT_ALLOW_PROTOCOL": "",
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": os.devnull,
             "HOME": os.devnull,
@@ -1202,53 +1212,341 @@ def _rm_contents(dirfd, dev, counters, hook=None, depth=0):
             hook("entry", counters)
 
 
-def registered_worktrees(tfd, admin_path):
-    """Folders of the linked worktrees recorded in a checkout's own Git state, read through its open descriptor.
+def registration_id(name, identity):
+    return digest_of([sha256_hex(os.fsencode(name)), identity])
 
-    No link is followed. Each record is a plain file named `gitdir` holding the path of that worktree's .git file;
-    a relative record is resolved against `admin_path`, where the checkout's `.git/worktrees` is spelled in its
-    original place. Nothing is run and nothing is changed."""
-    folders = []
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+
+def registration_binding(name, row):
+    return digest_of([registration_id(name, row["identity"]), sha256_hex(os.fsencode(row["gitdir"]))])
+
+
+def registration_records(tfd, *, purging=(), allow_missing_git=False):
+    """Read the selected checkout's own registration table without visiting any worktree."""
+    records = {}
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
-        gfd = os.open(".git", O_DIR_NOFOLLOW, dir_fd=tfd)
-    except OSError:
-        return folders
-    try:
-        try:
-            wfd = os.open("worktrees", O_DIR_NOFOLLOW, dir_fd=gfd)
-        except OSError:
-            return folders
-        try:
-            for name in sorted(os.listdir(wfd)):
+        with ExitStack() as stack:
+            def directory(parent, name):
+                fd = os.open(name, O_DIR_NOFOLLOW, dir_fd=parent)
+                stack.callback(os.close, fd)
+                return fd
+
+            try:
+                git = directory(tfd, ".git")
+            except FileNotFoundError:
+                if allow_missing_git:
+                    return {}
+                raise
+            try:
+                table = directory(git, "worktrees")
+            except FileNotFoundError:
+                return {}
+            names = sorted(os.listdir(table))
+            for name in names:
+                entry = os.open(name, O_DIR_NOFOLLOW, dir_fd=table)
                 try:
-                    efd = os.open(name, O_DIR_NOFOLLOW, dir_fd=wfd)
-                except OSError:
-                    continue
-                try:
+                    identity = stat_identity(os.fstat(entry))
                     try:
-                        rfd = os.open("gitdir", flags, dir_fd=efd)
-                    except OSError:
+                        fd = os.open("gitdir", flags, dir_fd=entry)
+                    except FileNotFoundError:
+                        # A prior purge may have unlinked the pointer and stopped before rmdir.
+                        # The purge guard already checked this exact registration was inside the checkout.
+                        if registration_id(name, identity) not in purging:
+                            raise
+                        records[name] = {"identity": identity, "gitdir": None}
                         continue
                     try:
-                        raw = os.read(rfd, 4097)
+                        if not stat.S_ISREG(os.fstat(fd).st_mode):
+                            raise Refusal("a worktree registration has no regular gitdir record")
+                        raw = os.read(fd, 4097)
                     finally:
-                        os.close(rfd)
+                        os.close(fd)
+                    path = os.fsdecode(raw[:-1] if raw.endswith(b"\n") else raw)
+                    if len(raw) > 4096 or "\0" in path or os.path.basename(path) != ".git":
+                        raise Refusal("a worktree registration has an incomplete gitdir path")
+                    records[name] = {"identity": identity, "gitdir": path}
                 finally:
-                    os.close(efd)
-                if not raw or len(raw) > 4096 or b"\0" in raw:
-                    continue
-                record = os.fsdecode(raw).strip()
-                if not record:
-                    continue
-                if not os.path.isabs(record):
-                    record = os.path.normpath(os.path.join(admin_path, name, record))
-                folders.append(os.path.dirname(record))
-        finally:
-            os.close(wfd)
+                    os.close(entry)
+            if sorted(os.listdir(table)) != names:
+                raise Refusal("the worktree registration list changed during inspection")
+    except OSError as exc:
+        raise Refusal("a worktree registration could not be read (%s); inspect it before continuing" %
+                      errno.errorcode.get(exc.errno, "I/O error"))
+    return records
+
+
+def registration_paths(records, admin):
+    return [os.path.dirname(os.path.normpath(os.path.join(admin, name, row["gitdir"])))
+            for name, row in records.items()]
+
+
+@contextmanager
+def bound_scaffold(root, parts, name, fixture, supplied_id=None):
+    from personal_scaffold import ScaffoldMismatch, open_created_checkout
+
+    try:
+        with open_created_checkout(name, fixture, supplied_id) as (checkout, fd, saved, recorded_id):
+            if checkout != root.joinpath(*parts, name):
+                raise Refusal("the selected checkout location changed")
+            records = registration_records(fd)
+            yield fd, saved, recorded_id, records
+            if registration_records(fd) != records:
+                raise Refusal("the selected checkout changed during inspection")
+    except ScaffoldMismatch as exc:
+        raise Refusal(str(exc)) from None
+
+
+def checkout_spelling(path, checkout):
+    """A conservative component comparison, including macOS case and Unicode aliases."""
+    if not os.path.isabs(path) or path.startswith("//"):
+        return "unresolved"
+    path = fold_name(os.path.normpath(path))
+    target = fold_name(str(checkout))
+    if path == target or path.startswith(target + "/"):
+        return "selected-path"
+    return "other-spelling"
+
+
+def retained_skill_links(peer, fd, checkout):
+    """Inspect link text within one admitted peer's .agents/skills, without opening link targets."""
+    remaining = 4096
+    rows = []
+    device = os.fstat(fd).st_dev
+
+    def inspect(parent, name, relative, depth):
+        nonlocal remaining
+        remaining -= 1
+        if remaining < 0 or depth > 32:
+            raise Refusal("the retained skill tree exceeds the inspection limit")
+        try:
+            before = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            if relative in (".agents", ".agents/skills"):
+                return
+            raise
+        if stat.S_ISLNK(before.st_mode):
+            raw = os.readlink(name, dir_fd=parent)
+            path = os.path.join(peer, os.path.dirname(relative), raw)
+            rows.append({"entry": relative, "relation": checkout_spelling(path, checkout)})
+        elif stat.S_ISDIR(before.st_mode):
+            if before.st_dev != device or before.st_uid != os.getuid() or name == ".git":
+                raise Refusal("the selected skill tree contains a separate or unowned directory")
+            child = os.open(name, O_DIR_NOFOLLOW, dir_fd=parent)
+            try:
+                if not os.path.samestat(before, os.fstat(child)):
+                    raise Refusal("the retained skill directory changed during inspection")
+                if relative == ".agents":
+                    inspect(child, "skills", ".agents/skills", depth + 1)
+                else:
+                    # A nested checkout owns its contents independently.
+                    try:
+                        os.stat(".git", dir_fd=child, follow_symlinks=False)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        raise Refusal("the selected skill tree contains a separate checkout")
+                    with os.scandir(child) as entries:
+                        for entry in entries:
+                            inspect(child, entry.name, relative + "/" + entry.name, depth + 1)
+            finally:
+                os.close(child)
+        elif relative in (".agents", ".agents/skills"):
+            raise Refusal("the retained skill root is neither a directory nor a link")
+        after = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns:
+            raise Refusal("the retained skill tree changed during inspection")
+
+    inspect(fd, ".agents", ".agents", 0)
+    return sorted(rows, key=lambda row: row["entry"])
+
+
+def configured_job_relations(checkout, registrations):
+    """Compare job paths with stored registration spellings without opening targets."""
+    linked = registration_paths(registrations, checkout / ".git/worktrees")
+    if os.isatty(3):
+        raise Refusal("pipe the Local Jobs configuration-only JSON report to --jobs-stdin", EXIT_USAGE)
+    limit = 1024 * 1024
+    deadline = time.monotonic() + 10
+    raw = bytearray()
+    while len(raw) <= limit:
+        if not select.select([3], [], [], max(0, deadline - time.monotonic()))[0]:
+            raise Refusal("timed out waiting for the Local Jobs report")
+        block = os.read(3, min(65536, limit + 1 - len(raw)))
+        if not block:
+            break
+        raw.extend(block)
+    if len(raw) > limit:
+        raise Refusal("the Local Jobs report exceeds the inspection limit")
+    def unique(pairs):
+        result = {}
+        for k, v in pairs:
+            if k in result:
+                raise Refusal("ambiguous Local Jobs report")
+            result[k] = v
+        return result
+
+    try:
+        report = json.loads(raw, object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        raise Refusal("expected a Local Jobs configuration-only JSON report") from None
+    if (not isinstance(report, dict) or report.get("schema") != "local-jobs/configured-jobs/v1"
+            or report.get("scope") != "base-configured-instances" or report.get("complete") is not True
+            or not isinstance(report.get("instances"), list)):
+        raise Refusal("Local Jobs did not supply a complete base configuration observation")
+    rows = []
+    seen = set()
+    for job in report["instances"]:
+        if not isinstance(job, dict):
+            raise Refusal("invalid Local Jobs instance")
+        name, kind = job.get("id"), job.get("type")
+        if (not isinstance(name, str) or not name or not name.isprintable() or name in seen
+                or not isinstance(kind, str) or not re.fullmatch("[a-z0-9][a-z0-9-]*", kind)):
+            raise Refusal("invalid or duplicate Local Jobs instance")
+        seen.add(name)
+        relation = "unresolved"
+        if kind == "incremental-git-fetch":
+            path, root = job.get("declared_path"), job.get("declared_root")
+            source = job.get("declared_root_source")
+            if not all(isinstance(s, str) and s and s.isprintable() for s in (path, root, source)):
+                raise Refusal("missing fetch checkout declaration")
+            resolved = None
+            if os.path.isabs(path):
+                resolved = path
+            elif (source in ("global.dev_root", "LOCAL_JOBS_IGF_DEV_ROOT") and os.path.isabs(root)
+                  and not path.startswith("~")):
+                resolved = os.path.join(root, path)
+            if resolved is not None:
+                relation = checkout_spelling(resolved, checkout)
+                if relation == "other-spelling" and any(
+                        checkout_spelling(resolved, path) == "selected-path" for path in linked):
+                    relation = "registered-linked-path"
+        rows.append({"id": name, "type": kind, "relation": relation})
+    return {"scope": report["scope"], "report_sha256": sha256_hex(bytes(raw)), "instances": rows}
+
+
+def personal_scaffold_view(args):
+    """Inspect one canonical creation binding and optional offline Git state."""
+    from pathlib import Path
+    sys.path.insert(0, os.path.join(os.environ["DRR_ROOT"], "_ops", "portability"))
+    from personal_scaffold import LAYOUT, check_product_name, owner_location
+
+    if (len(args.paths) != 1 or args.operation is not None or args.fixture_root == ""
+            or os.environ.get("DEV_REMOVE_REPO_FIXTURE_ROOT")):
+        raise Refusal("select one canonical product path and use --fixture-root for a personal scaffold fixture", EXIT_USAGE)
+    fixture = args.fixture_root
+    def fixture_id(value):
+        if value is not None and (not fixture or not re.fullmatch(r"[0-9]+", value) or not value.strip("0")):
+            raise Refusal("an explicit fixture repository ID requires a positive ID and --fixture-root", EXIT_USAGE)
+        return value
+
+    supplied_id = fixture_id(args.fixture_repository_id)
+    raw = args.paths[0]
+    name = os.path.basename(raw)
+    try:
+        root, parts = owner_location(fixture)
+        checkout = root.joinpath(*parts, name)
+        if raw not in (str(checkout), str(Path(*LAYOUT, name))):
+            raise Refusal("expected a canonical personal product path")
+        check_product_name(name)
+        if len(args.retained_scaffold) > 8:
+            raise Refusal("select at most eight retained scaffolds", EXIT_USAGE)
+        peers = []
+        seen = {fold_name(name)}
+        for selector in args.retained_scaffold:
+            peer, separator, value = selector.partition("=")
+            peer_id = fixture_id(value if separator else None)
+            if fold_name(peer) in seen:
+                raise Refusal("select distinct retained scaffold names, separate from the target", EXIT_USAGE)
+            check_product_name(peer)
+            seen.add(fold_name(peer))
+            peers.append((peer, peer_id))
+        peer_skills = {}
+        jobs = None
+        open_files = None
+        git_state = None
+        slug = "KleinPerkins/" + name
+        with bound_scaffold(root, parts, name, fixture, supplied_id) as (target_fd, saved, recorded_id, records):
+            if args.git_state:
+                from personal_created_doctor import observe_bound_checkout
+                from personal_git import Refusal as GitRefusal
+
+                try:
+                    git_state, observed_registrations = observe_bound_checkout(slug, checkout, target_fd, saved, recorded_id)
+                except GitRefusal as exc:
+                    raise Refusal(str(exc)) from None
+                if observed_registrations != records:
+                    raise Refusal("the selected checkout changed during inspection")
+            if args.open_files:
+                from personal_checkout_open_files import inspect_open_files
+                try:
+                    open_files = inspect_open_files(target_fd)
+                except (OSError, ValueError) as exc:
+                    reason = exc.strerror if isinstance(exc, OSError) else str(exc)
+                    raise Refusal("selected open-file observation unavailable: " + reason) from None
+            for peer, peer_id in peers:
+                peer_path = checkout.with_name(peer)
+                with bound_scaffold(root, parts, peer, fixture, peer_id) as (fd, peer_saved, _, _):
+                    links = retained_skill_links(peer_path, fd, checkout)
+                    peer_skills[peer] = {"creation_record_sha256": sha256_hex(peer_saved), "links": links}
+            if args.jobs_stdin:
+                jobs = configured_job_relations(checkout, records)
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+        raise Refusal("could not read a stable personal scaffold at the selected path") from None
+    data = {"ok": True, "scope": "personal-scaffold", "path": str(checkout), "repository": slug,
+            "recorded_repository_id": recorded_id, "creation_binding_matches": True,
+            "creation_record_sha256": sha256_hex(saved), "linked_registrations": len(records),
+            "registrations_sha256": digest_of(sorted(registration_binding(k, v) for k, v in records.items())),
+            "removal_ready": False}
+    lines = [slug + ": the creation record matches this checkout and Git directory.",
+             "Linked registrations in the primary checkout: %d." % len(records)]
+    if git_state is not None:
+        data["git_state"] = git_state
+        lines.append("Local Git verdict: %s." % git_state["local_git_verdict"])
+        lines.append("Local changes: %d; untracked: %d." % (
+            git_state["reported_change_items"], git_state["reported_untracked_items"]))
+    if open_files is not None:
+        data["open_files"] = open_files
+        lines.append("Visible processes holding references to the selected checkout: %d." % len(open_files["processes"]))
+        for group in open_files["external_hard_links"]:
+            names = ", ".join(json.dumps(path, ensure_ascii=True) for path in group["paths"])
+            lines.append("  Additional hard links outside the checkout for %s: %d." %
+                         (names, group["outside_count"]))
+        for process in open_files["processes"]:
+            lines.append("  PID %d: %s." % (process["pid"], ", ".join(process["observations"])))
+    if peers:
+        data["retained_scaffold_skills"] = peer_skills
+        for peer, observation in peer_skills.items():
+            lines.append("Skill links in the selected scaffold %s: %d." % (peer, len(observation["links"])))
+            for row in observation["links"]:
+                lines.append("  %s: %s" % (json.dumps(row["entry"], ensure_ascii=True), row["relation"]))
+    if jobs is not None:
+        data["configured_jobs"] = jobs
+        lines.append("Configured Local Jobs instances in the supplied report: %d." % len(jobs["instances"]))
+        for row in jobs["instances"]:
+            lines.append("  %s: %s" % (row["id"], row["relation"]))
+    lines.append("Preserve the original directories for scaffold resume. Removal readiness is unverified.")
+    return data, lines, EXIT_OK
+
+
+def checked_worktree_list(ctx, path):
+    """Git can omit an incomplete registration from a successful porcelain listing."""
+    fd, parent = open_chain(ctx, os.path.relpath(path, ctx.root).split("/"))
+    try:
+        records = registration_records(fd)
+        result = _git(ctx, path, "worktree", "list", "--porcelain", "-z")
+        if not result.ok:
+            raise Refusal("Git could not list worktrees")
+        listing = parse_worktrees(result.out)
+        expected = registration_paths(records, os.path.join(path, ".git", "worktrees"))
+        if (not listing or listing[0].get("path") != path
+                or sorted(r.get("path", "") for r in listing[1:]) != sorted(expected)
+                or registration_records(fd) != records):
+            raise Refusal("Git's worktree listing does not match the registration table")
+        return listing, records
     finally:
-        os.close(gfd)
-    return sorted(set(folders))
+        os.close(fd)
+        if parent is not None:
+            os.close(parent)
 
 
 def tombstone_name(operation_id, step_id, rel):
@@ -1260,7 +1558,36 @@ def tombstone_rel(rel, name):
     return parent + "/" + name
 
 
-def delete_tree(ctx, base, comps, expected_identity, hook=None, tombstone=None, guard=None):
+def unlink_open_directory(parent_fd, name, fd, record=None):
+    """Witness unlink on the opened directory before recording completion."""
+    with ExitStack() as stack:
+        queue = None
+        if record and sys.platform == "darwin":
+            queue = select.kqueue()
+            stack.callback(queue.close)
+            change = select.kevent(fd, filter=select.KQ_FILTER_VNODE, flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                                   fflags=select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME)
+            queue.control([change], 0, 0)
+        st = os.fstat(fd)
+        if not os.path.samestat(st, os.stat(name, dir_fd=parent_fd, follow_symlinks=False)):
+            raise Refusal("the directory changed before its final removal")
+        try:
+            os.rmdir(name, dir_fd=parent_fd)
+        except OSError as exc:
+            raise _remove_failure(name, exc)
+        if record:
+            if queue is None:
+                unlinked = os.fstat(fd).st_nlink == 0
+            else:
+                unlinked = any(ev.ident == fd and ev.filter == select.KQ_FILTER_VNODE
+                               and not (ev.flags & select.KQ_EV_ERROR or ev.fflags & select.KQ_NOTE_RENAME)
+                               and ev.fflags & select.KQ_NOTE_DELETE for ev in queue.control([], 1, 1))
+            if not unlinked:
+                raise Refusal("could not verify unlink of the opened checkout; preserve the operation journal")
+            record(stat_identity(st), stat_identity(os.fstat(parent_fd)))
+
+
+def delete_tree(ctx, base, comps, expected_identity, hook=None, tombstone=None, guard=None, emptied_parent=None, record_unlink=None):
     """Remove one whole directory tree through a no-follow descriptor chain.
 
     With a tombstone name the directory is first renamed (atomically, same parent) so the real path
@@ -1292,6 +1619,8 @@ def delete_tree(ctx, base, comps, expected_identity, hook=None, tombstone=None, 
                 lst = os.lstat(name, dir_fd=parent_fd)
             except FileNotFoundError:
                 return {"absent": True, "entries": 0}
+            if emptied_parent is not None:
+                raise Refusal("the original location is occupied after the checkout was emptied")
             if stat.S_ISLNK(lst.st_mode):
                 raise Refusal("the checkout path is now a symbolic link; refusing to follow it")
             if not stat.S_ISDIR(lst.st_mode):
@@ -1320,15 +1649,20 @@ def delete_tree(ctx, base, comps, expected_identity, hook=None, tombstone=None, 
                 raise Refusal("the checkout is owned by another user")
             if guard is not None:
                 guard(os.path.join(ctx.root, *comps[:-1], work) if base == ctx.root else work, tfd)
-            _make_writable(tfd, st)
             counters = {"entries": 0}
-            _rm_contents(tfd, st.st_dev, counters, hook)
+            if emptied_parent is None:
+                _make_writable(tfd, st)
+                _rm_contents(tfd, st.st_dev, counters, hook)
+            elif stat_identity(os.fstat(parent_fd)) != emptied_parent:
+                raise Refusal("the removal marker's parent changed after the checkout was emptied")
+            if tombstone:
+                if os.listdir(tfd):
+                    raise Refusal("new items appeared in the emptied checkout; preserve them before resuming")
+                if hook is not None and emptied_parent is None:
+                    hook("empty", {"parent": stat_identity(os.fstat(parent_fd)), "identity": stat_identity(st)})
+            unlink_open_directory(parent_fd, work, tfd, record_unlink)
         finally:
             os.close(tfd)
-        try:
-            os.rmdir(work, dir_fd=parent_fd)
-        except OSError as exc:
-            raise _remove_failure(work, exc)
         return {"absent": False, "entries": counters["entries"] + 1}
     finally:
         os.close(parent_fd)
@@ -1336,8 +1670,8 @@ def delete_tree(ctx, base, comps, expected_identity, hook=None, tombstone=None, 
             os.close(grand)
 
 
-def delete_checkout(ctx, rel, expected_identity, hook=None, tombstone=None, guard=None):
-    return delete_tree(ctx, ctx.root, rel.split("/"), expected_identity, hook, tombstone, guard)
+def delete_checkout(ctx, rel, expected_identity, hook=None, tombstone=None, guard=None, emptied_parent=None, record_unlink=None):
+    return delete_tree(ctx, ctx.root, rel.split("/"), expected_identity, hook, tombstone, guard, emptied_parent, record_unlink)
 
 
 def unlink_link_nofollow(ctx, link_path, expected_readlink):
@@ -1434,7 +1768,7 @@ RISK_TEXT = {
     "dirty-tracked": "uncommitted changes to tracked files would be lost",
     "untracked-files": "untracked files that exist nowhere else would be lost",
     "ignored-data": "git-ignored files (local data, secrets, build output) would be lost",
-    "unpushed-commits": "commits that are not on any remote would be lost",
+    "unpushed-commits": "commits outside the locally recorded remote-tracking history would be lost",
     "stashes": "stashed work would be lost",
     "nested-repos": "nested repositories or submodules would be lost; their own state is not assessed here",
     "operation-in-progress": "an unfinished Git operation (merge, rebase, cherry-pick, bisect) would be abandoned",
@@ -1533,10 +1867,43 @@ def parse_worktrees(raw):
     return records
 
 
-def _count_commits(ctx, path, *args):
-    res = _git(ctx, path, "rev-list", "--count", *args)
-    text = res.text.strip()
-    return int(text) if res.ok and text.isdigit() else None
+def local_commit_counts(ctx, path, ref_listing, detached_head):
+    """Count each commit once using the object IDs in this checkout's captured refs."""
+    groups = {"branch_commits": set(), "tag_commits": set(), "detached_commits": set(), "other_ref_commits": set()}
+    accounted = set()
+    for line in ref_listing.splitlines():
+        ref, space, oid = line.partition(b" ")
+        if not space or not ref.startswith(b"refs/") or not re.fullmatch(rb"(?:[0-9a-f]{40}|[0-9a-f]{64})", oid):
+            raise ValueError("invalid ref observation")
+        if ref.startswith(b"refs/remotes/"):
+            accounted.add(oid)
+        elif ref.startswith(b"refs/heads/"):
+            groups["branch_commits"].add(oid)
+        elif ref.startswith(b"refs/tags/"):
+            groups["tag_commits"].add(oid)
+        elif ref != b"refs/stash":  # Stashes have their own count and named waiver.
+            groups["other_ref_commits"].add(oid)
+    if detached_head:
+        if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", detached_head):
+            raise ValueError("invalid detached HEAD observation")
+        groups["detached_commits"].add(detached_head.encode("ascii"))
+    counts = {}
+    for name, tips in groups.items():
+        new_tips = tips - accounted
+        count = 0
+        if new_tips:
+            revisions = sorted(new_tips) + [b"^" + oid for oid in sorted(accounted)]
+            result = run(git_argv(ctx, path, "--no-replace-objects", "rev-list", "--count", "--stdin"),
+                         env=git_env(), input_bytes=b"\n".join(revisions) + b"\n")
+            if not result.ok or not result.out.strip().isdigit():
+                raise ValueError("commit history unavailable")
+            count = int(result.out.strip())
+            accounted.update(new_tips)
+        # Existing journals hash the original three fields. Add a fourth only
+        # when it changes the loss assessment and requires a fresh preview.
+        if name != "other_ref_commits" or count:
+            counts[name] = count
+    return counts
 
 
 GIT_PRIVATE_FILES = ("config", "HEAD", "shallow", "info/exclude", "info/attributes", "info/sparse-checkout")
@@ -1623,27 +1990,23 @@ def collect_git(ctx, path):
     out["remotes"] = remotes
     slugs = sorted({origin_slug(r["url"]).lower() for r in remotes if origin_slug(r["url"])})
     out["slugs"] = slugs
-    branch_unpushed = _count_commits(ctx, path, "--branches", "--not", "--remotes")
-    tag_unpushed = _count_commits(ctx, path, "--tags", "--not", "--branches", "--remotes")
-    detached = 0
-    if out["head"] and not out["branch"]:
-        detached = _count_commits(ctx, path, "HEAD", "--not", "--branches", "--remotes")
-    if None in (branch_unpushed, tag_unpushed, detached):
-        out["error"] = "git could not count unpushed commits"
+    try:
+        out["unpushed"] = local_commit_counts(ctx, path, refs.out, out["head"] if not out["branch"] else None)
+    except ValueError:
+        out["error"] = "git could not count commits outside the local remote-tracking history"
         return out
-    out["unpushed"] = {"branch_commits": branch_unpushed, "tag_commits": tag_unpushed, "detached_commits": detached}
-    out["unpushed_total"] = branch_unpushed + tag_unpushed + detached
+    out["unpushed_total"] = sum(out["unpushed"].values())
     stash = _git(ctx, path, "stash", "list")
     if not stash.ok:
         out["error"] = "git could not list stashes"
         return out
     out["stashes"] = len([ln for ln in stash.text.splitlines() if ln.strip()])
-    wt = _git(ctx, path, "worktree", "list", "--porcelain", "-z")
-    if not wt.ok:
-        out["error"] = "git could not list worktrees"
+    try:
+        listing, out["registrations"] = checked_worktree_list(ctx, path)
+    except (Refusal, PathProblem) as exc:
+        out["error"] = exc.message
         return out
-    records = parse_worktrees(wt.out)
-    out["worktrees"] = records[1:] if records else []
+    out["worktrees"] = listing[1:]
     state = []
     for name in GIT_STATE_NAMES:
         if lexists_nofollow(os.path.join(gitdir, name)):
@@ -1868,10 +2231,15 @@ def fleet_slugs(ctx):
         data = json.loads(text)
     except ValueError:
         return {"available": False, "slugs": set()}
+    targets = data.get("targets") if isinstance(data, dict) else None
+    if not isinstance(targets, list):
+        return {"available": False, "slugs": set()}
     slugs = set()
-    for row in data.get("targets", []) if isinstance(data, dict) else []:
-        if isinstance(row, dict) and isinstance(row.get("repo"), str):
-            slugs.add(row["repo"].lower())
+    for row in targets:
+        name = row.get("repo") if isinstance(row, dict) else None
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", name):
+            return {"available": False, "slugs": set()}
+        slugs.add(name.lower())
     return {"available": True, "slugs": slugs}
 
 
@@ -1972,18 +2340,35 @@ def local_jobs_instances(ctx):
         if res.ok:
             try:
                 data = json.loads(res.text)
-                inst = data.get("instances") if isinstance(data, dict) else data
-                if isinstance(inst, list):
-                    result = (True, [i for i in inst if isinstance(i, dict)])
             except ValueError:
-                pass
+                raise Refusal("Local Jobs returned an unreadable inventory; repair discovery and retry.")
+            if isinstance(data, dict) and data.get("overlay_errors"):
+                raise Refusal("Local Jobs reported a registry overlay error; repair discovery and retry.")
+            instances = data.get("instances") if isinstance(data, dict) else data
+            if not isinstance(instances, list) or any(not isinstance(row, dict) for row in instances):
+                raise Refusal("Local Jobs returned an invalid instance inventory; repair discovery and retry.")
+            if any(row.get("role") == "error" for row in instances):
+                raise Refusal("Local Jobs could not inventory a quarantined job type; repair discovery and retry.")
+            # Several global schedulers may share a sentinel. A deletable ID must be unique.
+            seen = {}
+            for row in instances:
+                job_id = row.get("id")
+                if isinstance(job_id, str) and job_id:
+                    global_row = row.get("role") == "global_scheduler"
+                    if job_id in seen and not (seen[job_id] and global_row):
+                        raise Refusal("Local Jobs reported an ambiguous instance id; repair discovery and retry.")
+                    seen[job_id] = global_row
+            result = (True, instances)
     ctx.cache["jobs"] = result
     return result
 
 
-def job_mentions(instance, needles):
-    blob = canon(instance)
-    return any(n in blob for n in needles)
+def job_is_dedicated_to(instance, checkout):
+    """Only a single-checkout owner record can authorize a job deletion."""
+    revision = instance.get("removal_revision")
+    return (instance.get("role") == "instance" and instance.get("type") == "incremental-git-fetch"
+            and instance.get("path") == checkout and instance.get("schedule") == "inherit"
+            and isinstance(revision, str) and re.fullmatch("[0-9a-f]{64}", revision) is not None)
 
 
 def job_aspect_digest(instance):
@@ -2668,6 +3053,8 @@ def collect_core(ctx, t, fleet, slug_index, op_rels):
         info = worktree_detail(ctx, record, path)
         wts.append(info)
         if not info["exists"]:
+            t["blockers"].append(blocker("worktree-unavailable", "a registered worktree is missing at %s" % info["path"],
+                                         "locate the worktree and reconcile its registration with its owner"))
             continue
         if info["symlink"]:
             t["blockers"].append(blocker("worktree-path-symlink", "linked worktree path %s is a symbolic link" % info["path"]))
@@ -2848,9 +3235,10 @@ def attach_wiring(ctx, targets, engine="auto"):
             for inst in instances:
                 if rx.search(canon(inst)):
                     row = {"id": str(inst.get("id")), "role": inst.get("role"), "aspect": job_aspect_digest(inst)}
-                    if inst.get("role") == "global_scheduler" or not inst.get("id"):
+                    if not isinstance(inst.get("id"), str) or not inst["id"] or not job_is_dedicated_to(inst, t["path"]):
                         t["wiring"]["job_rows"].append(row)
                     else:
+                        row["removal_revision"] = inst["removal_revision"]
                         t["wiring"]["jobs"].append(row)
         else:
             t["notes"].append("the local-jobs tool is unavailable, so scheduled jobs were checked only by file search")
@@ -2859,8 +3247,8 @@ def attach_wiring(ctx, targets, engine="auto"):
             t["blockers"].append(
                 blocker(
                     "local-jobs-row",
-                    "scheduler entry '%s' lists this checkout inside a shared job" % row["id"],
-                    "remove that row with the local-jobs update verbs first",
+                    "scheduler entry '%s' mentions this checkout without a revision for safe, exclusive removal" % row["id"],
+                    "inspect the job with local-jobs and update or retire it through its owner first",
                 )
             )
     for pd in collect_project_dirs(ctx, paths):
@@ -2968,9 +3356,11 @@ def attach_wiring(ctx, targets, engine="auto"):
 
 def assess_targets(ctx, raws, engine="auto"):
     targets = resolve_targets(ctx, raws)
+    op_rels = {t["rel"] for t in targets if t["rel"]}
+    if not op_rels:
+        return targets, {"engine": "none", "note": ""}
     fleet = fleet_slugs(ctx)
     slugs = slug_index_for(ctx)
-    op_rels = {t["rel"] for t in targets if t["rel"]}
     for t in targets:
         if not t["rel"]:
             continue
@@ -3077,7 +3467,7 @@ def build_plan(ctx, targets, cohort_size, agent_route_available):
             for lk in t["wiring"]["links"]:
                 add("unlink-link", cid, t["rel"], {"link": lk["link"], "readlink": lk["readlink"]}, {"link:" + lk["link"]: t["aspects"]["link:" + lk["link"]]}, "symlink %s is gone" % lk["link"])
             for jb in t["wiring"]["jobs"]:
-                add("local-job-delete", cid, t["rel"], {"id": jb["id"]}, {"job:" + jb["id"]: jb["aspect"]}, "scheduled job %s is deleted" % jb["id"])
+                add("local-job-delete", cid, t["rel"], {"id": jb["id"], "removal_revision": jb["removal_revision"]}, {"job:" + jb["id"]: jb["aspect"]}, "scheduled job %s is deleted" % jb["id"])
             for pd in t["wiring"]["project_dirs"]:
                 for name in sorted(pd["caches"]):
                     key = "%s/%s" % (pd["encoded"], name)
@@ -3109,7 +3499,7 @@ def build_plan(ctx, targets, cohort_size, agent_route_available):
                 "delete-checkout",
                 cid,
                 t["rel"],
-                {"rel": t["rel"], "identity": t["identity"]},
+                {"rel": t["rel"], "identity": t["identity"], "completion_proof": "empty-directory/v1"},
                 {"tree:" + t["rel"]: t["aspects"]["tree:" + t["rel"]], "git:" + t["rel"]: t["aspects"].get("git:" + t["rel"])},
                 "%s no longer exists" % t["rel"],
                 ("no-writer", "path-chain", "affirm-gate", "fleet", "worktrees-gone"),
@@ -3129,6 +3519,7 @@ def manifest_of(targets):
                 "root_class": t["root_class"],
                 "state": t["state"],
                 "identity": t.get("identity"),
+                "registrations": sorted(registration_binding(name, row) for name, row in g.get("registrations", {}).items()),
                 "slugs": g.get("slugs", []),
                 "names": [os.path.basename(t["rel"])],
             }
@@ -3335,18 +3726,14 @@ def plain_aspect(aspect_id):
 def unplanned_worktrees(op, t):
     """Linked worktrees outside the checkout that the approved plan does not cover (they appeared after the preview)."""
     planned = {s["params"]["path"] for s in op["steps"] if s["kind"] == "worktree-remove" and s["target"] == t["rel"]}
-    return sorted(w["path"] for w in t.get("worktrees", []) if w["exists"] and not w["inside_target"] and w["path"] not in planned)
-
-
-def stray_worktrees(ctx, tfd, rel, work_path):
-    """Linked worktrees that still exist outside a checkout that has been set aside for deletion.
-
-    The plan's own worktrees are removed before the checkout, so any recorded worktree that is still there
-    was added after the confirmation. Deleting the checkout's Git state would strand it. Read through the
-    open descriptor, so no link is followed and nothing runs."""
-    root = os.path.join(ctx.root, rel)
-    admin = os.path.join(work_path, ".git", "worktrees")  # the folder the descriptor reads, so relative records resolve from where it is now
-    return [f for f in registered_worktrees(tfd, admin) if lexists_nofollow(f) and not is_under(f, root) and not is_under(f, work_path)]
+    extra = {w["path"] for w in t.get("worktrees", []) if w["exists"] and not w["inside_target"] and w["path"] not in planned}
+    manifest = next(row for row in op["targets"] if row["rel"] == t["rel"])
+    approved = manifest.get("registrations")
+    if approved is not None:
+        current = (t.get("git") or {}).get("registrations", {})
+        changed = {name: row for name, row in current.items() if registration_binding(name, row) not in approved}
+        extra.update(registration_paths(changed, os.path.join(t["path"], ".git", "worktrees")))
+    return sorted(extra)
 
 
 def stray_worktree_message(strays):
@@ -3379,8 +3766,40 @@ class Runner(object):
         if kind == "worktree-remove":
             return not lexists_nofollow(p["path"])
         if kind == "delete-checkout":
-            return not lexists_under(ctx, p["rel"]) and not lexists_under(ctx, tombstone_rel(p["rel"], self.tombstone(step)))
+            if not p.get("completion_proof"):
+                return not lexists_under(ctx, p["rel"]) and not lexists_under(ctx, tombstone_rel(p["rel"], self.tombstone(step)))
+            parent_id = self.checkout_parent(step, "checkout-unlinked")
+            if parent_id is None:
+                return False
+            parts = p["rel"].split("/")
+            try:
+                fd, ancestor = open_chain(ctx, parts[:-1])
+            except PathProblem:
+                return False
+            try:
+                if stat_identity(os.fstat(fd)) != parent_id:
+                    return False
+                for name in (parts[-1], self.tombstone(step)):
+                    try:
+                        os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    return False
+                return True
+            except OSError:
+                return False
+            finally:
+                os.close(fd)
+                if ancestor is not None:
+                    os.close(ancestor)
         return False
+
+    def checkout_parent(self, step, event_kind):
+        for event in reversed(self.j.load().events):
+            if (event["kind"] == event_kind and event.get("step") == step["id"]
+                    and event.get("target") == step["target"] and event.get("identity") == step["params"]["identity"]):
+                return event["parent"]
+        return None
 
     def tombstone(self, step):
         return tombstone_name(self.op["operation_id"], step["id"], step["params"]["rel"])
@@ -3396,41 +3815,68 @@ class Runner(object):
                 collect_core(ctx, t, fleet_slugs(ctx), {}, {t["rel"]})
         return t
 
-    def set_aside_strays(self, rel, name):
-        """The stray-worktree check for a checkout that already sits under its removal marker."""
-        comps = tombstone_rel(rel, name).split("/")
-        try:
-            fd, parent = open_chain(self.ctx, comps)
-        except PathProblem:
-            return []
-        try:
-            return stray_worktrees(self.ctx, fd, rel, os.path.join(self.ctx.root, *comps))
-        finally:
-            os.close(fd)
-            if parent is not None:
-                os.close(parent)
+    def check_set_aside_writers(self, rel, path):
+        ctx = self.ctx
+        ctx.cache.pop("lsof", None)
+        affirm = classify_path(ctx, rel)[2] in ("affirm-src", "affirm-vendor")
+        found, risks = writer_blockers(ctx, rel, path, os.path.join(path, ".git"), affirm,
+                                      (os.path.join(ctx.root, rel),))
+        if found:
+            raise Refusal("could not remove the checkout after it was set aside. " + "; ".join(b["message"] for b in found[:3]))
+        unwaived = sorted({r["id"] for r in risks} - self.waived)
+        if unwaived:
+            raise Refusal("the preview did not waive " + ", ".join(unwaived) + ". Restore the writer check and resume.")
+
+    def check_set_aside_registrations(self, step, path, fd, start_purge=False):
+        rel = step["target"]
+        approved = next(row for row in self.op["targets"] if row["rel"] == rel).get("registrations")
+        started = next((event for event in self.j.load().events if event.get("kind") == "purge-start"
+                        and event.get("step") == step["id"]), None)
+        records = registration_records(fd, purging=started["registrations"] if started else (),
+                                       allow_missing_git=bool(started) or approved is None)
+        admin = os.path.join(path, ".git", "worktrees")
+        original = os.path.join(self.ctx.root, rel)
+        for name, row in records.items():
+            if row["gitdir"] is None:
+                continue
+            folder, = registration_paths({name: row}, admin)
+            if ((approved is not None and registration_binding(name, row) not in approved)
+                    or (not is_under(folder, original) and not is_under(folder, path))):
+                raise Refusal(stray_worktree_message([folder]))
+        if start_purge and started is None:
+            self.j.append("purge-start", step=step["id"], subsystem="worktrees", target=rel,
+                          registrations=sorted(registration_id(name, row["identity"]) for name, row in records.items()))
+            self.ctx.interrupt("after-registration-check:" + step["id"])
 
     def revalidate(self, step, resumed):
         kind = step["kind"]
         if kind == "delete-checkout":
             rel = step["params"]["rel"]
             tomb = os.path.join(self.ctx.root, tombstone_rel(rel, self.tombstone(step)))
-            if lexists_nofollow(tomb):
+            marker_present = lexists_nofollow(tomb)
+            if not marker_present and not lexists_under(self.ctx, rel):
+                if step["params"].get("completion_proof") and not self.observe(step):
+                    return False, "the checkout is missing without evidence of removal from its original parent; restore the original location before resuming"
+                return True, ""
+            if marker_present:
                 # Already renamed away under the approval, but finishing the delete still re-proves nothing is using it.
                 # (lsof reports a renamed directory under its new path, so scanning the marker path is what finds users.)
-                self.ctx.cache.pop("lsof", None)
                 if is_under(self.ctx.start_cwd, tomb) or is_under(self.ctx.start_cwd, os.path.join(self.ctx.root, rel)):
                     return False, "the shell running this command is inside the checkout; change directory out of it and retry"
                 if lexists_under(self.ctx, rel):
                     # The old checkout is safe under its marker, but the approval was for the path as it was then: look first, delete nothing.
                     return False, "something new now exists at %s while the old checkout is set aside under its removal marker; nothing more was deleted. Move the new item away, then resume" % rel
-                affirm = classify_path(self.ctx, rel)[2] in ("affirm-src", "affirm-vendor")
-                found, _risks = writer_blockers(self.ctx, rel, tomb, os.path.join(tomb, ".git"), affirm, (os.path.join(self.ctx.root, rel),))
-                if found:
-                    return False, "; ".join(b["message"] for b in found[:3])
-                strays = self.set_aside_strays(rel, self.tombstone(step))
-                if strays:
-                    return False, stray_worktree_message(strays)
+                try:
+                    self.check_set_aside_writers(rel, tomb)
+                    fd, parent = open_chain(self.ctx, tombstone_rel(rel, self.tombstone(step)).split("/"))
+                    try:
+                        self.check_set_aside_registrations(step, tomb, fd)
+                    finally:
+                        os.close(fd)
+                        if parent is not None:
+                            os.close(parent)
+                except (Refusal, PathProblem) as exc:
+                    return False, exc.message
                 # The approval covered the references that existed then. One that appears while the checkout sits under its marker means someone now wants the old path: the marker keeps the data, so stop before deleting it.
                 refs = live_reference_blockers(self.ctx, {"rel": rel, "path": os.path.join(self.ctx.root, rel)}, [os.path.join(self.ctx.root, x["rel"]) for x in self.op["targets"] if x["rel"]])
                 if refs:
@@ -3438,6 +3884,8 @@ class Runner(object):
                 return True, ""
             t = self.fresh_target(rel)
             if t["state"] == "absent":
+                if step["params"].get("completion_proof"):
+                    return False, "the checkout moved during inspection; resume to check its location again"
                 return True, ""
             if t["blockers"]:
                 return False, "; ".join(b["message"] for b in t["blockers"][:3])
@@ -3492,7 +3940,18 @@ class Runner(object):
             adapter = ctx.adapter("local-jobs")
             if not adapter:
                 raise Refusal("the local-jobs tool is not available")
-            res = run([adapter, "delete-job", "--id", p["id"], "--confirm"], timeout=SUBPROCESS_TIMEOUT)
+            # Recheck old journals as well as the gap between planning and dispatch.
+            ctx.cache.pop("jobs", None)
+            available, instances = local_jobs_instances(ctx)
+            matches = [i for i in instances if i.get("id") == p["id"]] if available else []
+            checkout = os.path.join(ctx.root, step["target"])
+            expected = step["requires"]["aspects"].get("job:" + p["id"])
+            if (len(matches) != 1 or not job_is_dedicated_to(matches[0], checkout)
+                    or matches[0]["removal_revision"] != p.get("removal_revision")
+                    or job_aspect_digest(matches[0]) != expected):
+                raise Refusal("the previewed job is no longer uniquely bound to this checkout")
+            res = run([adapter, "delete-fetch-if-current", "--id", p["id"],
+                       "--if-revision", p["removal_revision"], "--confirm"], timeout=SUBPROCESS_TIMEOUT)
             if not res.ok:
                 raise Refusal("local-jobs could not delete job %s (%s)" % (p["id"], short_err(res.errtext or res.text) or res.error or "failed"))
             return {"deleted": 1}
@@ -3511,24 +3970,26 @@ class Runner(object):
                     ctx.interrupt("after-rename:" + sid)
                 elif point == "entry" and counters["entries"] == 3:
                     ctx.interrupt("mid-delete:" + sid)
+                elif point == "empty" and p.get("completion_proof"):
+                    self.j.append("checkout-empty", step=sid, subsystem="delete-checkout", target=step["target"], **counters)
+                    ctx.interrupt("after-empty:" + sid)
 
-            affirm = classify_path(ctx, p["rel"])[2] in ("affirm-src", "affirm-vendor")
-
-            def guard(work_path, tfd, rel=p["rel"], affirm=affirm):
+            def guard(work_path, tfd, rel=p["rel"]):
                 # The checkout has just been set aside under its marker name. lsof reports an open file under its
                 # new path, so scanning the marker is what finds a program that started after the last check; the
                 # original spelling is searched too, in case a tool still reports it that way. A worktree added
                 # since the last look is found in the checkout's own Git state; nothing can add one by the old
                 # path now, so after this look the set of worktrees is settled.
-                ctx.cache.pop("lsof", None)
-                found, _risks = writer_blockers(ctx, rel, work_path, os.path.join(work_path, ".git"), affirm, (os.path.join(ctx.root, rel),))
-                if found:
-                    raise Refusal("something started using the checkout after it was set aside: " + "; ".join(b["message"] for b in found[:3]))
-                strays = stray_worktrees(ctx, tfd, rel, work_path)
-                if strays:
-                    raise Refusal(stray_worktree_message(strays))
+                self.check_set_aside_writers(rel, work_path)
+                self.check_set_aside_registrations(step, work_path, tfd, start_purge=True)
 
-            res = delete_checkout(ctx, p["rel"], p["identity"], hook, self.tombstone(step), guard)
+            def record_unlink(identity, parent):
+                ctx.interrupt("before-unlink-receipt:" + sid)
+                self.j.append("checkout-unlinked", step=sid, subsystem="delete-checkout", target=step["target"],
+                              identity=identity, parent=parent)
+
+            res = delete_checkout(ctx, p["rel"], p["identity"], hook, self.tombstone(step), guard,
+                                  self.checkout_parent(step, "checkout-empty"), record_unlink if p.get("completion_proof") else None)
             return {"entries": res["entries"], "already_absent": res["absent"]}
         if kind == "refresh-index":
             adapter = ctx.adapter("agent-route")
@@ -4074,6 +4535,9 @@ def remove_confirm(ctx, args):
             extra_wt = unplanned_worktrees(op, t) if t["state"] == "present" else []
             if extra_wt:
                 raise Refusal("a linked worktree appeared after the preview (%s); nothing was done, run a new preview" % ", ".join(extra_wt[:2]))
+        for saved, current in zip(op["targets"], manifest_of(targets)):
+            if "registrations" in saved and saved["registrations"] != current["registrations"]:
+                raise Refusal("worktree registrations changed after the preview; start a new preview")
         extra = sorted({r["id"] for t in targets if t["state"] == "present" for r in t["risks"]} - set(waived))
         if extra:
             raise Refusal("a new risk appeared after the preview: %s; run a new preview" % ", ".join(extra))
@@ -4237,11 +4701,12 @@ def cmd_verify(ctx, args):
         wt_paths = [os.path.join(ctx.root, rel) for rel in removed] + [s["params"]["path"] for s in op["steps"] if s["kind"] == "worktree-remove"]
         bad, unreadable = [], []
         for repo in retained_git_repos(ctx):
-            res = run(git_argv(ctx, repo, "worktree", "list", "--porcelain", "-z"), env=git_env(), timeout=SUBPROCESS_TIMEOUT)
-            if not res.ok:
+            try:
+                listing, _registrations = checked_worktree_list(ctx, repo)
+            except (Refusal, PathProblem):
                 unreadable.append(os.path.relpath(repo, ctx.root))
                 continue
-            for rec in parse_worktrees(res.out):
+            for rec in listing:
                 if any(is_under(rec.get("path", ""), wp) for wp in wt_paths):
                     bad.append("%s lists %s" % (os.path.relpath(repo, ctx.root), rec.get("path")))
         add("worktrees-absent", not bad and not unreadable, "no repository still lists a removed worktree" if not (bad or unreadable) else "worktree listings are not clean", bad + ["could not read %s" % r for r in unreadable])
@@ -4445,6 +4910,14 @@ def build_parser():
     v = sub.add_parser("view", help="read-only: assess checkouts, or show operations")
     common(v, True)
     v.add_argument("--operation")
+    v.add_argument("--personal-codex", action="store_true", help="inspect one canonical personal scaffold")
+    v.add_argument("--git-state", action="store_true", help="observe local Git state of the pinned Personal checkout")
+    v.add_argument("--open-files", action="store_true", help="observe visible processes using selected checkout objects on macOS")
+    v.add_argument("--retained-scaffold", action="append", default=[], metavar="NAME[=FIXTURE_ID]",
+                   help="inspect .agents/skills links inside an explicitly retained personal scaffold")
+    v.add_argument("--jobs-stdin", action="store_true", help="read a Local Jobs configuration-only JSON report on stdin")
+    v.add_argument("--fixture-root", help="personal scaffold fixture under the system temporary directory")
+    v.add_argument("--fixture-repository-id", help="exact fixture ID originally passed to the personal creator")
     r = sub.add_parser("remove", help="preview a removal (default) or confirm one")
     common(r, True)
     r.add_argument("--operation")
@@ -4482,7 +4955,14 @@ def main(argv):
     args = parser.parse_args(argv)
     sys.setrecursionlimit(5000)
     try:
-        ctx = Ctx()
+        personal = getattr(args, "personal_codex", False)
+        if not personal and (getattr(args, "fixture_root", None) is not None
+                             or getattr(args, "fixture_repository_id", None) is not None
+                             or getattr(args, "open_files", False) or getattr(args, "jobs_stdin", False)
+                             or getattr(args, "git_state", False)
+                             or getattr(args, "retained_scaffold", [])):
+            raise Refusal("personal inspection options require view --personal-codex", EXIT_USAGE)
+        ctx = None if personal else Ctx()
     except Refusal as exc:
         if getattr(args, "json", False):
             emit(args, {"ok": False, "refused": exc.message}, [], exc.code)
@@ -4491,7 +4971,10 @@ def main(argv):
         return exc.code
     handlers = {"view": cmd_view, "remove": cmd_remove, "resume": cmd_resume, "verify": cmd_verify, "doctor": cmd_doctor}
     try:
-        data, lines, code = handlers[args.command](ctx, args)
+        if personal:
+            data, lines, code = personal_scaffold_view(args)
+        else:
+            data, lines, code = handlers[args.command](ctx, args)
     except Refusal as exc:
         data, lines, code = {"ok": False, "refused": exc.message}, ["Refused: " + exc.message], exc.code
     except Interrupted as exc:

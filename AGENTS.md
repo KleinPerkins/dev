@@ -9,12 +9,13 @@ You are in **`~/dev`**, the `KleinPerkins/dev` operating-model source (successor
 ## Essentials
 
 - `affirm/src/` is authoritative work; `affirm/vendor/` is reference-only. Promote vendor clones before contributing.
+- New KleinPerkins personal products belong under `~/dev/personal/src/KleinPerkins/<repo>`.
 - The target personal/work layout is `<container>/<src-or-vendor>/<git-owner>/<repo>`. `capabilities/` holds reusable and ecosystem-maintenance repositories. Existing paths stay in place until their released migration; most subtrees are separate repositories and are not tracked here.
 - `affirm/src/card-platform-product` (`cpp`) is separately governed; read its own `AGENTS.md` and `_ops/POLICY.md` before working there.
 - Work/Affirm repos use the global `laurence.duggan@affirm.com` identity unless their own `_ops` says otherwise. Personal/KleinPerkins repos, capabilities, and this repo use local `KleinPerkins <49759187+KleinPerkins@users.noreply.github.com>`.
 - Never commit secrets, work repo contents, personal repo contents, generated memories, or machine-local config into `KleinPerkins/dev`; the allow-list `.gitignore` is intentional.
 - After source instruction edits, run `make gen` and source verification. `make install-rules` and installed-host `make verify` belong to separately released host work.
-- The old controller is retired; PAC mini actions remains planned. Use the repository-owned CI/App and automatic same-origin-account review procedure in `docs/github-delivery.md`. No human technical review gate. Never infer source publication, activation or host-cutover authority from passing local tests.
+- The old controller is retired; PAC mini actions remains planned. Use repository-owned CI/App and the review procedure for the active policy in `docs/github-delivery.md`. No human technical review gate. Never infer source publication, activation or host-cutover authority from passing local tests.
 
 ## Continual-Learning Memory
 

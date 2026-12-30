@@ -53,14 +53,18 @@ d="$(cd "$(dirname "$0")/.." && pwd)"
 printf '%s\n' "$*" >> "$d/local-jobs.calls"
 case "$1" in
   view-jobs) cat "$d/jobs.json" 2>/dev/null || echo '{"instances": []}' ;;
-  delete-job)
+  delete-fetch-if-current)
     if [ -f "$d/local-jobs.fail" ]; then echo "simulated failure" >&2; exit 3; fi
-    id=""; while [ $# -gt 0 ]; do [ "$1" = "--id" ] && id="$2"; shift; done
-    python3 - "$d/jobs.json" "$id" <<'INNER'
+    [ "$#" = 6 ] && [ "$2" = "--id" ] && [ "$4" = "--if-revision" ] && [ "$6" = "--confirm" ] || exit 2
+    id="$3"; revision="$5"
+    python3 - "$d/jobs.json" "$id" "$revision" <<'INNER'
 import json, sys
-path, ident = sys.argv[1], sys.argv[2]
+path, ident, revision = sys.argv[1:]
 data = json.load(open(path))
-data["instances"] = [i for i in data["instances"] if str(i.get("id")) != ident]
+rows = [row for row in data["instances"] if row.get("id") == ident]
+if len(rows) != 1 or rows[0].get("removal_revision") != revision:
+    sys.exit("fetch record changed; nothing removed")
+data["instances"].remove(rows[0])
 json.dump(data, open(path, "w"))
 INNER
     ;;
@@ -335,6 +339,11 @@ class Fx(object):
         d.mkdir(parents=True, exist_ok=True)
         (d / "fleet.json").write_text(json.dumps({"targets": [{"repo": s} for s in slugs], "excluded": []}))
 
+    def fetch_job(self, repo, ident="alpha-nightly"):
+        revision = hashlib.sha256((ident + str(repo)).encode()).hexdigest()
+        return {"id": ident, "type": "incremental-git-fetch", "role": "instance",
+                "path": str(repo), "schedule": "inherit", "removal_revision": revision}
+
     def jobs(self, instances):
         (self.tmp / "jobs.json").write_text(json.dumps({"instances": instances}))
         self.adapter("local-jobs", LOCAL_JOBS_SHIM)
@@ -431,6 +440,389 @@ class DevRemoveRepoTests(unittest.TestCase):
 
     def setUp(self):
         self.fx = Fx(self)
+
+    def test_personal_view_recognises_original_scaffold_after_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            owner = root / "personal/src/KleinPerkins"
+            owner.mkdir(parents=True)
+            checkout = owner / "sample.product"
+            env = {**os.environ, "DEV_SESSION_ID": "retirement-fixture-" + root.name,
+                   "XDG_STATE_HOME": str(root / "state")}
+            created = subprocess.run([str(ROOT / "_ops/bin/dev-new-repo.sh"), "--personal-codex",
+                                      checkout.name, "--fixture-root", str(root)],
+                                     env=env, text=True, capture_output=True)
+            self.assertEqual(created.returncode, 0, created.stderr)
+            command = [str(SCRIPT), "view", "--personal-codex", "--fixture-root", str(root), "--json"]
+
+            def view(*paths):
+                result = subprocess.run([*command, *map(str, paths)], env=env, text=True, capture_output=True)
+                data = json.loads(result.stdout)
+                self.assertEqual(result.returncode, data["exit"])
+                return data
+
+            relative = checkout.relative_to(root)
+            observed = view(relative)
+            self.assertTrue(observed["ok"], observed)
+            self.assertTrue(observed["creation_binding_matches"])
+            self.assertEqual(observed["linked_registrations"], 0)
+            self.assertIsNone(observed["recorded_repository_id"])
+            self.assertFalse(observed["removal_ready"])
+            self.assertFalse(view(relative, "unselected")["ok"])
+            self.assertFalse(view(Path("personal") / checkout.name)["ok"])
+            registration = checkout / ".git/worktrees/disconnected"
+            registration.mkdir(parents=True)
+            (registration / "gitdir").write_text(str(root / "unavailable/.git") + "\n")
+            self.assertEqual(view(checkout)["linked_registrations"], 1)
+            (registration / "gitdir").unlink()
+            self.assertFalse(view(checkout)["ok"])
+            registration.rmdir()
+            original = root / "original"
+            checkout.rename(original)
+            shutil.copytree(original, checkout, symlinks=True)
+            self.assertIn("does not match", view(checkout)["refused"])
+            checkout.rename(root / "byte-copy")
+            original.rename(checkout)
+            self.assertEqual(view(checkout), observed)
+            self.assertFalse((root / "state/dev-repo-removal").exists())
+
+    def test_personal_view_reports_git_state_without_changing_the_checkout(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            owner = root / "personal/src/KleinPerkins"
+            owner.mkdir(parents=True)
+            checkout = owner / "git-state.product"
+            # The production reader must suppress optional Git writes itself.
+            env = {**os.environ, "DEV_SESSION_ID": "retirement-fixture-" + root.name,
+                   "XDG_STATE_HOME": str(root / "state"), "GIT_OPTIONAL_LOCKS": "1"}
+            created = subprocess.run([str(ROOT / "_ops/bin/dev-new-repo.sh"), "--personal-codex",
+                                      checkout.name, "--fixture-root", str(root)],
+                                     env=env, text=True, capture_output=True)
+            self.assertEqual(created.returncode, 0, created.stderr)
+
+            def git(*args):
+                return subprocess.check_output(["git", "--no-optional-locks", "-C", str(checkout), *args], env=env)
+
+            def view(*args):
+                result = subprocess.run([str(SCRIPT), "view", "--personal-codex",
+                                         "--fixture-root", str(root), "--json", str(checkout), *args],
+                                        env=env, text=True, capture_output=True)
+                data = json.loads(result.stdout)
+                self.assertEqual(result.returncode, data["exit"])
+                return data
+
+            self.assertNotIn("git_state", view())
+            readme = checkout / "README.md"
+            readme.write_bytes(readme.read_bytes() + b"\nStaged change.\n")
+            git("add", "README.md")
+            readme.write_bytes(readme.read_bytes() + b"Unstaged change.\n")
+            (checkout / "pending.md").write_text("Untracked fixture work.\n")
+            git("worktree", "add", "--detach", str(root / "linked"))
+            index = checkout / ".git/index"
+            head = git("rev-parse", "HEAD").decode().strip()
+            original_index = index.read_bytes()
+            original_status = git("status", "--porcelain=v1")
+            engine = self.load_engine()
+            args = engine["build_parser"]().parse_args([
+                "view", "--personal-codex", "--git-state", "--fixture-root", str(root), str(checkout),
+            ])
+            portability = str(ROOT / "_ops/portability")
+            with patch.object(sys, "path", [portability, *sys.path]), patch.dict(
+                os.environ, {"DRR_ROOT": str(ROOT), "GIT_OPTIONAL_LOCKS": "1"}
+            ):
+                import personal_git as git_reader
+                from test_personal_git import FIXTURE_FLAGS, qualified_fixture_tool
+
+                # Hosted fixtures exercise the production reader with a verified fixture Git.
+                # Live inspection still uses the pinned Personal runtime only.
+                with qualified_fixture_tool(), patch.object(git_reader, "FLAGS", FIXTURE_FLAGS):
+                    observed, _, code = engine["personal_scaffold_view"](args)
+                self.assertEqual(code, 0)
+
+                with patch.object(git_reader, "GIT_PATH", root / "unavailable-git"), patch.object(
+                    git_reader, "bounded_process", side_effect=AssertionError("Git state probe started")
+                ):
+                    with self.assertRaisesRegex(engine["Refusal"], "qualified Personal Git runtime is unavailable"):
+                        engine["personal_scaffold_view"](args)
+            self.assertFalse(observed["removal_ready"])
+            self.assertEqual(observed["linked_registrations"], 1)
+            state = observed["git_state"]
+            self.assertEqual(state["head"], head)
+            self.assertEqual(state["codes"], {"MM": 1, "??": 1})
+            self.assertEqual(state["local_git_verdict"], "ADVISORY")
+            self.assertFalse(state["hosted_identity_verified"])
+            self.assertEqual(index.read_bytes(), original_index)
+            self.assertEqual(git("status", "--porcelain=v1"), original_status)
+
+            descriptor = os.open(checkout, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                records = engine["registration_records"](descriptor)
+            finally:
+                os.close(descriptor)
+            name, = records
+            changed = {name: dict(records[name], gitdir=str(root / "different/.git"))}
+            diagnostic = SimpleNamespace(observe_bound_checkout=lambda *args: (state, changed))
+            with patch.object(sys, "path", list(sys.path)), patch.dict(os.environ, {"DRR_ROOT": str(ROOT)}):
+                with patch.dict(sys.modules, {"personal_created_doctor": diagnostic}):
+                    with self.assertRaisesRegex(engine["Refusal"], "selected checkout changed during inspection"):
+                        engine["personal_scaffold_view"](args)
+
+            if sys.platform != "darwin":
+                refused = view("--git-state")
+                self.assertFalse(refused["ok"], refused)
+                self.assertIn("qualified Personal Git runtime is unavailable", refused["refused"])
+
+            original = root / "retained-original"
+            checkout.rename(original)
+            shutil.copytree(original, checkout, symlinks=True)
+            self.assertIn("does not match", view("--git-state")["refused"])
+            self.assertFalse((root / "state/dev-repo-removal").exists())
+
+    def test_personal_view_observes_open_objects_in_the_selected_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            owner = root / "personal/src/KleinPerkins"
+            owner.mkdir(parents=True)
+            checkout = owner / "open-files.product"
+            env = {**os.environ, "DEV_SESSION_ID": "retirement-fixture-" + root.name,
+                   "XDG_STATE_HOME": str(root / "state")}
+            subprocess.run([str(ROOT / "_ops/bin/dev-new-repo.sh"), "--personal-codex", checkout.name,
+                            "--fixture-root", str(root)], env=env, capture_output=True, check=True)
+
+            command = [str(SCRIPT), "view", "--personal-codex", "--open-files",
+                       "--fixture-root", str(root), str(checkout)]
+            def inspect():
+                result = subprocess.run([*command, "--json"], env=env, cwd=root, capture_output=True, timeout=55)
+                self.assertTrue(result.stdout, result.stderr)
+                row = json.loads(result.stdout)
+                self.assertEqual(result.returncode, row["exit"])
+                return row
+
+            if sys.platform != "darwin":
+                self.assertIn("requires macOS", inspect()["refused"])
+                return
+            nested = checkout / "edits"
+            nested.mkdir()
+            work = nested / "unshared"
+            work.write_text("unfinished work")
+            peer = root / "separate"
+            peer.mkdir()
+            other = peer / "retained"
+            other.write_text("retained work")
+            (nested / "peer-link").symlink_to(peer)
+            shared = nested / "hardlink"
+            import contextlib
+            import select
+            with contextlib.ExitStack() as stack:
+                def hold(path, cwd):
+                    proc = stack.enter_context(subprocess.Popen(
+                        [sys.executable, "-I", "-c",
+                         "import sys; f=open(sys.argv[1], 'r+'); print('ready', flush=True); sys.stdin.readline()",
+                         str(path)], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
+                    stack.callback(proc.stdin.close)
+                    self.assertTrue(select.select([proc.stdout], [], [], 10)[0])
+                    self.assertEqual(proc.stdout.readline(), b"ready\n")
+                    return proc.pid
+
+                writer = hold(work, nested)
+                other_writer = hold(other, peer)
+                def matches():
+                    result = inspect()
+                    self.assertTrue(result["ok"], result)
+                    self.assertFalse(result["removal_ready"])
+                    evidence = result["open_files"]
+                    self.assertGreater(evidence["skipped_symlinks"], 0)
+                    self.assertGreater(evidence["objects"], 1)
+                    return {p["pid"]: p["observations"] for p in evidence["processes"]}
+
+                first = matches()
+                self.assertIn("working-directory", first[writer])
+                self.assertIn("writable-descriptor", first[writer])
+                self.assertNotIn(other_writer, first)
+                os.link(other, shared)
+                self.assertIn("writable-descriptor", matches()[other_writer])
+                second = nested / "second-name"
+                os.link(shared, second)
+                self.assertEqual(inspect()["open_files"]["external_hard_links"],
+                                 [{"paths": ["edits/hardlink", "edits/second-name"], "outside_count": 1}])
+                shared.unlink()
+                second.unlink()
+                self.assertNotIn(other_writer, matches())
+            self.assertNotIn(writer, matches())
+            # An outside name remains relevant after its writer exits. A pair
+            # wholly inside the selection and a symlink's target are independent.
+            os.link(work, nested / "internal-name")
+            link = nested / "peer-link"
+            os.link(link, peer / "other-link", follow_symlinks=False)
+            os.link(other, shared)
+            os.link(other, peer / "second-retained-name")
+            self.assertEqual(inspect()["open_files"]["external_hard_links"], [
+                {"paths": ["edits/hardlink"], "outside_count": 2},
+                {"paths": ["edits/peer-link"], "outside_count": 1},
+            ])
+            human = subprocess.check_output(command, env=env, cwd=root, timeout=55, text=True)
+            self.assertIn('Additional hard links outside the checkout for "edits/hardlink": 2.', human)
+            self.assertIn('Additional hard links outside the checkout for "edits/peer-link": 1.', human)
+            shared.unlink()
+            (peer / "other-link").unlink()
+            self.assertEqual(inspect()["open_files"]["external_hard_links"], [])
+            (nested / ".git").write_text("gitdir: elsewhere")
+            self.assertIn("nested repository", inspect()["refused"])
+            self.assertEqual(work.read_text(), "unfinished work")
+            self.assertEqual(other.read_text(), "retained work")
+            self.assertFalse((root / "state/dev-repo-removal").exists())
+
+    @unittest.skipUnless(sys.platform == "darwin", "selected object observation uses macOS lsof")
+    def test_personal_open_file_incomplete_and_changed_observations_stop(self):
+        from unittest.mock import patch
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("checkout_open_files", ROOT / "_ops/portability/personal_checkout_open_files.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "new-work"
+            fd = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY)
+            self.addCleanup(os.close, fd)
+            missing = subprocess.CompletedProcess([], 0, stdout=b"", stderr=b"")
+            with patch.object(module.subprocess, "run", return_value=missing):
+                with self.assertRaisesRegex(ValueError, "held descriptor"):
+                    module.inspect_open_files(fd)
+            real_run = subprocess.run
+            def change(*args, **kwargs):
+                result = real_run(*args, **kwargs)
+                work.write_text("preserve this change")
+                return result
+            with patch.object(module.subprocess, "run", side_effect=change):
+                with self.assertRaisesRegex(ValueError, "changed during"):
+                    module.inspect_open_files(fd)
+            self.assertEqual(work.read_text(), "preserve this change")
+            with tempfile.TemporaryDirectory() as retained:
+                outside = Path(retained) / "another-name"
+                def link_outside(*args, **kwargs):
+                    result = real_run(*args, **kwargs)
+                    os.link(work, outside)
+                    return result
+                with patch.object(module.subprocess, "run", side_effect=link_outside):
+                    with self.assertRaisesRegex(ValueError, "changed during"):
+                        module.inspect_open_files(fd)
+                self.assertTrue(work.samefile(outside))
+
+    def test_personal_view_observes_selected_peers_and_configured_jobs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            owner = root / "personal/src/KleinPerkins"
+            owner.mkdir(parents=True)
+            target, peer = owner / "sample.source", owner / "sample.reader"
+            env = {**os.environ, "DEV_SESSION_ID": "retirement-fixture-" + root.name,
+                   "XDG_STATE_HOME": str(root / "state")}
+            for checkout in (target, peer):
+                created = subprocess.run([str(ROOT / "_ops/bin/dev-new-repo.sh"), "--personal-codex",
+                                checkout.name, "--fixture-root", str(root)],
+                               env=env, text=True, capture_output=True)
+                self.assertEqual(created.returncode, 0, created.stderr)
+            linked = root / "test-native-registration"
+            subprocess.run(["/usr/bin/git", "-C", str(target), "worktree", "add", "--detach", str(linked)],
+                           env=env, capture_output=True, check=True)
+            slots = peer / ".agents/skills"
+            slots.mkdir(parents=True)
+            (slots / "whole").symlink_to(os.path.relpath(target / "catalog", slots))
+            local = slots / "local"
+            local.mkdir()
+            resource = local / "table"
+            resource.symlink_to(os.path.relpath(target / "data", local))
+            (slots / "elsewhere").symlink_to(str(target) + "-old/missing")
+            def fetch(name, path, declared_root=str(owner), source="global.dev_root"):
+                return dict(id=name, type="incremental-git-fetch", declared_path=path,
+                            declared_root=declared_root, declared_root_source=source)
+            jobs = dict(schema="local-jobs/configured-jobs/v1", scope="base-configured-instances", complete=True,
+                        instances=[fetch("target", target.name), fetch("peer", str(peer)),
+                                   fetch("linked", linked.name, str(root)),
+                                   fetch("neighbor", str(linked) + "-old"),
+                                   fetch("ambiguous", target.name, ".", "working-directory"),
+                                   {"id": "other", "type": "custom-job"}])
+            cmd = [str(SCRIPT), "view", "--personal-codex", "--fixture-root", str(root), "--json", str(target)]
+            def view(*args, report=jobs):
+                result = subprocess.run([*cmd, *args], input=json.dumps(report), env=env, capture_output=True, text=True)
+                data = json.loads(result.stdout)
+                self.assertEqual(result.returncode, data["exit"])
+                return data
+            selected = ["--retained-scaffold", peer.name]
+            observed = view(*selected, "--jobs-stdin")
+            self.assertTrue(observed["ok"], observed)
+            self.assertFalse(observed["removal_ready"])
+            self.assertEqual([(row["id"], row["relation"]) for row in observed["configured_jobs"]["instances"]],
+                             [("target", "selected-path"), ("peer", "other-spelling"),
+                              ("linked", "registered-linked-path"), ("neighbor", "other-spelling"),
+                              ("ambiguous", "unresolved"), ("other", "unresolved")])
+            def links(data):
+                return {r["entry"]: r["relation"] for r in data["retained_scaffold_skills"][peer.name]["links"]}
+            self.assertEqual(links(observed), {".agents/skills/local/table": "selected-path",
+                                              ".agents/skills/whole": "selected-path",
+                                              ".agents/skills/elsewhere": "other-spelling"})
+            self.assertNotIn("configured_jobs", view(*selected))
+            self.assertNotIn("retained_scaffold_skills", view("--jobs-stdin"))
+            self.assertFalse(view("--jobs-stdin", report={**jobs, "complete": False})["ok"])
+            self.assertFalse(view("--jobs-stdin", report={**jobs, "instances": jobs["instances"] * 2})["ok"])
+            for name in (target.name.upper(), "chaos-scheduler", "../sample.reader"):
+                self.assertFalse(view("--retained-scaffold", name)["ok"])
+            self.assertFalse(view(*selected, *selected)["ok"])
+            saved = peer / ".agents/saved"
+            slots.rename(saved)
+            slots.symlink_to(target / "missing")
+            self.assertEqual(links(view(*selected)), {".agents/skills": "selected-path"})
+            slots.unlink()
+            saved.rename(slots)
+            (local / ".git").touch()
+            self.assertFalse(view(*selected)["ok"])
+            # A copied peer's recorded inode binding belongs to its original directory.
+            peer.rename(root / "original-reader")
+            shutil.copytree(root / "original-reader", peer, symlinks=True)
+            self.assertFalse(view(*selected)["ok"])
+
+    def test_personal_view_before_the_fixture_provider_id_is_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            owner = root / "personal/src/KleinPerkins"
+            owner.mkdir(parents=True)
+            checkout = owner / "interrupted.sample"
+            fixture_cli = root / "unused-provider"
+            fixture_cli.write_text("#!/bin/sh\nexit 90\n")
+            fixture_cli.chmod(0o700)
+            env = {**os.environ, "DEV_SESSION_ID": "retirement-fixture-" + root.name,
+                   "DOC_WARDEN_FIXTURE_GH_SOURCE": str(fixture_cli)}
+            created = subprocess.run([str(ROOT / "_ops/bin/dev-new-repo.sh"), "--personal-codex",
+                                      checkout.name, "--fixture-root", str(root), "--fixture-repository-id",
+                                      "081357", "--fixture-interrupt-after", "initial-committed"],
+                                     env=env, text=True, capture_output=True)
+            self.assertEqual(created.returncode, 75, created.stderr)
+            view = [str(SCRIPT), "view", "--personal-codex", "--json", str(checkout)]
+            selected = [*view, "--fixture-root", str(root)]
+            observed = json.loads(subprocess.check_output([*selected, "--fixture-repository-id", "081357"]))
+            self.assertTrue(observed["creation_binding_matches"])
+            self.assertIsNone(observed["recorded_repository_id"])
+            for args, code in ((selected, 1), ([*selected, "--fixture-repository-id", "81357"], 1),
+                               ([*view, "--fixture-repository-id", "081357"], 2)):
+                result = subprocess.run(args, capture_output=True, text=True)
+                self.assertEqual(result.returncode, code)
+                self.assertFalse(json.loads(result.stdout)["ok"])
+
+            target = owner / "local.only"
+            subprocess.run([str(ROOT / "_ops/bin/dev-new-repo.sh"), "--personal-codex", target.name,
+                            "--fixture-root", str(root)], env=env, check=True, capture_output=True)
+            retained = [str(SCRIPT), "view", "--personal-codex", "--json", str(target),
+                        "--fixture-root", str(root), "--retained-scaffold"]
+            match = json.loads(subprocess.check_output([*retained, checkout.name + "=081357"]))
+            self.assertIsNone(match["recorded_repository_id"])
+            self.assertEqual(match["retained_scaffold_skills"][checkout.name]["creation_record_sha256"],
+                             observed["creation_record_sha256"])
+            for selector, expected in [(checkout.name, 1), (checkout.name + "=81357", 1),
+                                       (checkout.name + "=0", 2), (checkout.name + "=", 2)]:
+                refused = subprocess.run([*retained, selector], capture_output=True)
+                self.assertEqual(refused.returncode, expected)
+                self.assertFalse(json.loads(refused.stdout)["ok"])
 
     # ------------------------------------------------------------------ preview / confirm basics
     def test_clean_checkout_end_to_end(self):
@@ -593,6 +985,61 @@ class DevRemoveRepoTests(unittest.TestCase):
         self.assertEqual(data["required_waivers"], ["unpushed-commits"])
         detail = [r for r in target["risks"] if r["id"] == "unpushed-commits"][0]["detail"]
         self.assertTrue(detail["no_remote_configured"])
+
+    def test_retirement_counts_migration_refs_and_binds_their_work_to_confirmation(self):
+        fx = self.fx
+        target = "personal/recovered"
+        repo = fx.repo(target)
+        fx.git(repo, "switch", "--detach")
+        fx.commit(repo, "saved.txt", "locally recovered work\n")
+        saved = fx.git(repo, "rev-parse", "HEAD").strip()
+        ref = "refs/migration/source/retained"
+        fx.git(repo, "update-ref", ref, saved)
+        fx.git(repo, "switch", "main")
+        _, data = fx.preview(target)
+        self.assertEqual(data["required_waivers"], ["unpushed-commits"])
+        counts = data["targets"][0]["git"]["unpushed"]
+        self.assertEqual(counts.get("other_ref_commits"), 1)
+        self.assertEqual(sum(counts.values()), 1)
+        self.assertNotEqual(fx.confirm(data, waive=[]).rc, 0)
+        fx.git(repo, "update-ref", ref, "main")
+        self.assertNotEqual(fx.confirm(data).rc, 0)
+        self.assertTrue(repo.is_dir())
+        fx.git(repo, "update-ref", ref, saved)
+        self.assertEqual(fx.git(repo, "show", ref + ":saved.txt"), "locally recovered work\n")
+
+    def test_retirement_counts_shared_branch_tag_detached_and_custom_history_once(self):
+        fx = self.fx
+        target = "personal/shared-history"
+        repo = fx.repo(target)
+        fx.commit(repo, "one.txt")
+        fx.git(repo, "switch", "--detach")
+        fx.commit(repo, "two.txt")
+        fx.git(repo, "tag", "-a", "saved", "-m", "saved work")
+        fx.commit(repo, "three.txt")
+        fx.git(repo, "update-ref", "refs/migration/source/saved", "HEAD")
+        def counts():
+            return fx.run("view", target, "--json").data["targets"][0]["git"]["unpushed"]
+        observed = counts()
+        self.assertEqual((observed["branch_commits"], observed["tag_commits"], observed["detached_commits"]), (1, 1, 1))
+        self.assertEqual(sum(observed.values()), 3)
+        fx.git(repo, "switch", "main")
+        observed = counts()
+        self.assertEqual((observed["branch_commits"], observed["tag_commits"], observed["other_ref_commits"]), (1, 1, 1))
+        self.assertEqual(sum(observed.values()), 3)
+        fx.git(repo, "update-ref", "refs/remotes/origin/backup", "refs/migration/source/saved")
+        self.assertEqual(sum(counts().values()), 0)
+
+    def test_stashes_keep_their_separate_waiver_and_non_commit_tags_add_no_commits(self):
+        fx = self.fx
+        target = "personal/stash-and-blob"
+        repo = fx.repo(target)
+        fx.git(repo, "tag", "saved-blob", "HEAD:README.md")
+        (repo / "README.md").write_text("retained in the stash\n")
+        fx.git(repo, "stash", "push", "-q")
+        _, data = fx.preview(target)
+        self.assertEqual(data["required_waivers"], ["stashes"])
+        self.assertEqual(sum(data["targets"][0]["git"]["unpushed"].values()), 0)
 
     def test_duplicate_origins_are_never_confused(self):
         fx = self.fx
@@ -918,6 +1365,23 @@ class DevRemoveRepoTests(unittest.TestCase):
         self.assertEqual(digest_tree(fx.dev), before)
         self.assertFalse(fx.state.exists())
 
+    def test_rejected_targets_do_not_start_repository_or_host_observation(self):
+        engine = self.load_engine()
+        class LexicalContext:
+            root = str(self.fx.dev)
+
+        def unexpected(*args, **kwargs):
+            self.fail("lexically rejected targets must stop before any observation")
+
+        for observer in ("fleet_slugs", "slug_index_for", "inspect_fs", "attach_wiring"):
+            engine[observer] = unexpected
+        targets, scan = engine["assess_targets"](LexicalContext(), [
+            "personal/chaos-scheduler", "capabilities/skills", "personal/../personal/alpha",
+        ])
+        self.assertEqual([t["blockers"][0]["id"] for t in targets],
+                         ["protected-target", "protected-target", "path-invalid"])
+        self.assertEqual(scan, {"engine": "none", "note": ""})
+
     def test_a_protected_checkout_is_protected_whatever_its_letter_case(self):
         fx = self.fx
         spellings = ("personal/Chaos-Scheduler", "capabilities/SKILLS", "capabilities/Mcp", "affirm/src/Card-Platform-Product")
@@ -1133,6 +1597,72 @@ class DevRemoveRepoTests(unittest.TestCase):
                 self.assertEqual(len(intents), 1, "an interrupted step is never re-announced")
                 self.assertEqual(len(completes), 1)
 
+    def test_resume_distinguishes_a_moved_checkout_from_a_finished_removal(self):
+        fx = self.fx
+        repo, data, sid, stopped = self.interrupted_run("after-intent")
+        self.assertEqual(stopped.rc, 75)
+        preserved = fx.outside / "temporarily-moved"
+        repo.rename(preserved)
+        refused = fx.run("resume", "--operation", data["operation"], "--json")
+        self.assertEqual(refused.rc, 1, refused.text)
+        self.assertFalse(any(e["kind"] == "complete" and e.get("step") == sid for e in fx.events(data["operation"])))
+        self.assertTrue((preserved / "README.md").is_file())
+        preserved.rename(repo)
+        resumed = fx.run("resume", "--operation", data["operation"], "--json")
+        self.assertEqual(resumed.rc, 0, resumed.text)
+        self.assertEqual(fx.run("verify", "--operation", data["operation"], "--json").rc, 0)
+
+    def test_resume_preserves_new_work_in_an_already_emptied_checkout(self):
+        fx = self.fx
+        repo, data, sid, stopped = self.interrupted_run("after-empty")
+        self.assertEqual(stopped.rc, 75, stopped.text)
+        marker, = repo.parent.glob(".drr-*.removing")
+        self.assertEqual(list(marker.iterdir()), [])
+        late = marker / "new-work.txt"
+        late.write_text("unfinished work\n")
+        refused = fx.run("resume", "--operation", data["operation"], "--json")
+        self.assertEqual(refused.rc, 1, refused.text)
+        self.assertEqual(late.read_text(), "unfinished work\n")
+        late.rename(fx.outside / late.name)
+        resumed = fx.run("resume", "--operation", data["operation"], "--json", interrupt="after-action:" + sid)
+        self.assertEqual(resumed.rc, 75, resumed.text)
+        self.assertFalse(marker.exists())
+        self.assertEqual(fx.run("resume", "--operation", data["operation"], "--json").rc, 0)
+        self.assertEqual(fx.run("verify", "--operation", data["operation"], "--json").rc, 0)
+        self.assertEqual(sum(e["kind"] == "checkout-empty" and e.get("step") == sid for e in fx.events(data["operation"])), 1)
+        self.assertEqual(sum(e["kind"] == "checkout-unlinked" and e.get("step") == sid for e in fx.events(data["operation"])), 1)
+
+    def test_resume_keeps_the_operation_open_if_final_unlink_evidence_was_lost(self):
+        fx = self.fx
+        repo, data, sid, stopped = self.interrupted_run("before-unlink-receipt")
+        self.assertEqual(stopped.rc, 75, stopped.text)
+        self.assertFalse(repo.exists())
+        self.assertEqual(list(repo.parent.glob(".drr-*.removing")), [])
+        op = data["operation"]
+        before = fx.journal(op).read_bytes()
+        self.assertEqual(fx.run("resume", "--operation", op, "--json").rc, 1)
+        self.assertEqual(fx.run("verify", "--operation", op, "--json").rc, 1)
+        self.assertTrue(fx.journal(op).read_bytes().startswith(before))
+        self.assertFalse(any(e["kind"] in ("complete", "checkout-unlinked") and e.get("step") == sid for e in fx.events(op)))
+        self.assertNotIn("close", fx.kinds(op))
+
+    def test_final_absence_requires_the_parent_that_held_the_emptied_checkout(self):
+        fx = self.fx
+        repo, data, sid, stopped = self.interrupted_run("after-action")
+        self.assertEqual(stopped.rc, 75, stopped.text)
+        parent = repo.parent
+        saved = fx.outside / "original-parent"
+        parent.rename(saved)
+        parent.mkdir()
+        refused = fx.run("resume", "--operation", data["operation"], "--json")
+        self.assertEqual(refused.rc, 1, refused.text)
+        self.assertFalse(any(e["kind"] == "complete" and e.get("step") == sid for e in fx.events(data["operation"])))
+        parent.rmdir()
+        saved.rename(parent)
+        resumed = fx.run("resume", "--operation", data["operation"], "--json")
+        self.assertEqual(resumed.rc, 0, resumed.text)
+        self.assertEqual(fx.run("verify", "--operation", data["operation"], "--json").rc, 0)
+
     def test_a_resume_re_proves_nothing_is_using_the_partly_removed_checkout(self):
         fx = self.fx
         repo, data, sid, out = self.interrupted_run("after-rename")
@@ -1188,6 +1718,54 @@ class DevRemoveRepoTests(unittest.TestCase):
         proc.wait()
         done = fx.run("resume", "--operation", data["operation"], "--json")
         self.assertEqual(done.rc, 0, done.text)
+        self.assertFalse(marker.exists())
+
+    def test_writer_check_outage_after_rename_preserves_personal_checkout_until_recovery(self):
+        fx = self.fx
+        repo = fx.repo("personal/alpha")
+        before = digest_tree(repo)
+        fx.adapter("lsof", """#!/bin/sh
+test -d "$DEV_REMOVE_REPO_FIXTURE_ROOT/dev/personal/alpha" || exit 2
+printf 'p1\\ncinit\\nftxt\\nn/sbin/init\\n'
+""")
+        preview, data = fx.preview("personal/alpha")
+        self.assertEqual(preview.rc, 0, preview.text)
+        self.assertNotIn("writer-proof-unavailable", data["required_waivers"])
+        first = fx.confirm(data)
+        self.assertEqual(first.rc, 1, first.text)
+        marker, = repo.parent.glob(".drr-*.removing")
+        self.assertEqual(digest_tree(marker), before)
+        operation = data["operation"]
+        failure = [e for e in fx.events(operation) if e["kind"] == "failure"][-1]
+        self.assertIn("writer-proof-unavailable", failure["reason"])
+        retry = fx.run("resume", "--operation", operation, "--json")
+        self.assertEqual(retry.rc, 1, retry.text)
+        self.assertEqual(digest_tree(marker), before)
+        self.assertNotIn("purge-start", fx.kinds(operation))
+        fx.adapter("lsof", LSOF_SHIM)
+        recovered = fx.run("resume", "--operation", operation, "--json")
+        self.assertEqual(recovered.rc, 0, recovered.text)
+        self.assertFalse(marker.exists())
+
+    def test_previewed_writer_check_outage_remains_waivable_on_personal_resume(self):
+        fx = self.fx
+        repo = fx.repo("personal/alpha")
+        fx.lsof_off()
+        preview, data = fx.preview("personal/alpha")
+        self.assertEqual(preview.rc, 0, preview.text)
+        self.assertIn("writer-proof-unavailable", data["required_waivers"])
+        step, = fx.step_ids(data, "delete-checkout")
+        stopped = fx.confirm(data, interrupt="after-rename:" + step)
+        self.assertEqual(stopped.rc, 75, stopped.text)
+        marker, = repo.parent.glob(".drr-*.removing")
+        fx.lsof_on()
+        fx.lsof([(424242, "editor", "cwd", str(marker))])
+        blocked = fx.run("resume", "--operation", data["operation"], "--json")
+        self.assertEqual(blocked.rc, 1, blocked.text)
+        self.assertTrue(marker.is_dir())
+        fx.lsof_off()
+        resumed = fx.run("resume", "--operation", data["operation"], "--json")
+        self.assertEqual(resumed.rc, 0, resumed.text)
         self.assertFalse(marker.exists())
 
     def test_an_affirm_resume_without_writer_proof_stops_and_leaves_the_marker(self):
@@ -1527,12 +2105,37 @@ class DevRemoveRepoTests(unittest.TestCase):
         excused = fx.run("verify", "--operation", op, "--exception", "subsystem-stale:local-jobs:it was not installed when this started and is being repaired separately", "--json")
         self.assertEqual(excused.rc, 0, excused.text)
 
+    def test_incomplete_job_inventory_refuses_retirement_before_deletion(self):
+        fx = self.fx
+        repo = fx.repo("personal/alpha")
+        fx.jobs([])
+        report = fx.tmp / "jobs.json"
+        for raw in (
+            '{"instances": [], "overlay_errors": {"fixture": "duplicate type"}}',
+            '{"instances": [{"role": "error", "type": "fixture"}]}',
+            '{"instances": [{"id": "ok"}, null]}',
+            '{"instances": {}}',
+            'not JSON',
+        ):
+            with self.subTest(report=raw):
+                report.write_text(raw)
+                refused = fx.run("remove", "personal/alpha", "--json")
+                self.assertEqual(refused.rc, 1, refused.text)
+                self.assertIn("Local Jobs", refused.data["refused"])
+                self.assertNotIn("confirm_token", refused.data)
+                self.assertTrue(repo.is_dir())
+        # The legacy array and the current owner envelope both represent an empty inventory.
+        for raw in ("[]", '{"instances": [], "overlay_errors": {}}'):
+            report.write_text(raw)
+            viewed = fx.run("view", "personal/alpha", "--json")
+            self.assertEqual(viewed.rc, 0, viewed.text)
+
     def test_a_reported_success_that_did_not_happen_is_a_failure_not_a_completion(self):
         fx = self.fx
         repo = fx.repo("personal/alpha")
-        fx.jobs([{"id": "alpha-nightly", "role": "job", "command": "%s/run.sh" % repo}])
+        fx.jobs([fx.fetch_job(repo)])
         # an owning verb that claims success without doing anything
-        shim = LOCAL_JOBS_SHIM.replace('python3 - "$d/jobs.json" "$id" <<\'INNER\'', 'true <<\'INNER\'')
+        shim = LOCAL_JOBS_SHIM.replace('python3 - "$d/jobs.json" "$id" "$revision" <<\'INNER\'', 'true <<\'INNER\'')
         fx.adapter("local-jobs", shim)
         data, done = fx.run_all("personal/alpha")
         self.assertEqual(done.rc, 1, done.text)
@@ -1546,7 +2149,7 @@ class DevRemoveRepoTests(unittest.TestCase):
     def test_a_result_that_cannot_be_checked_right_now_is_not_called_a_missing_result(self):
         fx = self.fx
         repo = fx.repo("personal/alpha")
-        fx.jobs([{"id": "alpha-nightly", "role": "job", "command": "%s/run.sh" % repo}])
+        fx.jobs([fx.fetch_job(repo)])
         fx.adapter("local-jobs", LOCAL_JOBS_QUIET_SHIM)
         data, done = fx.run_all("personal/alpha")
         self.assertEqual(done.rc, 1, done.text)
@@ -1786,16 +2389,74 @@ class DevRemoveRepoTests(unittest.TestCase):
         fx = self.fx
         repo = fx.repo("personal/alpha")
         fx.jobs([
-            {"id": "alpha-nightly", "role": "job", "command": "%s/run.sh" % repo},
+            fx.fetch_job(repo),
             {"id": "unrelated", "role": "job", "command": "/usr/bin/true"},
         ])
         data, done = fx.run_all("personal/alpha")
         self.assertEqual(done.rc, 0, done.text)
         calls = (fx.tmp / "local-jobs.calls").read_text()
-        self.assertIn("delete-job --id alpha-nightly --confirm", calls)
+        self.assertIn("delete-fetch-if-current --id alpha-nightly --if-revision %s --confirm" % fx.fetch_job(repo)["removal_revision"], calls)
         self.assertNotIn("unrelated --confirm", calls)
         remaining = json.loads((fx.tmp / "jobs.json").read_text())["instances"]
         self.assertEqual([j["id"] for j in remaining], ["unrelated"])
+
+    def test_only_an_exclusive_owner_target_can_schedule_job_deletion(self):
+        fx = self.fx
+        repo = fx.repo("personal/alpha")
+        path = str(repo)
+        jobs = [
+            {"id": "descriptive", "role": "instance", "type": "command", "program": "/bin/echo",
+             "description": "Monitor personal/alpha in the team report."},
+            {"id": "several", "role": "instance", "type": "command", "program": path + "/report",
+             "args": [path, "personal/beta"]},
+            {"id": "indirect", "role": "instance", "type": "incremental-git-fetch",
+             "path": path + "/../other", "description": "Formerly personal/alpha"},
+            {"id": "legacy-shell", "role": "job", "command": path + "/tool && echo more"},
+            {"id": "legacy-direct", "role": "job", "command": path + "/tool"},
+            {"id": "no-token", "role": "instance", "type": "incremental-git-fetch", "path": path, "schedule": "inherit"},
+            {**fx.fetch_job(repo, "custom"), "schedule": {"hour": 10, "minute": 30}},
+            fx.fetch_job(repo, "fetch-alpha"),
+        ]
+        fx.jobs(jobs)
+        refused = fx.run("remove", "personal/alpha", "--json")
+        self.assertEqual(refused.rc, 1, refused.text)
+        self.assertTrue(repo.is_dir())
+        wiring = refused.data["targets"][0]["wiring"]
+        self.assertEqual([j["id"] for j in wiring["jobs"]], ["fetch-alpha"])
+        self.assertCountEqual([j["id"] for j in wiring["job_rows"]], [j["id"] for j in jobs[:-1]])
+        self.assertNotIn("delete-fetch-if-current", (fx.tmp / "local-jobs.calls").read_text())
+        fx.jobs(jobs[-1:])
+        _, done = fx.run_all("personal/alpha")
+        self.assertEqual(done.rc, 0, done.text)
+        self.assertIn("delete-fetch-if-current --id fetch-alpha --if-revision %s --confirm" % jobs[-1]["removal_revision"], (fx.tmp / "local-jobs.calls").read_text())
+
+    def test_same_id_reassigned_by_the_owner_immediately_before_delete_is_preserved(self):
+        fx = self.fx
+        repo = fx.repo("personal/alpha")
+        other = fx.repo("personal/beta")
+        fx.jobs([fx.fetch_job(repo)])
+        replacement = {"instances": [fx.fetch_job(other)]}
+        (fx.tmp / "reassigned.json").write_text(json.dumps(replacement))
+        shim = LOCAL_JOBS_SHIM.replace('    id="$3"', '    cp "$d/reassigned.json" "$d/jobs.json"\n    id="$3"')
+        fx.adapter("local-jobs", shim)
+        _, done = fx.run_all("personal/alpha")
+        self.assertEqual(done.rc, 1, done.text)
+        self.assertTrue(repo.exists() and other.exists())
+        self.assertEqual(json.loads((fx.tmp / "jobs.json").read_text()), replacement)
+        calls = (fx.tmp / "local-jobs.calls").read_text()
+        self.assertIn("delete-fetch-if-current", calls)
+        self.assertNotIn("delete-job", calls)
+
+    def test_ambiguous_job_id_refuses_before_any_removal(self):
+        fx = self.fx
+        repo = fx.repo("personal/alpha")
+        fx.jobs([{"role": "instance", "type": "incremental-git-fetch", "id": "nightly", "path": str(repo)},
+                 {"role": "instance", "type": "command", "id": "nightly", "program": "/bin/echo"}])
+        result = fx.run("remove", "personal/alpha", "--json")
+        self.assertEqual(result.rc, 1, result.text)
+        self.assertIn("ambiguous instance id", result.data["refused"])
+        self.assertNotIn("delete-fetch-if-current", (fx.tmp / "local-jobs.calls").read_text())
+        self.assertTrue(repo.is_dir())
 
     def test_a_shared_scheduler_row_blocks_until_it_is_removed_by_its_own_verbs(self):
         fx = self.fx
@@ -1809,7 +2470,7 @@ class DevRemoveRepoTests(unittest.TestCase):
     def test_a_failing_job_deletion_stops_safely_and_resumes_once_fixed(self):
         fx = self.fx
         repo = fx.repo("personal/alpha")
-        fx.jobs([{"id": "alpha-nightly", "role": "job", "command": "%s/run.sh" % repo}])
+        fx.jobs([fx.fetch_job(repo)])
         (fx.tmp / "local-jobs.fail").write_text("1")
         data, done = fx.run_all("personal/alpha")
         self.assertEqual(done.rc, 1, done.text)
@@ -1823,7 +2484,7 @@ class DevRemoveRepoTests(unittest.TestCase):
     def test_verify_says_so_when_a_completed_effect_cannot_be_re_checked(self):
         fx = self.fx
         repo = fx.repo("personal/alpha")
-        fx.jobs([{"id": "alpha-nightly", "role": "job", "command": "%s/run.sh" % repo}])
+        fx.jobs([fx.fetch_job(repo)])
         data, done = fx.run_all("personal/alpha")
         self.assertEqual(done.rc, 0, done.text)
         (fx.ad / "local-jobs").unlink()
@@ -1861,11 +2522,13 @@ class DevRemoveRepoTests(unittest.TestCase):
         other = fx.repo("personal/other", origin=False)
         fx.git(other, "remote", "add", "origin", "https://github.com/Affirm/other.git")
         fleet = fx.dev / "_ops" / "baseline" / "profiles" / "pr-automation" / "v3" / "fleet.json"
-        for breakage in ("missing", "malformed"):
-            if breakage == "missing":
+        for breakage in (None, "{not json", "{}", "[]", '{"targets":null}',
+                         '{"targets":"KleinPerkins/other"}', '{"targets":[{}]}',
+                         '{"targets":[{"repo":"KleinPerkins/other"},{"repo":"missing-owner"}]}'):
+            if breakage is None:
                 fleet.unlink()
             else:
-                fleet.write_text("{not json")
+                fleet.write_text(breakage)
             self.assertEqual(self.blockers(fx.run("view", "personal/alpha", "--json")), ["pac-fleet-unknown"], breakage)
             self.assertEqual(self.blockers(fx.run("view", "personal/offline", "--json")), [], "no remote, nothing to enrol")
             self.assertEqual(self.blockers(fx.run("view", "personal/other", "--json")), [], "not a fleet-eligible owner")
@@ -2284,34 +2947,110 @@ class DevRemoveRepoTests(unittest.TestCase):
         exec(compile(body, "dev-remove-repo.sh(engine)", "exec"), namespace)
         return namespace
 
-    def test_recorded_worktrees_resolve_absolute_and_relative_records_and_skip_links(self):
+    def test_worktree_registry_preserves_relative_and_absolute_records(self):
         ns = self.load_engine()
-        with tempfile.TemporaryDirectory(prefix="drr-wt-") as tmp:
-            checkout = Path(tmp) / "repo"
-            admin = checkout / ".git" / "worktrees"
-            (admin / "abs").mkdir(parents=True)
-            (admin / "abs" / "gitdir").write_text(str(Path(tmp) / "elsewhere" / "abs-wt" / ".git") + "\n")
-            (admin / "rel").mkdir()
-            (admin / "rel" / "gitdir").write_text("../../../../rel-wt/.git\n")
-            (admin / "empty").mkdir()
-            (admin / "empty" / "gitdir").write_text("")
-            (admin / "linked").mkdir()
-            outside = Path(tmp) / "outside.txt"
-            outside.write_text(str(Path(tmp) / "never-read" / ".git") + "\n")
-            os.symlink(str(outside), str(admin / "linked" / "gitdir"))
-            fd = os.open(str(checkout), os.O_RDONLY)
-            try:
-                found = ns["registered_worktrees"](fd, str(admin))
-                self.assertEqual(found, sorted([str(Path(tmp) / "elsewhere" / "abs-wt"), str(Path(tmp) / "rel-wt")]))
-            finally:
-                os.close(fd)
-            bare = Path(tmp) / "bare"
-            bare.mkdir()
-            fd = os.open(str(bare), os.O_RDONLY)
-            try:
-                self.assertEqual(ns["registered_worktrees"](fd, str(bare / ".git" / "worktrees")), [])
-            finally:
-                os.close(fd)
+        checkout = self.fx.repo("personal/alpha")
+        admin = checkout / ".git" / "worktrees"
+        for name, pointer in [("abs", str(self.fx.outside / "example" / ".git")), ("rel", "../../../../peer/.git")]:
+            (admin / name).mkdir(parents=True)
+            (admin / name / "gitdir").write_text(pointer + "\n")
+        fd = os.open(checkout, os.O_RDONLY)
+        try:
+            records = ns["registration_records"](fd)
+            paths = ns["registration_paths"](records, str(admin))
+            self.assertEqual(set(paths), {str(self.fx.outside / "example"), str(checkout.parent / "peer")})
+        finally:
+            os.close(fd)
+
+    def test_incomplete_registration_refuses_preview_and_preserves_checkouts(self):
+        fx = self.fx
+        repo = fx.repo("personal/alpha")
+        peer = fx.repo("personal/peer")
+        entry = repo / ".git" / "worktrees" / "unfinished"
+        entry.mkdir(parents=True)
+        record = entry / "gitdir"
+        for case in ("missing", "empty", "not-gitdir", "link"):
+            with self.subTest(case=case):
+                if case == "empty":
+                    record.write_bytes(b"")
+                elif case == "not-gitdir":
+                    record.write_text("unresolved\n")
+                elif case == "link":
+                    record.symlink_to(peer / "README.md")
+                result, preview = fx.preview("personal/alpha")
+                self.assertEqual(result.rc, 1, result.text)
+                self.assertNotIn("operation", preview)
+                self.assertTrue(repo.exists() and peer.exists())
+                if os.path.lexists(record):
+                    record.unlink()
+
+    def test_incomplete_registration_in_marker_refuses_then_resumes_after_repair(self):
+        fx = self.fx
+        repo, data, _sid, out = self.interrupted_run("after-rename")
+        self.assertEqual(out.rc, 75, out.text)
+        marker, = repo.parent.glob(".drr-*.removing")
+        missing = marker / ".git/worktrees/unfinished"
+        missing.mkdir(parents=True)
+        before = digest_tree(marker)
+        refused = fx.run("resume", "--operation", data["operation"], "--json")
+        self.assertEqual(refused.rc, 1, refused.text)
+        self.assertEqual(digest_tree(marker), before)
+        self.assertNotIn("purge-start", fx.kinds(data["operation"]))
+        missing.rmdir()
+        self.assertEqual(fx.run("resume", "--operation", data["operation"], "--json").rc, 0)
+        self.assertEqual(fx.run("verify", "--operation", data["operation"], "--json").rc, 0)
+
+    def test_moved_registered_worktree_requires_reconciliation_before_preview(self):
+        fx = self.fx
+        primary = fx.repo("personal/alpha")
+        alias = fx.linked_worktree(primary, fx.home / ".cursor/worktrees/alpha/example")
+        moved = fx.outside / "moved-example"
+        alias.rename(moved)
+        result, preview = fx.preview("personal/alpha")
+        self.assertEqual(result.rc, 1, result.text)
+        self.assertIn("worktree-unavailable", self.blockers(result))
+        self.assertNotIn("operation", preview)
+        self.assertTrue(moved.is_dir() and primary.is_dir())
+
+    def test_partial_purge_uses_only_its_recorded_internal_registration(self):
+        fx = self.fx
+        primary = fx.repo("personal/alpha")
+        fx.linked_worktree(primary, primary / "internal")
+        result, preview = fx.preview("personal/alpha")
+        self.assertEqual(result.rc, 0, result.text)
+        sid, = fx.step_ids(preview, "delete-checkout")
+        interrupted = fx.confirm(preview, interrupt="after-registration-check:" + sid)
+        self.assertEqual(interrupted.rc, 75, interrupted.text)
+        marker, = primary.parent.glob(".drr-*.removing")
+        table = marker / ".git/worktrees"
+        known, = table.iterdir()
+        (known / "gitdir").unlink()  # a directory left partway through authorized cleanup
+        unknown = table / "different"
+        unknown.mkdir()
+        before = digest_tree(marker)
+        refused = fx.run("resume", "--operation", preview["operation"], "--json")
+        self.assertEqual(refused.rc, 1, refused.text)
+        self.assertEqual(digest_tree(marker), before)
+        unknown.rmdir()
+        resumed = fx.run("resume", "--operation", preview["operation"], "--json")
+        self.assertEqual(resumed.rc, 0, resumed.text)
+        self.assertEqual(fx.kinds(preview["operation"]).count("purge-start"), 1)
+        self.assertEqual(fx.run("verify", "--operation", preview["operation"], "--json").rc, 0)
+
+    def test_incomplete_retained_repository_registration_keeps_verification_open(self):
+        fx = self.fx
+        fx.repo("personal/alpha")
+        peer = fx.repo("personal/peer")
+        data, result = fx.run_all("personal/alpha")
+        self.assertEqual(result.rc, 0, result.text)
+        missing = peer / ".git/worktrees/unfinished"
+        missing.mkdir(parents=True)
+        checked = fx.run("verify", "--operation", data["operation"], "--json")
+        self.assertEqual(checked.rc, 1, checked.text)
+        self.assertIn("worktrees-absent", [c["id"] for c in checked.data["checks"] if c["status"] == "fail"])
+        self.assertNotIn("close", fx.kinds(data["operation"]))
+        missing.rmdir()
+        self.assertEqual(fx.run("verify", "--operation", data["operation"], "--json").rc, 0)
 
     def test_the_search_size_limit_is_reported_and_skipped_files_are_counted_only_where_measured(self):
         fx = self.fx
@@ -2745,18 +3484,18 @@ class DevRemoveRepoTests(unittest.TestCase):
     def test_a_step_that_reported_failure_but_took_effect_is_reconciled_not_repeated(self):
         fx = self.fx
         repo = fx.repo("personal/alpha")
-        fx.jobs([{"id": "alpha-nightly", "role": "job", "command": "%s/run.sh" % repo}])
+        fx.jobs([fx.fetch_job(repo)])
         fx.adapter("local-jobs", LOCAL_JOBS_FLAKY_SHIM)
         (fx.tmp / "local-jobs.flaky").write_text("1")
         data, done = fx.run_all("personal/alpha")
         self.assertEqual(done.rc, 1, done.text)
         self.assertEqual(done.data["outcome"], "failed")
         self.assertTrue(repo.exists())
-        calls = (fx.tmp / "local-jobs.calls").read_text().count("delete-job")
+        calls = (fx.tmp / "local-jobs.calls").read_text().count("delete-fetch-if-current")
         (fx.tmp / "local-jobs.flaky").unlink()
         resumed = fx.run("resume", "--operation", data["operation"], "--json")
         self.assertEqual(resumed.rc, 0, resumed.text)
-        self.assertEqual((fx.tmp / "local-jobs.calls").read_text().count("delete-job"), calls, "the job that is already gone is not deleted again")
+        self.assertEqual((fx.tmp / "local-jobs.calls").read_text().count("delete-fetch-if-current"), calls, "the job that is already gone is not deleted again")
         completes = [e for e in fx.events(data["operation"]) if e["kind"] == "complete" and e.get("subsystem") == "local-job-delete"]
         self.assertTrue(completes and completes[-1].get("reconciled"))
         self.assertFalse(repo.exists())
@@ -3080,6 +3819,9 @@ class DevRemoveRepoTests(unittest.TestCase):
 
 # The fast tier that verify-operating-model.sh runs (about a minute); `make dev-remove-repo-verify` runs everything.
 SMOKE = (
+    "test_personal_view_observes_open_objects_in_the_selected_checkout",
+    "test_personal_view_recognises_original_scaffold_after_restore",
+    "test_personal_view_observes_selected_peers_and_configured_jobs",
     "test_skill_runbook_and_installer_are_wired",
     "test_the_installer_exposes_the_skill_idempotently_and_never_clobbers",
     "test_view_is_read_only_and_creates_no_state",

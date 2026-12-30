@@ -365,8 +365,10 @@ def read_repository_config(repo: Path) -> dict[str, Any] | None:
     return value
 
 
-def parse_validated_artifact(path: Path, *, repo: Path | None = None) -> dict[str, Any]:
-    parsed = parse_artifact(path)
+def parse_validated_artifact(
+    path: Path, *, repo: Path | None = None, content: bytes | None = None,
+) -> dict[str, Any]:
+    parsed = parse_artifact(path, content=content)
     require_valid("artifact", parsed.metadata)
     for relation in parsed.metadata["relations"]:
         validate_relation_record(relation)
@@ -397,6 +399,16 @@ def parse_validated_artifact(path: Path, *, repo: Path | None = None) -> dict[st
     if parsed.metadata["type"] == "defect":
         validated_defect_record(parsed.metadata, parsed.body)
     return parsed.metadata
+
+
+def record_approved_successor(
+    claims: dict[str, tuple[str, str, str]], metadata: dict[str, Any],
+) -> None:
+    predecessor = metadata["supersedes"]
+    if metadata["lifecycle"] == "approved" and predecessor is not None:
+        successor = (metadata["id"], metadata["type"], metadata["repository_key"])
+        if claims.setdefault(predecessor, successor) != successor:
+            raise ValueError("artifact_supersession_conflict")
 
 
 def active_approved_artifacts(
@@ -438,11 +450,9 @@ def active_approved_artifacts(
                 rows.append((path, parsed.metadata, parsed.body))
     except (CanonicalError, OSError, ValueError) as exc:
         raise ValueError("artifact_state_invalid") from exc
-    superseded = {
-        str(metadata["supersedes"])
-        for _path, metadata, _body in rows
-        if metadata["supersedes"] is not None
-    }
+    superseded: dict[str, tuple[str, str, str]] = {}
+    for _path, metadata, _body in rows:
+        record_approved_successor(superseded, metadata)
     return [row for row in rows if row[1]["id"] not in superseded]
 
 

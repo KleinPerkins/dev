@@ -70,6 +70,198 @@ complete owner workflow; raw descriptor hashes are not installed hashes.
 
 ## Usage
 
+### Run repo-platform from Factory or Terminal
+
+Run these commands from the released Dev checkout, then put `~/.local/bin` on
+the command search path of your shell or Factory session.
+
+```sh
+bash bootstrap.sh --repo-platform install
+bash bootstrap.sh --repo-platform check
+repo-platform create sample.product --dry-run
+repo-platform preview /absolute/path/to/checkout
+repo-platform adopt /absolute/path/to/checkout
+```
+
+Dev installs the pinned repo-platform, Skills index and product creator.
+Creation defaults to a private repository. For a real create, Factory or the
+terminal operator sets a unique `DEV_SESSION_ID` for the writer. Retain that
+value for `create NAME --resume`, which checks the creator journal before
+continuing. `--no-push` still creates the GitHub repository. Preview and
+adoption require a prior Dev grant for the exact
+checkout and the configured Skills projection. The Dev owner can renew that
+evidence with `bootstrap.sh --repo-platform prepare-owner --help`. Factory
+and Terminal select a folder. To also verify a registered Codex project,
+supply its existing `--project-id` and the linked worktree's `--thread-id`
+when applicable.
+
+For an admitted private checkout, Dev selects the private/no-CI policy row by
+immutable repository ID. Its pinned GitHub CLI uses the existing Personal
+login to check the account, repository identity and default branch. A missing
+client or credential, an unexpected account, or a change of repository identity
+stops adoption. Public metadata reads use the unauthenticated transport.
+
+To roll back, run the previous supported Dev release's standalone install
+and check from its checkout. To withdraw the command, use
+`bash bootstrap.sh --repo-platform withdraw`. Both operations check Dev's
+ownership of the installed entry. Private checkout evidence, adoption results
+and creation journals stay in their owner-managed locations.
+
+### Configure the standard Personal Codex skills
+
+On a new machine with a Dev checkout and Personal Codex, run this from the
+Dev root as part of configuring the machine:
+
+```sh
+bash bootstrap.sh --profile personal-codex configure
+bash bootstrap.sh --profile personal-codex configure --check
+```
+
+The first command exposes eleven user skills. `capability` uses the three
+hash-verified files from its pinned public Skills release. Frontend Design and
+Web Artifacts Builder include their complete pinned skill directories, licenses
+and the third-party notice from Skills. The [design package manifest](personal-design-skills.json)
+identifies each source file. Setup verifies these files before publishing the
+discovery links. Web Artifacts Builder uses pnpm and its documented project
+dependencies when you build an artifact.
+
+Plan Refine checks and hardens plans before implementation. It follows the selected
+project’s authoring policy and preserves accepted plans through the successor workflow.
+Prompt Architect includes its framework references, templates, analyzer and evaluator.
+Verification Before Completion supplies the evidence-checking instructions. The
+[authoring skill manifest](personal-authoring-skills.json) pins the three complete
+skill directories. When the Codex link already points into the corresponding
+`~/dev/capabilities/skills/global/skills` checkout, setup checks the selected
+files there. Withdrawal preserves that checkout and its link.
+
+IsoKit includes the figure library, examples and browser checker. On first setup,
+install Node.js 20 or later and npm. Dev verifies the selected public Skills files,
+then runs the Skills installer in a temporary home to provision Playwright Core
+1.64.1 from the owner’s lockfile. Setup checks the installed dependency files and
+imports the browser API. The browser executable has a separate operator-approved
+download when you use the checker. If Codex already links to the matching IsoKit
+checkout under `~/dev/capabilities/skills/local/skills`, configuration verifies it
+in place and withdrawal preserves its link. [IsoKit release manifest](personal-isokit.json).
+
+Save-Game saves a private checkpoint and resumes it in a fresh session. Dev
+installs the complete Skills release pinned by Doc-Warden. If the Codex entry
+already points to that release under `~/.local/share/save-game/source`, Dev
+verifies its contents in place. Withdrawing the profile preserves that
+independent entry and the private checkpoint data. The standard profile can
+upgrade its owned predecessor after it verifies the new package. If publication
+is interrupted, repeat the same configuration command. Dev retains the old
+release and its ownership witness. To revert a managed profile, withdraw it
+from the new source and configure it from the earlier source. Coordinate the
+Save-Game package change and any rollback with the matching Doc-Warden release
+before using governed authoring. An independently installed matching predecessor is verified in place and
+reported as an update pending until the coordinated owner upgrade.
+[Save-Game release manifest](personal-save-game.json).
+
+Local Jobs runs on-demand commands and schedules explicitly configured jobs.
+Setup installs the global Skills release and a private Python fallback with
+PyYAML 6.0.3. It uses the system Python supplied with the Mac developer tools.
+The generated dashboard has one owner-writable file alongside the read-only
+source. Job definitions, history and launch agents retain their existing owners.
+Setup exposes the Codex skill without scheduling any jobs. Withdrawal preserves
+the private job state and an existing matching independent installation under
+`~/.local/share/local-jobs/releases`. Setup verifies a new release before
+withdrawing a profile-owned predecessor. A verified independent predecessor
+stays on its original link, and the profile reports its revision and pending
+update. Its owner can then replace that link through a scoped update. The
+predecessor package, generated dashboard and private job state remain available
+for recovery. [Local Jobs release manifest](personal-local-jobs.json).
+
+`dev-doctor` uses the Dev release from PR 38. Its `inspect-created` command
+reads local Git state for a Dev-created Personal checkout selected by its exact
+owner and repository name. `dev-new-repo` uses the sealed creator release from PR 31.
+`dev-remove-repo` uses the versioned Personal retirement view to report what needs
+preserving in one explicitly selected, Dev-created checkout. The Git inspection
+uses temporary scratch space. Canonical removal and recovery require a
+separately qualified Dev retirement operation.
+The [release manifest](personal-dev-skills.json) lists each Dev file’s Git
+mode, length and SHA-256. Setup stages only these runtime files in the working
+directory of each release. The creator keeps a read-only Git object store
+for Doc-Warden. Setup checks the pinned commit, the entire object store and
+the permitted Git metadata before accepting that authority. A full Dev clone supplies the source objects
+locally. A shallow clone can fetch a missing pinned revision over public HTTPS.
+
+Open a fresh Personal Codex session after configuration. The check verifies the
+published files and their discovery links. Existing installations pointing to
+the verified releases retain their original ownership. An occupied slot
+pointing elsewhere is reported and preserved. Repeating setup can use the
+verified releases offline. Plugin installation stays with the operator, and
+Ecosystem Orchestrator governs downstream distribution.
+
+Setup verifies the new doctor package before withdrawing any profile-owned
+previous entry. The previous package and ownership record support offline
+rollback using the prior profile. An independently installed previous doctor
+requires a separate replacement through its installing owner's recovery record.
+
+If setup reports that an earlier creator needs a sealed Dev authority directory,
+its discovery link and release stay in place. Use the installing owner's
+recovery record to qualify a replacement before switching the existing release.
+
+To withdraw profile-owned discovery links, run
+`bash bootstrap.sh --profile personal-codex configure --withdraw`. Earlier
+matching installations remain in place. The versioned files remain available
+for reconfiguration. Each skill has its own ownership record and recovery
+history. When a link to the independent Skills checkout replaces an installed
+authoring skill, withdrawal leaves that checkout in place and checks the
+earlier ownership record and cached release. Once the user vacates the slot,
+configuration can restore the cached release offline. Interrupted setup can be retried. An interrupted withdrawal can be
+resumed using the same command. The source reconstruction report below tracks
+the selected transfer manifest separately.
+
+If another writer replaces the entry during withdrawal, the installer restores
+that entry when the slot is vacant. If a second entry already occupies the slot,
+the command reports both paths and preserves the displaced entry. Each withdrawal
+keeps its own recovery directory under the skill’s control directory in the selected Codex home. The core
+capability retains its existing `dev-personal-core/withdrawals` history. Once
+the operator has preserved the new occupant and vacated the slot, another
+`configure --withdraw` restores the displaced entry.
+
+### Enter repo-platform
+
+When a Dev release pins a repo-platform runtime, the Personal configure command
+installs and verifies its profile-owned runtime link alongside the Skills index.
+The runtime link stays outside the Codex skill picker. The Dev owner publishes
+the selected checkout authority separately.
+
+Use the native CLI catalog's project ID and an explicit checkout path. Supply the
+native thread ID for a linked checkout.
+
+```sh
+bash ~/dev/bootstrap.sh --profile personal-codex repo-platform adopt "$checkout" --project-id "$project_id"
+```
+
+The launcher verifies the installed package, its profile-owned link, and the
+qualified native client on each call. It runs from a private verified copy of
+the client's executable and the signed companion files for macOS app bundles.
+It reads public GitHub identity without credentials and resolves Dev's delivery
+classification for the selected checkout. Private checkout adoption requires
+a separately qualified provider binding.
+
+Use `configure --repo-platform-only --check` for the installed launcher and
+`configure --repo-platform-only --withdraw` to park that owned launcher. To
+restore it, select the Dev release that pins the intended runtime and run
+`configure --repo-platform-only`. The profile preserves other entries and
+keeps the pinned runtime and its withdrawal record for offline recovery.
+
+The Desktop caller uses `run_desktop` with live native project and chat readers.
+It uses the same installed Personal package and checkout authority. The
+standalone bootstrap command continues to use the CLI catalog.
+
+The normal Personal configure withdrawal saves the runtime pointer and leaves the
+cached release and separately installed owner session available for recovery.
+Run configure again with the same Dev release to restore the verified runtime
+from the local cache. When a successor pin names a previously installed release,
+setup verifies the successor before withdrawing the profile-owned predecessor.
+A replacement managed by another installer is preserved and refused. Repeat
+configure after an interruption. To restore the predecessor, withdraw from the
+successor source and configure from the earlier Dev release.
+
+### Reconstruct sources
+
 From a curated package, run `python3 engine.py --help`. From a safe development checkout, use:
 
 ```sh
@@ -89,6 +281,16 @@ capability or preservation items remain blocked. Never relabel that as complete.
 `apply`/`resume` create only allowed new clones, verify pinned revisions, and set local personal
 Git identity. Existing mismatched repositories and files are preserved. Rollback refuses changed
 repositories, new refs, and user-created files; it cannot remove pre-existing repositories.
+
+### Reconstruct the ordinary Dev reviewer, when separately applicable
+
+Do not copy a reviewer descriptor, profile, or credential from the source host
+or unblock mixed Dev source for this step. If the destination already has an
+approved protected Dev release and the same authorized reviewer account and
+runtime are qualified there, use the release's bounded `bootstrap.sh --reviewer`
+operation. Follow the [Dev reviewer installation runbook](https://github.com/KleinPerkins/dev/blob/main/docs/runbooks/dev-reviewer-installation.md)
+to generate the descriptor from the destination's local bindings and verify it.
+The personal source kit neither exports nor establishes this host state.
 
 ## Why the whole dev repository is not in the package
 

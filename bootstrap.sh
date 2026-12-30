@@ -17,13 +17,42 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 cd "$ROOT"
 
+if [ "${1:-}" = "--reviewer" ]; then
+  shift
+  case "${1:-}" in
+    install|check)
+      action="$1-config"
+      shift
+      exec python3 -I -B "$ROOT/scripts/review_runner.py" "$action" "$@"
+      ;;
+    *)
+      echo "[bootstrap] ERROR: use --reviewer install or --reviewer check" >&2
+      exit 2
+      ;;
+  esac
+fi
+
 # Personal setup must dispatch before *any* legacy installer or host mutation.
-# This lane reconstructs allowlisted sources and reports owner-gated capabilities;
-# it never falls through to the work-machine bootstrap on an error.
+# Source reconstruction and Personal Codex configuration have separate entry points.
+# Neither falls through to the work-machine bootstrap on an error.
+if [ "${1:-}" = "--repo-platform" ]; then
+  shift
+  exec python3 -I -B "$ROOT/_ops/portability/install_repo_platform.py" "$@"
+fi
 if [ "${1:-}" = "--profile" ]; then
   case "${2:-}" in
     personal|personal-codex)
       shift 2
+      case "${1:-}" in
+        configure)
+          shift
+          exec python3 -I -B "$ROOT/_ops/portability/personal_core.py" "$@"
+          ;;
+        repo-platform)
+          shift
+          exec python3 -I -B "$ROOT/_ops/portability/personal_repo_platform_launch.py" "$@"
+          ;;
+      esac
       exec env PYTHONDONTWRITEBYTECODE=1 python3 "$ROOT/_ops/portability/engine.py" "$@"
       ;;
     *)
@@ -33,8 +62,18 @@ if [ "${1:-}" = "--profile" ]; then
   esac
 fi
 if [ "$#" -gt 0 ]; then
-  echo "[bootstrap] ERROR: use --profile personal-codex followed by a personal operation" >&2
+  echo "[bootstrap] ERROR: use --profile personal-codex followed by a personal operation, or --reviewer install|check" >&2
   exit 2
+fi
+
+verify_bootstrap_source() {
+  env PYTHONDONTWRITEBYTECODE=1 python3 \
+    "$ROOT/_ops/interoperability/original_sources.py" KleinPerkins/skills --checkout "$1" >/dev/null
+}
+# The overlay may select another original Skills checkout. Qualify that actual
+# source before any capability can run, rather than trusting a path override.
+if [ -n "${DEV_AWA_SKILLS_ROOT:-}" ]; then
+  verify_bootstrap_source "$DEV_AWA_SKILLS_ROOT" || exit 78
 fi
 
 echo "[bootstrap] 1/8 — capabilities skills hub"
@@ -48,8 +87,20 @@ if [ -f "$ROOT/capabilities/bootstrap.sh" ]; then
     bash "$ROOT/capabilities/bootstrap.sh" || capabilities_rc=$?
 else
   echo "[bootstrap] FATAL: capabilities/bootstrap.sh not present" >&2
-  capabilities_rc=1
+  capabilities_rc=78
 fi
+
+# A pre-use source refusal means no capability was executed. The overlay must
+# not execute the same rejected Skills source. Ordinary reconcile failures still
+# reach the repair barrier below after any partial capability changes.
+if [ "$capabilities_rc" -eq 78 ]; then
+  echo "[bootstrap] source checkout refused before use; existing host state preserved" >&2
+  exit 78
+fi
+
+# Recheck the actual overlay source immediately before its separate use. Source
+# changes during reconciliation are preserved, never executed as repair code.
+verify_bootstrap_source "${DEV_AWA_SKILLS_ROOT:-$ROOT/capabilities/skills}" || exit 78
 
 echo "[bootstrap] 2/8 — AWA external runtime + Dev host-hook transaction barrier"
 # Capabilities may install AWA and then fail on unrelated work. Always resolve the complete Dev

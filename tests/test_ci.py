@@ -20,13 +20,73 @@ def policy_fixture(root):
         for name in s['tests']:
             p=root/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text('# fixture source only\n')
     return ci.policy(root)
+
+def temporary_policy_root(test):
+    temp=tempfile.TemporaryDirectory()
+    test.addCleanup(temp.cleanup)
+    # macOS can put TMPDIR under /var, an alias for /private/var.
+    # Resolve the fixture root without relaxing the verifier's symlink checks.
+    return Path(temp.name).resolve(strict=True)
+
 def evidence(c,m,h):
     return {s['id']:{'result':'success','outputs':{'receipt':json.dumps({'schema':'dev-ci-shard/v1','shard':s['id'],'identity':ci.identity(ENV),'result':'success','measurement':{'commands':[x['id'] for x in c['commands'][s['id']]]+s['tests'],'tests':s['tests'],'case_count':2,'case_ids_sha256':'a'*64,'skips':[],'host_not_qualified':[],'logs_sha256':'b'*64,'contract_sha256':h}})}} for s in m['shards']}
 class Receipts(unittest.TestCase):
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.root=Path(self.temp.name);self.policy=policy_fixture(self.root)
+        self.root=temporary_policy_root(self);self.policy=policy_fixture(self.root)
         self.patcher=patch.object(ci,'policy',return_value=self.policy);self.patcher.start();self.addCleanup(self.patcher.stop)
     def test_exact_union_passes(self):ci.validate_aggregate(evidence(*self.policy),ci.identity(ENV))
+    def test_native_aggregate_round_trip_through_shared_verifier(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        spec = importlib.util.spec_from_file_location('delivery_ci', ROOT/'scripts/delivery_v1/ci.py')
+        shared = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(shared)
+        output = StringIO()
+        env = dict(ENV, CI_NEEDS=json.dumps(evidence(*self.policy)))
+        with (
+            patch.dict(ci.os.environ, env),
+            patch.object(ci, 'check_checkout'),
+            patch.object(sys, 'argv', ['verify.py', 'aggregate']),
+            redirect_stdout(output),
+        ):
+            ci.main()
+        log = output.getvalue()
+        identity = ci.identity(ENV)
+        shared.verify(log, identity, ci.SHARDS, self.policy[2])
+        self.assertIn('DEV_CI_AGGREGATE_V1 ', log)
+        with self.assertRaises(ValueError):
+            shared.verify(log, dict(identity, run_attempt='3'), ci.SHARDS, self.policy[2])
+        with self.assertRaises(ValueError):
+            shared.verify(log, identity, ci.SHARDS[:-1], self.policy[2])
+        with self.assertRaises(ValueError):
+            shared.verify(log + log, identity, ci.SHARDS, self.policy[2])
+        # App integration: validate_ci_log with strict=True also accepts the real output
+        spec = importlib.util.spec_from_file_location('reviewer_app', ROOT/'scripts/reviewer_app.py')
+        gate = importlib.util.module_from_spec(spec); spec.loader.exec_module(gate)
+        pr = {'number': 12, 'head': {'sha': 'c'*40}, 'base': {'sha': 'd'*40}}
+        run = {'id': 100, 'run_attempt': 2, 'event': 'pull_request'}
+        gate.validate_ci_log(log, pr, 'a'*40, run, self.policy[2], strict=True)
+        # strict rejects when shared line is missing (legacy-only log)
+        legacy_only = '2026-11-15T12:00:00.1234567Z DEV_CI_AGGREGATE_V1 ' + json.dumps(
+            {'schema': 'dev-ci-aggregate/v1', 'identity': identity, 'result': 'success', 'contract_sha256': self.policy[2]},
+            sort_keys=True, separators=(',',':'))
+        with self.assertRaises(gate.Rejected):
+            gate.validate_ci_log(legacy_only, pr, 'a'*40, run, self.policy[2], strict=True)
+        # strict rejects duplicate shared receipt (aggregate untouched)
+        parts = log.split('DEV_DELIVERY_CI_V1 ')
+        dup = parts[0] + 'DEV_DELIVERY_CI_V1 ' + parts[1] + '\n' + 'DEV_DELIVERY_CI_V1 ' + parts[1]
+        with self.assertRaises(gate.Rejected):
+            gate.validate_ci_log(dup, pr, 'a'*40, run, self.policy[2], strict=True)
+        # legacy mode: duplicate shared line is ignored, legacy line stays valid
+        gate.validate_ci_log(dup, pr, 'a'*40, run, self.policy[2], strict=False)
+        # strict rejects stale shared identity (aggregate untouched; shared verify raises ValueError)
+        stale = parts[0] + 'DEV_DELIVERY_CI_V1 ' + parts[1].replace('d'*40, 'x'*40, 1) + (' ' + parts[2] if len(parts) > 2 else '')
+        with self.assertRaises(ValueError):
+            gate.validate_ci_log(stale, pr, 'a'*40, run, self.policy[2], strict=True)
+        # legacy mode: stale shared line is ignored, legacy line stays valid
+        gate.validate_ci_log(stale, pr, 'a'*40, run, self.policy[2], strict=False)
+
     def test_dispatch_aggregate_cannot_mix_event_or_run_identity(self):
         expected=ci.identity(dict(ENV,GITHUB_EVENT_NAME='workflow_dispatch',GITHUB_REF='refs/heads/main',
             CI_HEAD_SHA='',CI_BASE_SHA='',GITHUB_WORKFLOW_REF='KleinPerkins/dev-temp/.github/workflows/ci.yml@refs/heads/main'))
@@ -104,6 +164,26 @@ class IdentityAndBounds(unittest.TestCase):
             self.assertTrue(any('test_policy_runtime_schema_catalog_and_dispatch_activate_atomically' in case
                 for case in measured['cases']))
             self.assertEqual(measured['skips'],[])
+    def test_subtest_skips_conservatively_bind_registered_parent_without_count_inflation(self):
+        policy=ci.policy()[0];reason=policy['allowed_skip_reasons'][0]
+        protected=policy['nonpassing_runtime_cases'][0]
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);module=root/'tests/test_cli.py';module.parent.mkdir()
+            module.write_text("import unittest\nclass Cases(unittest.TestCase):\n"
+                " def test_children(self):\n  for value in (1,2):\n   with self.subTest(value=value):self.skipTest("+repr(reason)+")\n"
+                "class CliTests(unittest.TestCase):\n def test_runtime_install_requires_digest_bound_generic_apply(self):\n"
+                "  with self.subTest(runtime='required'):self.skipTest("+repr(reason)+")\n")
+            output=root/'result.json'
+            with patch.object(ci,'ROOT',root),patch.object(ci.sys,'path',list(sys.path)),patch.dict(ci.sys.modules):
+                ci.run_test_module('tests/test_cli.py',output)
+            result=ci.parse(output.read_bytes())
+            self.assertEqual(set(result['cases']),{'test_cli.Cases.test_children',protected})
+            self.assertEqual(len(result['cases']),2,'subcases must not inflate executed case IDs')
+            self.assertEqual(result['skips'],[
+                {'case':'test_cli.Cases.test_children','reason':reason},
+                {'case':protected,'reason':reason}])
+            self.assertIn(protected,{row['case'] for row in result['skips']},
+                'required-runtime refusal must still match its canonical parent')
     def test_doc_warden_runner_refuses_installed_package_fallback(self):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary);test=root/'_ops/doc-warden/v2/tests/fallback_probe.py'
@@ -172,9 +252,14 @@ class IdentityAndBounds(unittest.TestCase):
         with self.assertRaises(ci.ContractError):ci.bounded([sys.executable,'-c','import time;time.sleep(10)'],.1)
         with self.assertRaises(ci.ContractError):ci.bounded([sys.executable,'-c','raise SystemExit(2)'],5)
         self.assertEqual(ci.bounded([sys.executable,'-c','print(42)'],5).strip(),b'42')
+    def test_failed_command_preserves_early_diagnostic_within_output_bound(self):
+        with self.assertRaises(ci.ContractError) as error:
+            ci.bounded([sys.executable,'-c','print("EARLY_FAILURE");print("x"*15000);raise SystemExit(1)'],5)
+        self.assertIn('EARLY_FAILURE',str(error.exception))
+        self.assertIn('x'*15000,str(error.exception))
 class Inventory(unittest.TestCase):
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.root=Path(self.temp.name);policy_fixture(self.root)
+        self.root=temporary_policy_root(self);policy_fixture(self.root)
     def modify(self,path,change):
         p=self.root/path;v=json.loads(p.read_text());change(v);p.write_text(json.dumps(v))
     def test_baseline_97_plus_new_unique_test_inventory(self):

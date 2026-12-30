@@ -230,16 +230,18 @@ schemas and tests may remain inert; legacy mutation paths must refuse restoratio
   contents-read only, pinned actions and no secrets. The aggregate admits only the
   exact current run/attempt/commit and complete successful shard set. No self-hosted
   runner or synthetic success check substitutes for source verification.
-- **Automatic review:** the authoring agent initiates a fresh independent agent
-  review using the account context captured when the PR is created. One qualifying
-  review suffices. Cloud is strongly preferred; the qualified same-account local
-  adapter is permitted. Personal review cannot cover work-origin changes or vice
-  versa. Missing, stale, conflicting or self-authored evidence blocks admission.
-  The accepted local adapter is trusted tooling, not protection against a malicious
-  agent with the same machine/GitHub access. No human technical reviewer is required.
+- **Automatic review:** the PR-preparing agent initiates a fresh independent
+  review through the Dev runner and the review route selected by its environment.
+  GitHub credentials and repository permissions authorize commits, pushes and
+  draft PR creation. Readiness requires complete coverage and zero P0–P2 findings
+  for the current head, base and review rules. P3 findings become follow-up issues
+  after merge. Keep Personal and Work data separated. The runner is trusted local
+  tooling under the existing operational trust model. The portable rules take
+  effect when the repository's approved release sets `portable_review` to `v2`.
+  While staged, the existing originating-account review policy governs delivery.
 - **Delivery:** the qualified Chaos Scheduler App owns approval and native squash
-  delivery. It may squash an already merge-ready PR or enable auto-merge for an
-  eligible blocked PR. GitHub protections and current head/base/policy/review/CI
+  delivery. It performs native squash after all current gates pass. While the legacy
+  review policy governs, the App can also arm native auto-merge. GitHub protections and current head/base/policy/review/CI
   checks remain mandatory. Sensitive workflow/governance changes may use the same
   automated review-and-check path. Agents never bypass rules, manufacture approval,
   or manipulate auto-merge themselves.
@@ -252,14 +254,19 @@ schemas and tests may remain inert; legacy mutation paths must refuse restoratio
 
 The exact cohort is declared in `_ops/baseline/delivery-policy.json`. Public CI/App
 targets are `kp-pr-bot-canary`, `kp-mcp`, `intent-router`, `awa`, `local-jobs`,
-`ecosystem-orchestrator`, `skills`, `pr-automation-controller`, `dev`,
+`ecosystem-orchestrator`, `skills`, `dev`,
 `operator-voice`, `sterling.io`, `machine-monitor`, `shadow-sync`, and
 `doc-warden-canary`, all owned by KleinPerkins. Publication of each repository
 requires its accepted content/history checks and admission gates; inclusion alone
 never changes visibility or installs controls.
 
-`chaos-labs`, `ai-analytics-context`, `server-guard`, `operator-voice-profile`, and
-`cpp` remain private with no CI. `sterling` is excluded and its obsolete controller
+`chaos-labs`, `ai-analytics-context`, `server-guard`, `operator-voice-profile`,
+`cpp`, and `pr-automation-controller` remain private with no CI. The legacy
+controller stays permanently offline. Before migration, retire its active CI/release
+scaffolding and operational instructions while preserving product source, held WIP
+and historical evidence. Publication and new CI/release machinery belong to the
+post-migration PAC Mini Actions development effort; do not recreate them for the
+legacy controller. `sterling` is excluded and its obsolete controller
 enrollment is retired through the accepted preservation/retirement procedure.
 Unknown repositories remain unenrolled; creating a private repository must never
 silently enroll it with the retired controller. A pending scaffold is not CI-ready.

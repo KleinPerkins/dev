@@ -25,3 +25,11 @@ The operator is not asked to initiate technical review. The coordinator fixes
 findings, re-reviews every changed tuple, publishes the exact review receipt and
 maintains the PR until the trusted App's exact-head native squash merge is
 verified. Agents do not operate merge or auto-merge APIs.
+
+## Portable draft creation
+
+Under the portable policy, use ordinary GitHub access to push the intended
+branch and open a draft PR with `gh pr create --draft`. Review and readiness are
+separate steps. Use the Dev review runner to record a passing review and mark the
+draft ready. The existing creation adapter remains available while portable
+review is staged.

@@ -232,6 +232,65 @@ else
   bad "trigger #4 missing from catalog"
 fi
 
+verify_trigger_catalogue_lookup() {
+  if dwl_trigger_in_catalog 1 && ! dwl_trigger_in_catalog 14 && ! dwl_trigger_in_catalog 04; then
+    pass "trigger membership matches complete lines"
+  else
+    bad "trigger membership did not match complete lines"
+  fi
+  if DWL_TRIGGERS_FILE="$DWL_TRIGGERS_FILE/unreadable" dwl_trigger_in_catalog 4; then
+    bad "trigger membership accepted an unreadable catalogue"
+  else
+    pass "trigger membership refuses an unreadable catalogue"
+  fi
+  if (
+    dwl_triggers_catalog_ok() { return 0; }
+    dwl_trigger_ids_in_catalog() {
+      awk 'BEGIN { print "4"; for (i=0; i<131072; i++) print "trailing fixture row" }'
+    }
+    dwl_trigger_in_catalog 4
+  ); then
+    pass "trigger membership drains matches and their trailing input"
+  else
+    bad "trigger membership did not drain its producer"
+  fi
+  if (
+    dwl_triggers_catalog_ok() { return 0; }
+    dwl_trigger_ids_in_catalog() { printf '4\n'; return 42; }
+    rc=0
+    dwl_trigger_in_catalog 4 || rc=$?
+    [ "$rc" -eq 42 ]
+  ); then
+    pass "trigger membership retains failure after a match"
+  else
+    bad "trigger membership masked a producer failure"
+  fi
+  if (
+    dwl_python() { printf '%s\n' partial_yaml; }
+    partial_yaml() { printf '99\n'; return 42; }
+    expected="$(dwl_trigger_ids_grep)" &&
+      actual="$(dwl_trigger_ids_in_catalog)" &&
+      [ "$actual" = "$expected" ]
+  ); then
+    pass "trigger parser fallback excludes output from failed YAML"
+  else
+    bad "trigger parser fallback leaked failed YAML output"
+  fi
+  if (
+    dwl_python() { return 1; }
+    dwl_trigger_ids_grep() { printf '4\n'; return 42; }
+    rc=0
+    ids="$(dwl_trigger_ids_in_catalog)" || rc=$?
+    [ "$rc" -eq 42 ] && [ -z "$ids" ] && ! dwl_trigger_in_catalog 4
+  ); then
+    pass "trigger parser fallback refuses partial output on failure"
+  else
+    bad "trigger parser fallback masked a producer failure"
+  fi
+}
+
+verify_trigger_catalogue_lookup
+
 # ---------------------------------------------------------------------------
 # §2 Static checks — no forbidden references (acceptance test #20)
 # ---------------------------------------------------------------------------

@@ -61,6 +61,20 @@ preview. Re-preview after unrelated directory changes. Interrupted apply and
 replay reconstruct only exact outputs of the same operation; foreign files,
 empty directories and changed output bytes are refused. Legacy prose and
 receipts are read without rewriting them.
+A receipt that carries approved bytes forward with an unchanged replacement
+still contributes its receipt and event to the observed inputs. Authority
+requires a unique freeze that introduced those bytes. An unchanged
+replacement alone cannot establish approval.
+
+Draft, update and successor previews accept `--parents-file` for an ADR that
+depends on existing approved artifacts. The JSON file contains `observed_at`
+as an ISO timestamp with timezone and `parents` as a list of exact `kind`, `id`,
+`version` and `digest` objects. Supported kinds are ADR, asset, design, plan,
+PRD, specification and UX requirements, using their artifact type codes. The writer
+resolves each active parent, verifies its freeze receipt and event, and binds
+their bytes and the candidate inventory to the operation. It preserves those
+typed relations on acceptance and checks the parents again. Use a draft update
+to select a different parent before acceptance.
 
 The mutable index supports exactly one `ADR | Status | One-line decision` table
 or one legacy `ADR | Title | Status | Date` table. Identity cells must be exact
@@ -106,6 +120,39 @@ obligations, frozen historical records, and consumer-owned convention decisions.
 It does not qualify native execution or override a consumer's conflicting local
 plan convention.
 
+Feature spec and plan previews require a current approved PRD with matching
+freeze evidence. Use `--prd-id` when more than one applies. The preview derives
+its requirement IDs from that PRD. Use `--defect-id` on a plan to select the
+existing READY defect route. A newly expanded defect needs feature planning.
+
+For visual work, select `--uxr-id` and `--design-binding ID@VERSION`. Each
+design must cover the applicable requirements and reference approved, immutable
+assets. Use `--ui-requirement-id` to name the visual subset when the PRD also
+covers nonvisual behavior. `--rigor-file` takes recorded JSON change signals
+such as `sessions`, `components`, `ui_visual` and `sensitive`. A sensitive
+scope requires `--sensitive-adr-id` to identify its approved decision.
+
+Use `draft verification` and `draft uat` with an evidence file to bind outcomes
+to the current approved plan, source revision, and every required ID. A visual
+plan also requires exact evidence for comparison, states, accessibility,
+responsive layout, copy, recovery, and assets against the approved design.
+Each evidence row carries a repository-relative path, SHA-256 digest, and
+result. `draft release` binds the accepted verification and UAT records to the
+same plan and source revision. An approved release verifies that its pull
+request delivered the declared commit to the repository’s live default branch.
+Dev releases also require the enrolled originating-account review at App
+approval time, App-owned merge provenance, and successful required CI for the
+final PR head. The verifier checks protected script and workflow digests
+from the verified squash parent on GitHub. The retained logs of the pinned
+Reviewer App workflow must show admission and either a direct squash or an
+App-owned auto-merge request confirmed by the PR timeline. Apply rechecks this
+evidence before recording an approved release. Repositories with a different
+required Reviewer App policy
+need a qualified owner verification route before Doc-Warden can record an
+approved release. For acceptance via `--approval-file`, the
+review hash covers the canonical JSON object with `kind`, `title`, `body`, and
+`evidence`. Apply the resulting preview with separate exact consent.
+
 ## Authoring with a separate authority export
 
 `prepare-authoring` can bind an explicit central owner reference tree without
@@ -117,15 +164,15 @@ bash _ops/bin/doc-warden.sh prepare-authoring --repo /absolute/repository \
 ```
 
 The repository must already have an enabled v2 profile whose GSD pin and interface
-digests match that reference. The reference must contain the policy, schemas,
-trigger catalog, approved plan and exact runtime bindings. Missing authority does
-not become a zero-digest fallback. This option neither adopts a repository nor
-grants permission to read another root; the caller obtains applicable root and
-operation approval before using it.
+digests match that reference. The Dev reference contains the policy, schemas,
+trigger catalog and exact runtime bindings. Its current plan selector binds the
+approved PLAN, its governance sidecar, their accepted-freeze evidence and the
+approved ADR that authorizes the selection. The caller obtains applicable root
+and operation approval before using the reference.
 
 An explicit binding produces a closed `authoring-import-preview/v2` record that
-binds the canonical reference root, complete authority digests and repository
-profile digest. Ordinary repository-local previews retain their v1 format,
+binds the canonical reference root, authority digests, observed authority inputs
+and repository profile digest. Ordinary repository-local previews retain their v1 format,
 including compatibility with older records lacking `active_plan_id`.
 
 Result validation rechecks the prepared pin and interface bytes. The resulting
@@ -136,7 +183,157 @@ transaction preimages and postimages so exact receipt replay remains valid.
 
 `validate-authoring` stores its validated transaction in the existing private
 operation store and returns its expiry and consent requirement. The existing
-generic `apply` route still requires fresh exact consent. Preparing or validating
-does not invoke a native workflow, worker, installer or repository write. These
-authoring contracts make no autonomous-execution or same-user security-boundary
-claim.
+generic `apply` route still requires fresh exact consent.
+
+For native `*-PLAN.md` drafts, run the installed `gsd-plan-checker` role from the
+exact pinned GSD package in the supported authoring client and keep its final
+report private. Pass that report to `validate-authoring --native-check-report`.
+Include `native_plan_check` in the result envelope with schema
+`doc-warden/gsd-native-plan-check/v1`, the prepare record’s `preview_digest`,
+the full `changed_file_digests` map, the role’s `descriptor_digest`, the client’s
+`run_id`, the `verdict` of `VERIFICATION PASSED`, and the report’s `report_digest`.
+Doc-Warden verifies the report bytes and exact bindings, then runs the installed
+GSD plan-structure utility on isolated copies of the draft PLAN files. Only the
+proof digest is bound to the transaction. Native authoring and review are
+operator-invoked. The portable validation route checks the supplied role evidence.
+The Codex adapter below obtains its evidence from an owned native process. Drafts without native
+PLAN files use the ordinary import route.
+
+## Native Codex authoring
+
+The Codex host target projects four GSD 1.11.0 skills into an explicitly
+approved project. The pinned runtime, role configuration, Skills owner module
+and Doc-Warden release stay in Doc-Warden's private runtime state. The target
+adds zero global hooks. The earlier GSD runtime commands retain their recovery
+contract for existing installations.
+
+The named planner and checker use the Skills owner's `named_authoring.py`. This
+release moves from `dc1c3749` to `f79deabb`. The complete change to that module
+updates the two client checks shown below. Both releases use GSD 1.11.0.
+[Skills PR #20](https://github.com/KleinPerkins/skills/pull/20/files) ·
+[Module at the pinned revision](https://github.com/KleinPerkins/skills/blob/f79deabba409b4ee7cd5483390f82eb4f4a18b7a/global/rules/subagent-orchestration/named_authoring.py).
+
+~~~diff
+-CLIENT_VERSION = "0.171.0-alpha.13"
+-CLIENT_SHA256 = "3b6d00deea5fabc50ad34be1872b8e4ead1638d23c68fabb7837edc07f0cf1e0"
++CLIENT_VERSION = "0.171.0-alpha.13.2"
++CLIENT_SHA256 = "e1c3d034b7fd295d160d6ab412357f9c54241c8ed7a2a861f4730b8a4dd88ddb"
+~~~
+
+Save-Game checks ancestry in the selected checkout when a branch head has
+moved. Its observation reports `ADVANCED` for a proven descendant, `STALE`
+for divergent history, and `UNKNOWN` when local history cannot establish the
+relationship. The paired release at `93f81eb0` also verifies the exact live
+Git workstream when privacy filtering redacts the branch label. It can read
+existing checkpoints from the predecessor without rewriting them.
+[Ancestry check](https://github.com/KleinPerkins/skills/pull/17/files) ·
+[Selected checkout](https://github.com/KleinPerkins/skills/pull/18/files) ·
+[Redacted branch handling](https://github.com/KleinPerkins/skills/pull/21/files).
+
+From the verified Dev release, qualify the explicit client and destination,
+then prepare the installation preview.
+
+~~~bash
+doc-warden.sh runtime qualify-codex --repo DEV --project PROJECT --client CODEX_BINARY
+doc-warden.sh runtime install-codex --repo DEV --project PROJECT --preview
+~~~
+
+The installation preview names the native client, release revision, destination,
+skill paths, preimages and operation digest. Apply the exact current preview
+with the ordinary `apply` command and its external consent envelope. Use
+`runtime doctor-codex --project PROJECT` for native discovery and package
+readback. `runtime uninstall-codex --repo DEV --project PROJECT --preview`
+prepares the corresponding removal. Removal preserves the verified private
+release cache for reproducibility and governs only the owned project paths.
+If a write is interrupted, exact retry verifies the pending record and the
+current descriptor images. A later edit leaves the pending evidence available
+for recovery.
+
+If the existing projection refuses a changed filesystem device number, qualify
+the current client and selected project through the normal owner route. Use the
+following separate preview when only the recorded device differs.
+
+~~~bash
+doc-warden.sh runtime recover-codex --repo DEV --project PROJECT --preview
+~~~
+
+Confirm the current project and the previous and proposed device identities in
+the preview before authorizing the exact operation. Recovery requires matching
+path, directory inode, host, profile destinations and four previously owned
+descriptors. It uses the fresh qualification and keeps the previous projection
+record in private operation evidence. The normal apply verifies native skill
+discovery before it records the recovered projection. A different path or inode,
+foreign descriptor edits, a project opt-out or a competing pending operation
+requires separate owner resolution.
+
+Start from the Codex project and select `$gsd-new-project`,
+`$gsd-discuss-phase`, `$gsd-plan-phase` or `$gsd-validate-phase`. The skill
+passes the operator's decisions to `runtime author-codex` as a bounded private
+brief. The CLI scopes the phase, arguments, files and workers, and stages input
+outside the project. It returns a regular draft preview after validating the
+result. Planning also requires a real independent named checker against the
+exact staged PLAN bytes and machine validation by the pinned GSD utility.
+The adapter measures the role selector inside the pinned Codex app-server.
+That configured client advertises the named-role argument. A client that
+offers only the ordinary subagent contract refuses this operation.
+The app-server worker uses a per-process permission profile with a default
+read denial, a minimal system allowance, and explicit read access to the
+staged project, pinned bundle, and qualified executables. The adapter checks
+the effective profile before a model turn. See the
+[Codex permission profiles](https://learn.chatgpt.com/docs/permissions).
+The generic apply route requires exact consent. Use the existing Doc-Warden
+authority operation to freeze an accepted plan.
+
+Guided kickoff requires an uninitialized set of GSD planning files.
+The authoring target covers guided kickoff, phase discussion, plan research and
+skipping research, bounded Markdown PRD and ingest sources, and validation of
+an existing phase plan. An attempted `--auto` chain is refused with
+`native_authoring_auto_advance_refused`. Continuity uses the same Save-Game
+checkpoint and read-only resume operations below.
+
+## Governed authoring continuity
+
+Use `checkpoint`, `handoff`, `pause-with-continuity` or `resume-authoring` with
+`--state`, `--event`, a fresh `--operation-id` and `--preview`. Apply the exact
+operation through `apply` with its lifecycle consent envelope. An exact replay
+can read that operation's committed result after expiry and after later
+transitions while the live authority still matches. The first apply requires a
+fresh preview and consent. Use the current closed authoring state for each new
+request in the same session. Doc-Warden keeps current state and completed
+receipts together in the machine-local XDG state directory. Each
+checkpoint request has a typed Save-Game scope that stays stable on exact retry.
+
+Checkpoint, handoff and pause require a qualified, enabled Save-Game owner
+installation and matching Flush, Index and observation evidence. Resume
+observes the saved pointer and live authority without triggering owner repair.
+An incomplete result reports its recovery action and retains the prior state.
+Views, normal drafting and plain pause work independently.
+
+## Current runtime installation
+
+Use the verified merged Dev source and its observed repository identity.
+Use the Doc-Warden CLI for destination qualification and live changes. The
+retained shell helper provides the pinned Cursor integration and its isolated
+verification harness.
+`runtime qualify-gsd` runs the existing isolated binding verifier for the
+selected `--home` and `--data-home`. It binds the result to the source revision,
+runtime files, toolchain and destination. Qualified operations launch the
+measured Bash and expose the measured Node, npm and Python to child commands.
+Then use `runtime install-gsd --preview`
+for those same destinations and apply the exact consent envelope. Apply verifies
+the resulting install and restores its preimage if verification fails. The
+historical runtime record remains available for isolated compatibility checks.
+Prepare and apply installation or removal within 24 hours of qualification.
+After that, qualify again and prepare a new preview. `doctor-gsd` can still
+inspect the verified installed runtime with its original qualification record.
+For later removal, use `runtime uninstall-gsd --preview` for the same
+destinations and apply its own exact consent envelope. The preview checks
+installed ownership and recovery preimages independently of install readiness.
+A recorded removal can replay without invoking the uninstaller again. If completion cannot be verified,
+Doc-Warden reports `live_uninstall_recovery_required` and retains its private
+pending operation and any available preimage record for recovery.
+
+From the pinned source checkout, `bash _ops/bin/install-skills.sh --only doc-warden`
+selects the Doc-Warden skill for the existing client discovery paths. Confirm
+discovery and invocation in a fresh supported client before reporting client
+qualification.
