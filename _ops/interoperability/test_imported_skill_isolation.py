@@ -2,6 +2,7 @@
 
 from argparse import Namespace
 from contextlib import contextmanager, redirect_stderr
+import importlib.util
 import io
 import json
 import os
@@ -18,11 +19,14 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).parent))
 import imported_skill_isolation as m
 
+PATHS_SPEC = importlib.util.spec_from_file_location("fixture_paths", Path(__file__).resolve().parents[1] / "fixture_paths.py")
+fixture_paths = importlib.util.module_from_spec(PATHS_SPEC)
+PATHS_SPEC.loader.exec_module(fixture_paths)
+
 
 @contextmanager
 def fixture(config: bytes | None = None):
-    with tempfile.TemporaryDirectory(prefix="int008-imported-isolation-") as raw:
-        root = Path(raw).resolve()
+    with fixture_paths.private_fixture_root("int008-imported-isolation-") as root:
         host = root / "host"
         operation = root / "operation"
         for relative in (

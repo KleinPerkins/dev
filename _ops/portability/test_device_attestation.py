@@ -1,6 +1,7 @@
 """Refusal and preservation regressions for the opt-in read-only recovery path."""
 import copy
 from contextlib import redirect_stdout
+import importlib.util
 import io
 import json
 from pathlib import Path
@@ -12,6 +13,10 @@ import unittest
 from unittest.mock import patch
 
 import device_attestation as m
+
+PATHS_SPEC = importlib.util.spec_from_file_location("fixture_paths", Path(__file__).resolve().parents[1] / "fixture_paths.py")
+fixture_paths = importlib.util.module_from_spec(PATHS_SPEC)
+PATHS_SPEC.loader.exec_module(fixture_paths)
 
 
 class Fixture(unittest.TestCase):
@@ -113,8 +118,7 @@ class LegacyIntegration(unittest.TestCase):
  def setUp(self):
   import engine
   self.legacy=engine
-  self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
-  self.base=Path(self.temp.name).resolve();self.root=self.base/'destination';self.root.mkdir();self.repo=self.root/'skills';self.repo.mkdir();self.state=self.base/'state';self.state.mkdir(mode=0o700)
+  self.base=self.enterContext(fixture_paths.private_fixture_root());self.root=self.base/'destination';self.root.mkdir();self.repo=self.root/'skills';self.repo.mkdir();self.state=self.base/'state';self.state.mkdir(mode=0o700)
   self.env={**os.environ,'GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':'/dev/null','GIT_OPTIONAL_LOCKS':'0'}
   def git(*args):return subprocess.check_output(['git','-C',str(self.repo),*args],text=True,env=self.env,stderr=subprocess.DEVNULL).strip()
   self.git=git;git('init','-b','main');git('config','user.name','KleinPerkins');git('config','user.email','49759187+KleinPerkins@users.noreply.github.com')
