@@ -220,7 +220,7 @@ class ImmutableScopeTests(unittest.TestCase):
                           function=None, passed_source=False, repeated_space=False, pure_rename=False,
                           embedded_separator=None, line_ending='\n', head_final_lf=True,
                           base_mode='100644', head_mode='100644', same_head_new_base=False, test_padding=0,
-                          first_line=False):
+                          first_line=False, test_path='test_timer.py', other_test_paths=()):
         first = '# The documented timeout is five seconds.'
         if embedded_separator:
             first += embedded_separator + 'unchanged fragment'
@@ -241,7 +241,8 @@ class ImmutableScopeTests(unittest.TestCase):
             new = new.removesuffix(line_ending)
         old_path = 'old_timer.py' if pure_rename else 'timer.py'
         data = {scope.INSTRUCTIONS: b'Trusted instructions\n', old_path: old.encode(),
-                'test_timer.py': assertion.encode() + b'#' * test_padding}
+                test_path: assertion.encode() + b'#' * test_padding}
+        data.update({p: assertion.encode() for p in other_test_paths})
         base = self.commit(data, modes={old_path: base_mode})
         if pure_rename:
             del data[old_path]
@@ -278,7 +279,7 @@ class ImmutableScopeTests(unittest.TestCase):
         material = [dict(kind=kind, at='head', path=filename, line=line, source_line=excerpt,
                          criterion='Review the timeout') for kind, filename, line, excerpt in (
                              ('context', 'timer.py', changed_line, f'limit = {new_value}'),
-                             ('test', 'test_timer.py', 1, assertion.strip()))]
+                             ('test', test_path, 1, assertion.strip()))]
         brief = ('## Goal and intent\nReview timeout forwarding.\n\n'
                  '## Linked specification / design decisions\nThe timer is configured in seconds.\n\n'
                  '## Acceptance criteria\n- Review the timeout\n\n'
@@ -1316,7 +1317,10 @@ class ImmutableScopeTests(unittest.TestCase):
             join([reject(one), reject(two)])
 
     def public_citations(self, payload, *, state=None):
-        state = self.stock_state(payload) if state is None else state
+        if state is None:
+            state = self.stock_state(payload)
+            for row in state['findings']:
+                row['finding']['isNew'] = True
         payload['producer'].update(coverage_format='public-citations/v1',
                                    fallback_scan=publication.OBSERVABLE_FALLBACK_SCAN)
         head, summary = payload['binding']['head_sha'], payload['summary']
@@ -1341,6 +1345,140 @@ class ImmutableScopeTests(unittest.TestCase):
         lines = summary['body'].splitlines()
         summary['body'] = '\n'.join([*lines[:2], *visible, lines[-1]])
         self.store_stock_state(payload, state)
+
+    def test_public_citations_use_exact_git_paths_and_stock_escaping(self):
+        cases = (
+            ('timer test.py', (), 'timer test.py:1', 'pass'),
+            ('timer test.py', (), r'\`timer test.py\`:1', 'pass'),
+            ('timer test & note.py', (), r'\`timer test &amp; note.py:1\`', 'pass'),
+            ('timer` test.py', (), r'timer\` test.py:1', 'pass'),
+            ('timer, test.py', (), r'\`timer, test.py\`:1', 'pass'),
+            (' timer-test.py', (), r'\` timer-test.py:1\`', 'pass'),
+            ('timer  test.py', (), 'timer test.py:1', 'incomplete'),
+            ('timer test.py', ('timer  test.py',), 'timer test.py:1', 'incomplete'),
+            ('timer test.py', ('timer\u00a0test.py',), r'\`timer test.py\`:1', 'incomplete'),
+            ('timer test.py', ('timer  test.py',), r'\`\` timer test.py \`\`:1', 'incomplete'),
+            ('timer-test.py', ('`timer-test.py`',), r'\`timer-test.py\`:1', 'incomplete'),
+            ('timer test.py', (), 'Timer test.py:1', 'incomplete'),
+            ('timer test.py', (), r'\`timer test.py:1', 'incomplete'),
+            ('timer test.py', (), r'\`\`timer test.py\`:1', 'incomplete'),
+            ('timer test.py', (), r'\` timer test.py\`:1', 'incomplete'),
+        )
+        for path, neighbors, reference, expected in cases:
+            with self.subTest(path=path, neighbors=neighbors, reference=reference):
+                payload, criteria = self.publication_input(test_path=path, other_test_paths=neighbors)
+                self.public_citations(payload)
+                lines = payload['summary']['body'].splitlines()
+                lines[3] = (f"No issues found in `{payload['binding']['head_sha'][:7]}`. "
+                            f"Reviewed Review the timeout: timer.py:2, {reference}.")
+                payload['summary']['body'] = '\n'.join(lines)
+                self.attest_final(payload)
+                result = self.use_readback(payload, criteria)
+                self.assertEqual(result['outcome'], expected)
+                evidence = E.parse_json(result['record'])['evidence']
+                self.assertEqual(evidence['coverage']['state'], 'complete' if expected == 'pass' else 'incomplete')
+                notes = evidence['extensions']['publication']['assessment']
+                self.assertEqual([r['path'] for r in notes], ['timer.py', path] if expected == 'pass' else [])
+                self.assertEqual(evidence['resolutions'], [])
+
+    def test_public_and_raw_citations_accept_literal_commonmark_code_spans(self):
+        name = 'timer test & note.py'
+        cases = (
+            (name, '`timer test & note.py`:1', r'\`timer test &amp; note.py\`:1'),
+            (name, '``timer test & note.py``:1', r'\`\`timer test &amp; note.py\`\`:1'),
+            (name, '` timer test & note.py `:1', r'\` timer test &amp; note.py \`:1'),
+            (name, '``` timer test & note.py:1 ```', r'\`\`\` timer test &amp; note.py:1 \`\`\`'),
+            ('timer` note.py', '``timer` note.py``:1', r'\`\`timer\` note.py\`\`:1'),
+            ('timer`` note.py', '`timer`` note.py`:1', r'\`timer\`\` note.py\`:1'),
+            ('`timer note.py`', '`` `timer note.py` ``:1', r'\`\` \`timer note.py\` \`\`:1'),
+        )
+        for path, raw_ref, public_ref in cases:
+            with self.subTest(reference=raw_ref):
+                payload, criteria = self.publication_input(test_path=path)
+                self.public_citations(payload)
+                prefix = 'Reviewed Review the timeout: timer.py:2, '
+                assessment = f'{prefix}{public_ref}.'
+                binding = payload['binding']
+                lines = payload['summary']['body'].splitlines()
+                lines[3] = f"No issues found in `{binding['head_sha'][:7]}`. {assessment}"
+                payload['summary']['body'] = '\n'.join(lines)
+                self.attest_final(payload)
+                result = self.use_readback(payload, criteria)
+                self.assertEqual(result['outcome'], 'pass')
+                notes = E.parse_json(result['record'])['evidence']['extensions']['publication']['assessment']
+                self.assertEqual([(row['path'], row['line']) for row in notes], [('timer.py', 2), (path, 1)])
+
+                meta = dict(repo=binding['repository'], prNumber=binding['pr'], headSha=binding['head_sha'],
+                            baseRef='main')
+                raw = f'{prefix}{raw_ref}.'
+                candidate = dict(version=1, meta=dict(meta, generatedAt=payload['producer']['started_at']),
+                                 comments=[], reviewSummary=dict(body=raw))
+                validator = dict(version=1, meta=dict(meta, validatedAt=payload['summary']['updated_at']),
+                                 results=[], reviewSummary=dict(body=raw, filesSkipped=[]))
+                passes = publication.observable_pass_pair(tuple(map(E.canonical, (candidate, validator))), binding,
+                                                          assessment, payload['material'], max_bytes=40000,
+                                                          fresh={}, retained={})
+                self.assertEqual(passes['count'], 0)
+
+    def test_public_raw_pass_pair_preserves_exact_reference_spelling(self):
+        payload, _ = self.publication_input(test_path='timer  test.py')
+        binding, material = payload['binding'], payload['material']
+        exact = 'Reviewed Review the timeout: timer.py:2, `timer  test.py`:1.'
+        folded = 'Reviewed Review the timeout: timer.py:2, `timer test.py`:1.'
+        visible = r'Reviewed Review the timeout: timer.py:2, \`timer  test.py\`:1.'
+        meta = dict(repo=binding['repository'], prNumber=binding['pr'], headSha=binding['head_sha'], baseRef='main')
+        candidate = dict(version=1, meta=dict(meta, generatedAt=payload['producer']['started_at']),
+                         comments=[], reviewSummary=dict(body=exact))
+        validator = dict(version=1, meta=dict(meta, validatedAt=payload['summary']['updated_at']),
+                         results=[], reviewSummary=dict(body=exact, filesSkipped=[]))
+
+        def read_pair(observed):
+            return publication.observable_pass_pair(tuple(map(E.canonical, (candidate, validator))), binding,
+                                                    observed, material, max_bytes=40000, fresh={}, retained={})
+
+        self.assertEqual(read_pair(visible)['count'], 0)
+        with self.assertRaisesRegex(scope.ScopeError, 'validator assessment differs'):
+            read_pair(visible.replace('timer  test', 'timer test'))
+        for phase, message in ((candidate, 'candidate reports missing'), (validator, 'validator assessment differs')):
+            phase['reviewSummary']['body'] = folded
+            with self.assertRaisesRegex(scope.ScopeError, message):
+                read_pair(visible)
+            phase['reviewSummary']['body'] = exact
+
+    def test_first_public_finding_requires_fresh_state_with_or_without_other_route_history(self):
+        previous, criteria = self.publication_input('P1')
+        prior = self.use_readback(previous, criteria)
+        payload, criteria = self.publication_input('P2', new_value=9, run=124)
+        self.public_citations(payload)
+        fresh = self.use_readback(payload, criteria)
+        self.assertEqual((fresh['outcome'], len(fresh['open_blockers'])), ('blocked', 1))
+        replay = self.use_readback(payload, criteria, history=(fresh['record'],), history_tip=fresh['tip'])
+        self.assertEqual((replay['outcome'], replay['record'], replay['tip']), ('duplicate', None, fresh['tip']))
+        history = dict(history=(prior['record'],), history_tip=prior['tip'])
+        mixed = self.use_readback(payload, criteria, **history)
+        self.assertEqual((mixed['outcome'], len(mixed['open_blockers'])), ('blocked', 2))
+        self.assertIn(prior['open_blockers'][0], mixed['open_blockers'])
+        for marker in (False, None, 1, 'true', 'closed', 'pending'):
+            with self.subTest(marker=marker):
+                invalid = deepcopy(payload)
+                state = self.stock_state(invalid)
+                wrapper, = state['findings']
+                detail = wrapper['finding']
+                if marker is None:
+                    del detail['isNew']
+                elif marker == 'closed':
+                    wrapper['state'] = detail['state'] = 'resolved'
+                elif marker == 'pending':
+                    detail['pendingThreadAction'] = 'reopen'
+                else:
+                    detail['isNew'] = marker
+                self.store_stock_state(invalid, state)
+                for retained in ({}, history):
+                    held = self.use_readback(invalid, criteria, **retained)
+                    self.assertEqual((held['outcome'], held['record'], held['tip'], held['open_blockers']),
+                                     ('incomplete', None, retained.get('history_tip', E.GENESIS),
+                                      prior['open_blockers'] if retained else []))
+                    self.assertFalse(held.get('provisional_blockers'))
 
     def test_unavailable_public_test_citation_is_provisional_not_a_settled_record(self):
         payload, criteria = self.publication_input('P2')

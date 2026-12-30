@@ -23,6 +23,7 @@ LINK = re.compile(r'- \[([^\n]+)\]\((https://github\.com/[^)\n]+#discussion_r\d+
 BLOCKING_VERDICT = '### 🔴 Blocking issues found'
 VERDICTS = {'### 🟡 Changes recommended', BLOCKING_VERDICT}
 ESCAPE = re.compile(r'([\\`*_\[\]{}()|#!>~])')
+STOCK_SPACE = re.compile(r'[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+')
 
 
 class CitationSourceUnavailable(ValueError):
@@ -348,6 +349,98 @@ def citation_sentence(material):
         for criterion in dict.fromkeys(row['criterion'] for row in material))
 
 
+def citation_markdown(text):
+    # Match stock escaping without its irreversible prose whitespace folding.
+    escaped = text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+    return ESCAPE.sub(r'\\\1', escaped).replace('@', '@\u200b')
+
+
+def citation_alias_spellings(name, suffix, fence, whole):
+    yield name + suffix
+    if not fence:
+        return
+    value = name + suffix if whole else name
+    if any(len(run) == len(fence) for run in re.findall(r'`+', value)):
+        return
+    tail = '' if whole else suffix
+    if value.strip(' '):
+        yield f'{fence} {value} {fence}{tail}'
+    if (not value.startswith('`') and not value.endswith('`')
+            and not (value.startswith(' ') and value.endswith(' ') and value.strip(' '))):
+        yield f'{fence}{value}{fence}{tail}'
+
+
+def matches_citations(text, material, *, published=False, catalog=None):
+    encode = citation_markdown if published else lambda value: value
+    tick = encode('`')
+    ticks = re.compile(f'(?:{re.escape(tick)})+')
+    offset = 0
+
+    def consume(value):
+        nonlocal offset
+        literal = encode(value)
+        if not text.startswith(literal, offset):
+            return False
+        offset += len(literal)
+        return True
+
+    observed = []
+    for criterion in dict.fromkeys(row['criterion'] for row in material):
+        if (offset and not consume(' ')) or not consume(f'Reviewed {criterion}: '):
+            return False
+        first = True
+        for row in material:
+            if row['criterion'] != criterion:
+                continue
+            if not first and not consume(', '):
+                return False
+            first = False
+            start = offset
+            name, suffix = row['path'], f":{row['line']}"
+            opening = ticks.match(text, offset)
+            fence, whole = '', False
+            if opening:
+                closing = next((run for run in ticks.finditer(text, opening.end())
+                                if run.group() == opening.group()), None)
+                if closing is None:
+                    return False
+                content = text[opening.end():closing.start()]
+                # CommonMark removes one syntactic space from both ends, not Git path whitespace.
+                if content.startswith(' ') and content.endswith(' ') and content.strip(' '):
+                    content = content[1:-1]
+                offset = closing.end()
+                fence = '`' * (len(opening.group()) // len(tick))
+                whole = content == encode(name + suffix)
+                if not whole and (content != encode(name) or not consume(suffix)):
+                    return False
+            elif name.startswith('`') or ', ' in name or '. Reviewed ' in name or not consume(name + suffix):
+                return False
+            observed.append((row, text[start:offset], suffix, fence, whole))
+        if not consume('.'):
+            return False
+    if offset != len(text) or catalog is None:
+        return offset == len(text)
+
+    def folded(value):
+        return STOCK_SPACE.sub(' ', value).lstrip(' ')
+
+    def alias_key(at, name):
+        return at, folded(name).strip(' `')
+
+    # The raw pass files can prove an exact spelling; public Markdown alone cannot
+    # distinguish two Git paths that the pinned stock renderer renders identically.
+    aliases = {alias_key(row['at'], row['path']): [] for row, *_ in observed}
+    for at in {row['at'] for row, *_ in observed}:
+        for name in catalog[at]:
+            key = alias_key(at, name)
+            if key in aliases:
+                aliases[key].append(name)
+    return not any(citation_markdown(folded(spelling)) == token
+                   for row, token, suffix, fence, whole in observed
+                   for name in aliases[alias_key(row['at'], row['path'])] if name != row['path']
+                   for spelling in citation_alias_spellings(name, suffix, fence, whole))
+
+
 def immutable_stock_fields(wrapper):
     # Python equality treats JSON integers, floats and booleans with equal values alike.
     return E.canonical([
@@ -530,7 +623,9 @@ def observable_transitions(state, binding, prior_state, *, located=()):
                          'stock resolution names a different head or action')
                     resolved[ident] = wrapper
         else:
-            need(wrapper['state'] == 'open' and detail.get('isNew') is True, 'unattributed stock finding')
+            need(wrapper['state'] == 'open' and detail.get('isNew') is True
+                 and detail.get('fixedIn') is None and detail.get('pendingThreadAction') is None,
+                 'unattributed stock finding')
             fresh[ident] = wrapper
     need({ident for ident, wrapper in prior.items() if wrapper['state'] == 'open'}
          == retained.keys() | resolved.keys(), 'missing prior open stock finding')
@@ -571,10 +666,11 @@ def observable_pass_pair(raw_pair, binding, assessment, material, *, max_bytes, 
     candidates = {r['id']: r for r in rows}
     need(all(type(value) is str and value for value in candidates) and len(candidates) == len(rows)
          and all(r['commit_id'] == binding['head_sha'] for r in rows), 'duplicate or foreign candidate')
-    expected = rendered(citation_sentence(material))
-    need(rendered(candidate['reviewSummary']['body']) == expected, 'candidate reports missing or different material')
-    assessed = rendered(validator['reviewSummary']['body'])
-    need(assessed == expected and assessment in (assessed, f"No issues found in `{binding['head_sha'][:7]}`. {assessed}"),
+    need(matches_citations(candidate['reviewSummary']['body'], material), 'candidate reports missing or different material')
+    summary = validator['reviewSummary']['body']
+    assessed = citation_markdown(summary)
+    need(matches_citations(summary, material)
+         and assessment in (assessed, f"No issues found in `{binding['head_sha'][:7]}`. {assessed}"),
          'validator assessment differs from publication')
     need(not candidate.get('reviewSummary', {}).get('filesSkipped'), 'candidate-side skipped scope')
     remaining = dict(fresh)
@@ -619,7 +715,7 @@ def observable_pass_pair(raw_pair, binding, assessment, material, *, max_bytes, 
     return dict(result, count=len(rows), approved=approved, fresh=len(fresh))
 
 
-def observable_coverage(visible, lead, material, source, opened, resolved):
+def observable_coverage(visible, lead, material, source, opened, resolved, catalog):
     """Match stock sections enabled by the protected profile, including attributed retained findings."""
     def title(row):
         value = ' '.join(row['title'].split()).rstrip('.').strip()
@@ -629,8 +725,12 @@ def observable_coverage(visible, lead, material, source, opened, resolved):
         return ('- ' + ('' if compact else f"`{row['severity']}` ")
                 + f"[{title(row)}]({row['threadUrl']})" + (' · New' if not compact and row.get('isNew') else ''))
 
-    sentence = rendered(citation_sentence(material))
-    expected = [CLEAN_VERDICT, f'{lead} {sentence}']
+    gap = ['Missing or contradictory public scope assessment.']
+    if len(visible) < 2:
+        return gap, []
+    prefix = '' if opened else lead + ' '
+    sentence = visible[1]
+    expected = [CLEAN_VERDICT, sentence]
     if opened:
         counts = Counter(row['severity'] for row in opened)
         compact = len(counts) == 1 and all(row.get('isNew') is not False for row in opened)
@@ -648,8 +748,9 @@ def observable_coverage(visible, lead, material, source, opened, resolved):
                      *(f"- ~~{title(row)}~~ · fixed in `{row['fixedIn'][:7]}`" for row in resolved), '</details>']
     if opened:
         expected.append('<sub>Reply to a finding with a question, or comment `@droid fix` to apply valid fixes.</sub>')
-    if visible != expected:
-        return ['Missing or contradictory public scope assessment.'], []
+    if visible != expected or not sentence.startswith(prefix) or not matches_citations(
+            sentence[len(prefix):], material, published=True, catalog=catalog):
+        return gap, []
     gaps, notes = [], []
     for row in material:
         try:
@@ -737,7 +838,8 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
         need(origin is not None and stock_history is not None, 'retained stock history is unverified')
         open_rows = stock_history(state, origin, locations) if observable else stock_history(state, origin)
     elif observable:
-        open_rows = stock_rows(state).values()
+        fresh, _, _ = observable_transitions(state, binding, None)
+        open_rows = fresh.values()
     else:
         open_rows, malformed_wrappers = typed_stock_rows(state['findings'])
     inventory_set = set(inventory)
@@ -851,7 +953,8 @@ def project(*, binding, scope, producer, summary, reviews, inline, files, brief_
         resolved = [row['finding'] for row in state['findings'] if row.get('state') == 'resolved'
                     and (row['finding']['fixedIn'] == h or row['finding'].get('pendingThreadAction') == 'resolve')]
         opened = [row['finding'] for row in state['findings'] if row.get('state') == 'open']
-        material_gaps, notes = observable_coverage(visible, lead, material, source, opened, resolved)
+        material_gaps, notes = observable_coverage(visible, lead, material, source, opened, resolved,
+                                                   scope['source_catalog'])
         unsettled |= any(gap in PUBLIC_SOURCE_GAPS for gap in material_gaps)
     else:
         material_gaps, notes = assess(accepted_citations, '\n'.join(prose), material_source,
