@@ -18,7 +18,14 @@ line-citation format. Distinguish inspected tests from checks independently run
 outside the reviewer. If material source,
 context or a relevant test was unavailable, describe the gap explicitly.
 
-In the visible summary, use one `Factory evidence v1: ` line followed by
+When the protected assignment selects `public-citations/v1`, use one
+sentence per criterion in the visible assessment: `Reviewed <criterion>:
+<source path>:<line>, <test path>:<line>.` Use the exact criterion and
+source then test references in the assigned order. Never claim coverage
+if anything material was missed. State gaps instead. This describes the
+published assessment, not an execution trace or evidence of running tests.
+
+Otherwise, in the visible summary, use one `Factory evidence v1: ` line followed by
 JSON containing `checks` and `limitations`. In JSON string values, encode each
 space in a run of repeated spaces as `\u0020` so stock Markdown cannot collapse
 significant whitespace. Each check has `criterion`, `kind` (`context` or
