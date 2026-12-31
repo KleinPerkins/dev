@@ -1549,6 +1549,97 @@ class ImmutableScopeTests(unittest.TestCase):
         self.assertEqual((held['outcome'], held['record'], held['tip'], held['open_blockers']),
                          ('incomplete', None, prior['tip'], prior['open_blockers']))
 
+    def test_public_sticky_retains_open_with_or_without_original_inline(self):
+        first, criteria = self.publication_input('P2')
+        self.public_citations(first)
+        one = self.use_readback(first, criteria)
+        self.assertEqual(one['outcome'], 'blocked')
+        root, = first['inline']
+        inline_digest = {str(root['id']): E.digest(E.canonical(root))}
+        self.assertEqual(E.parse_json(one['record'])['evidence']['extensions']['publication']['threads']['inline'],
+                         inline_digest)
+        second, criteria = self.sticky_followup(first, new_value=9)
+        state = self.stock_state(second)
+        older, = self.stock_state(first)['findings']
+        older['threadId'] = 'PRRT_fixture'
+        older['finding']['isNew'] = False
+        state.update(reviewed=[first['binding']['head_sha'], second['binding']['head_sha']], findings=[older])
+        second['reviews'] = deepcopy(first['reviews'])
+        self.public_citations(second, state=state)
+        history = (one['record'],)
+
+        for inline in ([], [root]):
+            with self.subTest(inline_present=bool(inline)):
+                candidate = {**second, 'producer': deepcopy(second['producer']), 'inline': inline}
+                self.attest_final(candidate)
+                two = self.use_readback(candidate, criteria, history=history, history_tip=one['tip'])
+                self.assertEqual(two['outcome'], 'blocked', two['reason'])
+                self.assertEqual(two['open_blockers'], one['open_blockers'])
+                record = E.parse_json(two['record'])
+                self.assertEqual(record['previous'], one['tip'])
+                self.assertEqual((record['findings'], record['applied_resolutions']), ([], []))
+                proof = record['evidence']['extensions']['publication']['threads']
+                self.assertEqual(proof, {'reviews': {}, 'inline': inline_digest if inline else {}})
+                duplicate = self.use_readback(candidate, criteria, history=(*history, two['record']),
+                                              history_tip=two['tip'])
+                self.assertEqual((duplicate['outcome'], duplicate['record'], duplicate['tip'],
+                                  duplicate['open_blockers']), ('duplicate', None, two['tip'], one['open_blockers']))
+
+        # A later readback must use the true origin, even when the designated predecessor omitted the row.
+        two = self.use_readback(second, criteria, history=history, history_tip=one['tip'])
+        third, criteria = self.sticky_followup(second, new_value=8, run=125, minute=2)
+        state = self.stock_state(third)
+        older.update(thread='PRRT_fixture')
+        older['finding']['threadId'] = 'PRRT_fixture'
+        state.update(reviewed=[*self.stock_state(second)['reviewed'], third['binding']['head_sha']], findings=[older])
+        third['inline'], third['reviews'] = deepcopy(first['inline']), deepcopy(first['reviews'])
+        self.public_citations(third, state=state)
+        three = self.use_readback(third, criteria, history=(*history, two['record']), history_tip=two['tip'])
+        self.assertEqual(three['outcome'], 'blocked', three['reason'])
+        self.assertEqual(three['open_blockers'], one['open_blockers'])
+        self.assertEqual(E.parse_json(three['record'])['previous'], two['tip'])
+
+    def test_public_sticky_counts_only_fresh_inline_with_retained_open(self):
+        first, criteria = self.publication_input('P2')
+        self.public_citations(first)
+        one = self.use_readback(first, criteria)
+        self.assertEqual(one['outcome'], 'blocked')
+        second, criteria = self.sticky_followup(first, 'P1', new_value=9)
+        self.public_citations(second)
+        state = self.stock_state(second)
+        fresh, = state['findings']
+        previous_title = fresh['finding']['title']
+        title = 'Cap the timeout before retrying'
+        fresh['id'] = 'retry-timeout'
+        fresh['finding'].update(id=fresh['id'], title=title)
+        row, = second['inline']
+        row['body'] = row['body'].replace(previous_title, title).replace('"id":"timeout"', '"id":"retry-timeout"')
+        older, = self.stock_state(first)['findings']
+        older['threadId'] = 'PRRT_fixture'
+        older['finding']['isNew'] = False
+        state.update(reviewed=[first['binding']['head_sha'], second['binding']['head_sha']], findings=[older, fresh])
+        old_link = f"- `P2` [{older['finding']['title']}]({older['url']})"
+        lines = second['summary']['body'].splitlines()
+        second['summary']['body'] = '\n'.join([
+            *lines[:2], '### 🟡 Changes recommended', r'Reviewed Review the timeout: timer.py:2, test\_timer.py:1.',
+            '**2 open findings** · `P1: 1` · `P2: 1`', old_link, f"- `P1` [{title}]({fresh['url']}) · New",
+            '<details>', '<summary>Still open from earlier reviews</summary>', old_link, '</details>',
+            '<sub>Reply to a finding with a question, or comment `@droid fix` to apply valid fixes.</sub>', lines[-1],
+        ])
+        second['inline'].extend(first['inline'])
+        second['reviews'].extend(first['reviews'])
+        self.store_stock_state(second, state)
+        two = self.use_readback(second, criteria, history=(one['record'],), history_tip=one['tip'])
+        self.assertEqual(two['outcome'], 'blocked', two['reason'])
+        self.assertIn(one['open_blockers'][0], two['open_blockers'])
+        self.assertEqual(len(two['open_blockers']), 2)
+        record = E.parse_json(two['record'])
+        self.assertEqual([f['source_ref'] for f in record['findings']], [fresh['url']])
+        proof = record['evidence']['extensions']['publication']
+        self.assertEqual(proof['pass_completion']['result_counts'], [1, 1])
+        self.assertEqual(set(proof['threads']['reviews']), {str(row['pull_request_review_id'])})
+        self.assertEqual(set(proof['threads']['inline']), {str(r['id']) for r in second['inline']})
+
     def test_public_sticky_resolution_keeps_the_origin_across_a_retained_open_head(self):
         first, criteria = self.publication_input('P2')
         self.public_citations(first)
@@ -1596,6 +1687,27 @@ class ImmutableScopeTests(unittest.TestCase):
         refused = self.use_readback(fourth, criteria, history=history, history_tip=three['tip'])
         self.assertIsNone(refused['record'])
         self.assertEqual(refused['tip'], three['tip'])
+
+        older['finding']['fixedIn'] = head
+        prior_payload, prior_result = third, three
+        for run, value in ((126, 10), (127, 11)):
+            moved, criteria = self.sticky_followup(prior_payload, new_value=value, moved=True, run=run,
+                                                   minute=run-123)
+            older['finding']['line'] = 3
+            root, = first['inline']
+            moved['inline'] = [dict(root, line=3)]
+            state = self.stock_state(moved)
+            state.update(reviewed=[*self.stock_state(prior_payload)['reviewed'], moved['binding']['head_sha']],
+                         findings=[older])
+            self.public_citations(moved, state=state)
+            observed = self.use_readback(moved, criteria, history=history, history_tip=prior_result['tip'])
+            self.assertEqual(observed['outcome'], 'pass', observed)
+            row = E.parse_json(observed['record'])
+            self.assertEqual(row['applied_resolutions'], [])
+            self.assertEqual(row['evidence']['extensions']['publication']['threads']['inline'],
+                             {str(root['id']): E.digest(E.canonical(moved['inline'][0]))})
+            history += (observed['record'],)
+            prior_payload, prior_result = moved, observed
 
     def test_public_sticky_clean_predecessor_still_needs_authenticated_complete_history(self):
         first, criteria = self.publication_input()

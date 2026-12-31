@@ -144,8 +144,7 @@ def observable_history(state, old_state, chain, by_source, binding, active, fixe
                  'predecessor lacks its own signed stock display location')
         consumed.add(key)
         located.add(ident)
-    need(consumed == locations.keys(), 'unaccounted historical inline locations')
-    fresh, _, resolved = observable_transitions(state, binding, old_state, located=located)
+    fresh, retained, resolved = observable_transitions(state, binding, old_state, located=located)
     applied = {(fix['id'], fix['prior_sha256']): fix
                for row in chain for fix in row['applied_resolutions']}
     expected, matched = {}, set()
@@ -171,7 +170,16 @@ def observable_history(state, old_state, chain, by_source, binding, active, fixe
             need(wrapper['state'] == 'open' and active.get(normalized) == original,
                  'predecessor finding is not active')
             expected[ident] = (normalized, digest)
+            key = wrapper['commentId']
+            if ident in retained and key in locations:
+                row = locations[key]
+                need(key not in consumed and row['original_commit_id'] == head
+                     and row['html_url'] == wrapper['url'] and row['path'] == detail['path']
+                     and row['side'] == detail['side'] and row['line'] == row['original_line'] == finding['line']
+                     and signed_location(head, key, row), 'retained stock inline differs from its origin')
+                consumed.add(key)
         matched.add(normalized)
+    need(consumed == locations.keys(), 'unaccounted historical inline locations')
     active_origins = {(original['finding']['id'], original['finding_sha256'])
                       for original in by_source.values() if active.get(original['finding']['id']) == original}
     need(set(expected.values()) == active_origins, 'active stock finding missing from its signed predecessor')

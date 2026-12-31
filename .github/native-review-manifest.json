@@ -20,7 +20,7 @@
     },
     {
       "path": "scripts/native_review_readback.py",
-      "sha256": "9f22cbd44286268b0f97818acf21d6c0cb15a98e39b967de4ac30a95e5bdb550"
+      "sha256": "b900861a3514e895085b791b0a483cde8e4aa92349ef271686e5052e4d024dd7"
     },
     {
       "path": "scripts/native_review_scope.py",
